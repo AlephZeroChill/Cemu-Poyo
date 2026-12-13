@@ -60,6 +60,8 @@ add_library(CemuCafe
   HW/Espresso/Interpreter/PPCInterpreterPS.cpp
   HW/Espresso/Interpreter/PPCInterpreterSPR.hpp
   HW/Espresso/PPCCallback.h
+  HW/Espresso/PoyoBridge.cpp
+  HW/Espresso/PoyoBridge.h
   HW/Espresso/PPCScheduler.cpp
   HW/Espresso/PPCSchedulerLLE.cpp
   HW/Espresso/PPCState.h
@@ -112,6 +114,8 @@ add_library(CemuCafe
   HW/Latte/Core/LatteIndices.h
   HW/Latte/Core/LatteOverlay.cpp
   HW/Latte/Core/LatteOverlay.h
+  HW/Latte/Core/FrameTelemetry.cpp
+  HW/Latte/Core/FrameTelemetry.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -653,6 +657,7 @@ target_link_libraries(CemuCafe PRIVATE
   ZLIB::ZLIB
   CURL::libcurl
   ih264d
+  poyo_runtime
   zstd::zstd
   ${glslang_target}
   PUBLIC

@@ -1,6 +1,7 @@
 #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 #include "PPCFunctionBoundaryTracker.h"
 #include "PPCRecompiler.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "PPCRecompilerIml.h"
 #include "util/containers/RangeStore.h"
 #include "Cafe/OS/libs/coreinit/coreinit_CodeGen.h"
@@ -68,6 +69,8 @@ void PPCRecompiler_recompileAtAddress(uint32 address);
 // this function does never block and can fail if the recompiler lock cannot be acquired immediately
 void PPCRecompiler_visitAddressNoBlock(uint32 enterAddress)
 {
+	if (!ppcRecompilerInstanceData)
+		return;
 #if PPCREC_FORCE_SYNCHRONOUS_COMPILATION
 	if (ppcRecompilerInstanceData->ppcRecompilerDirectJumpTable[enterAddress / 4] != PPCRecompiler_leaveRecompilerCode_unvisited)
 		return;
@@ -144,6 +147,8 @@ void PPCRecompiler_enter(PPCInterpreter_t* hCPU, PPCREC_JUMP_ENTRY funcPtr)
 
 void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 enterAddress)
 {
+	if (!ppcRecompilerInstanceData)
+		return;
 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
 		return;
@@ -157,6 +162,8 @@ void PPCRecompiler_attemptEnterWithoutRecompile(PPCInterpreter_t* hCPU, uint32 e
 
 void PPCRecompiler_attemptEnter(PPCInterpreter_t* hCPU, uint32 enterAddress)
 {
+	if (!ppcRecompilerInstanceData)
+		return;
 	cemu_assert_debug(hCPU->instructionPointer == enterAddress);
 	if (s_ppcRecompilerState.recompilerEnableCount <= 0)
 		return;
@@ -595,6 +602,11 @@ void PPCRecompiler_deleteFunction(PPCRecFunction_t* func)
 
 void PPCRecompiler_invalidateRange(uint32 startAddr, uint32 endAddr)
 {
+	if (PoyoBridge::IsEnabled())
+	{
+		PoyoBridge::InvalidateRange(startAddr, endAddr);
+		return;
+	}
 	if (!s_ppcRecompilerState.initialized)
 		return;
 	if (startAddr >= PPC_REC_CODE_AREA_SIZE)
@@ -678,6 +690,13 @@ void PPCRecompiler_init()
 		cemuLog_log(LogType::Force, "Recompiler disabled. Command line --force-interpreter or force-multicore-interpreter was passed");
 		return;
 	}
+	if (PoyoBridge::IsEnabled())
+	{
+		PoyoBridge::Init();
+		s_ppcRecompilerState.initialized = true;
+		s_ppcRecompilerState.recompilerEnableCount = 1;
+		return;
+	}
 	if (ppcRecompilerInstanceData)
 	{
 		MemMapper::FreeReservation(ppcRecompilerInstanceData, sizeof(PPCRecompilerInstanceData_t));
@@ -709,6 +728,13 @@ void PPCRecompiler_init()
 
 void PPCRecompiler_Shutdown()
 {
+    if (PoyoBridge::IsEnabled())
+    {
+        PoyoBridge::Shutdown();
+        s_ppcRecompilerState.recompilerEnableCount = 0;
+        s_ppcRecompilerState.initialized = false;
+        return;
+    }
     // shut down recompiler thread
     s_ppcRecompilerState.workerThreadStopSignal = true;
     if(s_ppcRecompilerState.workerThread.joinable())

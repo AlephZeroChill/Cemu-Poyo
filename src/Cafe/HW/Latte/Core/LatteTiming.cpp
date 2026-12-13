@@ -1,3 +1,4 @@
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
 #ifdef ENABLE_VULKAN
@@ -19,6 +20,8 @@ HRTick LatteTime_CalculateTimeBetweenVSync()
 	// 59.94 -> 60 * 0.999
 
 	HRTick tick = HighResolutionTimer::getFrequency();
+	if (int hz = FrameTelemetry::VsyncOverrideHz(); hz > 0)
+		return tick / (uint64)hz;
 	if (s_customVsyncFrequency > 0)
 	{
 		tick /= (uint64)s_customVsyncFrequency;

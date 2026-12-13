@@ -1,7 +1,9 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
@@ -78,15 +80,29 @@ namespace coreinit
 	{
 		OSHostThread(OSThread_t* thread) : m_thread(thread), m_fiber((void(*)(void*))__OSFiberThreadEntry, this, this)
 		{
+			ppcInstance.poyoState = nullptr;
+			if (PoyoBridge::IsEnabled())
+			{
+				poyoState = PoyoBridge::CreateThreadState();
+				ppcInstance.poyoState = poyoState;
+			}
 		}
 
-		~OSHostThread() = default;
+		~OSHostThread()
+		{
+			if (poyoState)
+			{
+				ppcInstance.poyoState = nullptr;
+				PoyoBridge::DestroyThreadState(poyoState);
+			}
+		}
 
 		OSThread_t* m_thread;
 		Fiber m_fiber;
 		// padding (used as stack memory in recompiler)
 		uint8  padding[1024 * 128];
 		PPCInterpreter_t ppcInstance;
+		void* poyoState = nullptr;
 		uint32 selectedCore;
 	};
 
@@ -1225,7 +1241,9 @@ namespace coreinit
 				if (nextThread)
 				{
 					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
+					FrameTelemetry::CoreBusyBegin(coreIndex);
 					__OSSwitchToThreadFiber(nextThread, coreIndex);
+					FrameTelemetry::CoreBusyEnd(coreIndex);
 				}
 				__OSUnlockScheduler();
 			}
@@ -1321,11 +1339,18 @@ namespace coreinit
 		{
 			if (hCPU->remainingCycles > 0)
 			{
-				// try to enter recompiler immediately
-				PPCRecompiler_attemptEnterWithoutRecompile(hCPU, hCPU->instructionPointer);
-				// keep executing as long as there are cycles left
-				while ((--hCPU->remainingCycles) >= 0)
-					PPCInterpreterSlim_executeInstruction(hCPU);
+				if (PoyoBridge::IsEnabled())
+				{
+					PoyoBridge::ExecuteTimeslice(hCPU, hostThread->poyoState);
+				}
+				else
+				{
+					// try to enter recompiler immediately
+					PPCRecompiler_attemptEnterWithoutRecompile(hCPU, hCPU->instructionPointer);
+					// keep executing as long as there are cycles left
+					while ((--hCPU->remainingCycles) >= 0)
+						PPCInterpreterSlim_executeInstruction(hCPU);
+				}
 			}
 
 			// reset reservation

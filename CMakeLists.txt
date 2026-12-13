@@ -161,7 +161,7 @@ find_package(zstd MODULE REQUIRED) # MODULE so that zstd::zstd is available
 find_package(OpenSSL COMPONENTS Crypto SSL REQUIRED)
 find_package(glm REQUIRED)
 find_package(fmt 12.1 REQUIRED)
-find_package(PNG REQUIRED)
+find_package(PNG MODULE REQUIRED)
 
 if(ENABLE_SDL)
 	find_package(SDL3 REQUIRED CONFIG REQUIRED COMPONENTS SDL3)
@@ -271,5 +271,11 @@ find_package(ZArchive QUIET)
 if (NOT ZArchive_FOUND)
 	add_subdirectory("dependencies/ZArchive" EXCLUDE_FROM_ALL)
 endif()
+
+set(POYO_WIIU ON CACHE BOOL "" FORCE)
+set(POYO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(POYO_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(POYO_WERROR OFF CACHE BOOL "" FORCE)
+add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
 add_subdirectory(src)

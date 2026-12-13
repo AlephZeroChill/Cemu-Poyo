@@ -3,6 +3,7 @@
 #include "Cafe/OS/libs/gx2/GX2_Event.h" // for notification callbacks
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteAsyncCommands.h"
@@ -167,11 +168,20 @@ void LatteCP_signalEnterWait()
 uint32 LatteCP_readU32Deprc()
 {
 	// no display list active
-	while (true)
 	{
 		uint32 cmdWord;
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
 			return cmdWord;
+	}
+	FrameTelemetry::GpuWaitBegin();
+	while (true)
+	{
+		uint32 cmdWord;
+		if ( TCL::TCLGPUReadRBWord(cmdWord) )
+		{
+			FrameTelemetry::GpuWaitEnd();
+			return cmdWord;
+		}
 
 		g_renderer->NotifyLatteCommandProcessorIdle(); // let the renderer know in case it wants to flush any commands
 		performanceMonitor.gpuTime_idleTime.beginMeasuring();
@@ -183,7 +193,10 @@ uint32 LatteCP_readU32Deprc()
 		LatteThread_HandleOSScreen(); // check if new frame was presented via OSScreen API
 
 		if ( TCL::TCLGPUReadRBWord(cmdWord) )
+		{
+			FrameTelemetry::GpuWaitEnd();
 			return cmdWord;
+		}
 		if (Latte_GetStopSignal())
 			LatteThread_Exit();
 
@@ -636,6 +649,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
 		// wait
 		LatteCP_signalEnterWait();
 		size_t loopCount = 0;
+		FrameTelemetry::GpuWaitBegin();
 		while (true)
 		{
 			uint64le oldVal = semaphoreData->load();
@@ -649,6 +663,7 @@ LatteCMDPtr LatteCP_itMemSemaphore(LatteCMDPtr cmd, uint32 nWords)
 			if (semaphoreData->compare_exchange_strong(oldVal, oldVal - 1))
 				break;
 		}
+		FrameTelemetry::GpuWaitEnd();
 	}
 	else
 	{
@@ -965,6 +980,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
 	MPTR reserved1 = LatteReadCMD(); // reserved
 	// wait for flip
 	uint32 currentFlipCount = LatteGPUState.flipCounter;
+	FrameTelemetry::GpuWaitBegin();
 	while (true)
 	{
 		_mm_pause();
@@ -976,6 +992,7 @@ LatteCMDPtr LatteCP_itHLEWaitForFlip(LatteCMDPtr cmd, uint32 nWords)
 		LatteTiming_HandleTimedVsync();
 		std::this_thread::yield();
 	}
+	FrameTelemetry::GpuWaitEnd();
 	return cmd;
 }
 

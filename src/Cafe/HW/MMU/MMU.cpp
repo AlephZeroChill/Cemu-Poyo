@@ -1,4 +1,5 @@
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/GraphicPack/GraphicPack2.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "WindowSystem.h"
@@ -99,11 +100,13 @@ void MMURange::mapMem()
 		exit(-1);
 		#endif
 	}
+	PoyoBridge::NotifyMemoryMapped(baseAddress, size, true);
 	m_isMapped = true;
 }
 
 void MMURange::unmapMem()
 {
+    PoyoBridge::NotifyMemoryUnmapped(baseAddress, size);
     MemMapper::FreeMemory(memory_base + baseAddress, size, true);
 	m_isMapped = false;
 }
@@ -130,7 +133,12 @@ void memory_init()
 {
 	// reserve a continous range of 4GB
 	if(!memory_base)
-		memory_base = (uint8*)MemMapper::ReserveMemory(nullptr, (size_t)0x100000000, MemMapper::PAGE_PERMISSION::P_RW);
+	{
+		if (PoyoBridge::IsEnabled())
+			memory_base = PoyoBridge::ReserveGuestMemory();
+		else
+			memory_base = (uint8*)MemMapper::ReserveMemory(nullptr, (size_t)0x100000000, MemMapper::PAGE_PERMISSION::P_RW);
+	}
 	if( !memory_base )
 	{
 		debug_printf("memory_init(): Unable to reserve 4GB of memory\n");
@@ -246,6 +254,8 @@ void memory_enableHBLELFCodeArea()
 	if (memory_elfCodeArena != NULL)
 		return;
 	memory_elfCodeArena = (uint8*)MemMapper::AllocateMemory(memory_base + 0x00800000, 0x00800000, MemMapper::PAGE_PERMISSION::P_RW, true);
+	if (memory_elfCodeArena != NULL)
+		PoyoBridge::NotifyMemoryMapped(0x00800000, 0x00800000, true);
 	if (memory_elfCodeArena == NULL)
 	{
 		debug_printf("memory_enableHBLELFCodeArea(): Unable to allocate memory for ELF arena\n");

@@ -7,6 +7,13 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "input/InputManager.h"
 #include "WindowSystem.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #ifdef PUBLIC_RELASE
 #define vpadbreak() 
@@ -215,6 +222,115 @@ namespace vpad
 		*sensitivity = g_vpad.controller_data[channel].acc_param.sensitivity;
 	}
 
+	namespace
+	{
+		struct ScriptedVpadEntry
+		{
+			uint64_t startFrame;
+			uint64_t endFrame;
+			uint32_t buttons;
+			float lx;
+			float ly;
+		};
+
+		struct ScriptedVpadState
+		{
+			bool loaded = false;
+			bool active = false;
+			std::vector<ScriptedVpadEntry> entries;
+			uint32_t prevHold = 0;
+		};
+
+		uint32_t ParseVpadButtons(const char* str)
+		{
+			uint32_t mask = 0;
+			const char* p = str;
+			while (*p)
+			{
+				const char* comma = std::strchr(p, ',');
+				size_t len = comma ? (size_t)(comma - p) : std::strlen(p);
+				std::string tok(p, len);
+				if (tok == "A") mask |= 0x8000u;
+				else if (tok == "B") mask |= 0x4000u;
+				else if (tok == "X") mask |= 0x2000u;
+				else if (tok == "Y") mask |= 0x1000u;
+				else if (tok == "L") mask |= 0x0020u;
+				else if (tok == "R") mask |= 0x0010u;
+				else if (tok == "ZL") mask |= 0x0080u;
+				else if (tok == "ZR") mask |= 0x0040u;
+				else if (tok == "PLUS" || tok == "START") mask |= 0x0008u;
+				else if (tok == "MINUS" || tok == "SELECT") mask |= 0x0004u;
+				else if (tok == "UP") mask |= 0x0200u;
+				else if (tok == "DOWN") mask |= 0x0100u;
+				else if (tok == "LEFT") mask |= 0x0800u;
+				else if (tok == "RIGHT") mask |= 0x0400u;
+				if (!comma) break;
+				p = comma + 1;
+			}
+			return mask;
+		}
+
+		bool ApplyScriptedVpad(sint32 channel, VPADStatus* status)
+		{
+			if (channel != 0)
+				return false;
+			static ScriptedVpadState s;
+			static std::once_flag once;
+			std::call_once(once, [] {
+				const char* path = std::getenv("CEMU_VPAD_SCRIPT");
+				if (!path || !*path)
+					return;
+				FILE* f = std::fopen(path, "r");
+				if (!f)
+					return;
+				char line[256];
+				while (std::fgets(line, sizeof(line), f))
+				{
+					if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+						continue;
+					unsigned long long sf = 0, ef = 0;
+					char btns[128] = {};
+					float lx = 0.0f, ly = 0.0f;
+					int n = std::sscanf(line, "%llu %llu %127s %f %f", &sf, &ef, btns, &lx, &ly);
+					if (n >= 3)
+					{
+						s.entries.push_back({(uint64_t)sf, (uint64_t)ef, ParseVpadButtons(btns), lx, ly});
+					}
+				}
+				std::fclose(f);
+				s.active = true;
+			});
+			if (!s.active)
+				return false;
+
+			const uint64_t f = FrameTelemetry::CurrentFrame();
+			uint32_t hold = 0;
+			float lx = 0.0f, ly = 0.0f;
+			for (const auto& e : s.entries)
+			{
+				if (f >= e.startFrame && f <= e.endFrame)
+				{
+					hold |= e.buttons;
+					if (e.lx != 0.0f) lx = e.lx;
+					if (e.ly != 0.0f) ly = e.ly;
+				}
+			}
+			if (lx <= -0.5f) hold |= 0x40000000u;
+			else if (lx >= 0.5f) hold |= 0x20000000u;
+			if (ly <= -0.5f) hold |= 0x08000000u;
+			else if (ly >= 0.5f) hold |= 0x10000000u;
+
+			const uint32_t prev = s.prevHold;
+			s.prevHold = hold;
+			status->hold = hold;
+			status->trig = hold & ~prev;
+			status->release = ~hold & prev;
+			status->leftStick.x = lx;
+			status->leftStick.y = ly;
+			return true;
+		}
+	}
+
 	sint32 VPADRead(sint32 channel, VPADStatus* status, uint32 length, sint32be* error) 
 	{
 		//printf("VPADRead(%d,0x%08X,%d,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[6]);
@@ -235,6 +351,13 @@ namespace vpad
 		status->tpData.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
+
+		if (ApplyScriptedVpad(channel, status))
+		{
+			if (error)
+				*error = VPAD_READ_ERR_NONE;
+			return 1;
+		}
 
 		const auto controller = InputManager::instance().get_vpad_controller(channel);
 		if (!controller)

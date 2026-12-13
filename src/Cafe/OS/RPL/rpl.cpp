@@ -3,6 +3,7 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/OS/RPL/rpl.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/OS/RPL/rpl_structs.h"
 #include "Cafe/OS/RPL/rpl_symbol_storage.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
@@ -739,6 +740,7 @@ uint32 RPLLoader_MakePPCCallable(void(*ppcCallableExport)(PPCInterpreter_t* hCPU
 	MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
 	uint32 opcode = (1 << 26) | functionIndex;
 	memory_write<uint32>(codeAddr, opcode);
+	PoyoBridge::RegisterHleTrampoline(codeAddr, functionIndex);
 	g_map_callableExports[ppcCallableExport] = codeAddr;
 	return codeAddr;
 }
@@ -777,6 +779,31 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 		MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
 		uint32 opcode = (1 << 26) | functionIndex;
 		memory_write<uint32>(codeAddr, opcode);
+		bool isLeaf = false;
+		if (std::strcmp(libName, "coreinit") == 0)
+		{
+			static const char* const kLeafCoreinitExports[] = {
+				"DCZeroRange", "DCFlushRange", "DCFlushRangeNoSync", "DCInvalidateRange",
+				"DCStoreRange", "DCStoreRangeNoSync",
+				"LCStoreDMABlocks", "LCLoadDMABlocks", "LCWaitDMAQueue", "LCGetDMAQueueLength",
+				"LCAlloc", "LCDealloc", "LCGetAllocatableSize", "LCGetMaxSize",
+				"OSGetTime", "OSGetSystemTime", "OSGetTick", "OSGetSystemTick",
+				"OSDisableInterrupts", "OSEnableInterrupts", "OSRestoreInterrupts",
+				"OSGetCurrentThread", "OSGetCoreId", "OSGetCoreCount", "OSGetMainCoreId",
+				"OSGetThreadAffinity", "OSGetThreadPriority", "OSGetThreadSpecific", "OSSetThreadSpecific",
+				"OSBlockMove", "OSBlockSet", "memcpy", "memset", "memmove", "memcmp",
+				"OSMemoryBarrier", "OSEnforceInorderIO",
+			};
+			for (const char* name : kLeafCoreinitExports)
+			{
+				if (std::strcmp(funcName, name) == 0)
+				{
+					isLeaf = true;
+					break;
+				}
+			}
+		}
+		PoyoBridge::RegisterHleTrampoline(codeAddr, functionIndex, isLeaf);
 		// register mapped import
 		mappedFunctionImport_t newImport;
 		newImport.hash1 = mappedImportHash1;
@@ -798,6 +825,7 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 	uint32 opcode = (1 << 26) | (0xFFD0); // opcode for HLE: Unsupported import
 	memory_write<uint32>(codeStart + 0, opcode);
 	memory_write<uint32>(codeStart + 4, 0x4E800020);
+	PoyoBridge::RegisterHleTrampoline(codeStart + 0, 0xFFD0);
 	currentAddress += 8;
 	// write name of lib/function
 	sint32 libNameLength = std::min(128, (sint32)strlen(libName));
@@ -1726,6 +1754,39 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 		RPLLoader_HandleRelocs(rplLoaderContext, sharedImportTracking, 0);
 
 	RPLLoader_FlushMemory(rplLoaderContext);
+
+	static const bool s_precompileRpl = [] {
+		const char* v = std::getenv("CEMU_POYO_PRECOMPILE");
+		return !(v && v[0] == '0' && v[1] == '\0');
+	}();
+	if (s_precompileRpl && !resolveOnlyExports && PoyoBridge::IsEnabled() && rplLoaderContext->regionSize_text >= 4)
+	{
+		const uint32_t textStart = rplLoaderContext->regionMappingBase_text.GetMPTR();
+		const uint32_t textEnd = textStart + rplLoaderContext->regionSize_text;
+		std::vector<uint32_t> entries;
+		entries.reserve(rplLoaderContext->regionSize_text / 128);
+		for (uint32_t pc = textStart; pc < textEnd; pc += 4)
+		{
+			const uint32_t w = memory_readU32(pc);
+			// Direct `bl` call target inside this module's .text
+			if ((w >> 26) == 18u && (w & 3u) == 1u)
+			{
+				int32_t li = static_cast<int32_t>(w & 0x03FFFFFCu);
+				if (li & 0x02000000) li |= static_cast<int32_t>(0xFC000000u);
+				const uint32_t target = pc + static_cast<uint32_t>(li);
+				if (target >= textStart && target < textEnd)
+					entries.push_back(target);
+			}
+		}
+		std::sort(entries.begin(), entries.end());
+		entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+		if (!entries.empty())
+		{
+			cemuLog_log(LogType::Force, "[Poyo] Queuing {} function entries from {} for background precompile",
+				entries.size(), rplLoaderContext->moduleName);
+			PoyoBridge::PrecompileFunctions(entries.data(), entries.size());
+		}
+	}
 }
 
 void RPLLoader_LoadSectionDebugSymbols(RPLModule* rplLoaderContext, RPLFileSectionEntry* section, int symtabSectionIndex)

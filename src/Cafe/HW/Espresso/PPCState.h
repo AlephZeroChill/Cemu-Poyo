@@ -104,6 +104,7 @@ struct PPCInterpreter_t
 
 	// extra variables for recompiler
 	void* rspTemp;
+	void* poyoState;
 };
 
 // parameter access (legacy C style)

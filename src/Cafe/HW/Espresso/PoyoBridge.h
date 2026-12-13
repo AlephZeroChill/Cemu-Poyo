@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+
+struct PPCInterpreter_t;
+
+namespace PoyoBridge
+{
+	// True when CEMU_POYO=1 is set in the environment.
+	bool IsEnabled();
+
+	// Called from memory_init() when IsEnabled(): reserves the 4 GiB guest space + Poyo side tables below it.
+	uint8_t* ReserveGuestMemory();
+
+	// Called from MMU.cpp / coreinit_MemoryMapping.cpp whenever pages inside memory_base are mapped/unmapped.
+	void NotifyMemoryMapped(uint32_t address, uint32_t size, bool writable);
+	void NotifyMemoryUnmapped(uint32_t address, uint32_t size);
+
+	// Lifecycle (called from PPCRecompiler_init / PPCRecompiler_Shutdown).
+	void Init();
+	void Shutdown();
+
+	// Register a Cemu HLE trampoline at guest PC `codeAddr` for `hleFuncId`.
+	// Set isLeaf=true only for pure C leaf HLE functions that never switch fibers, invoke guest callbacks,
+	// invalidate code, or touch FPR/FPSCR/GQR/callee-saved registers.
+	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, bool isLeaf = false);
+
+	// Invalidate compiled code in [startAddress, endAddress).
+	void InvalidateRange(uint32_t startAddress, uint32_t endAddress);
+
+	// Queue guest function entry PCs for background precompilation.
+	void PrecompileFunctions(const uint32_t* pcs, size_t count);
+
+	// Per-fiber Poyo State lifetime (owned by coreinit::OSHostThread).
+	void* CreateThreadState();
+	void DestroyThreadState(void* state);
+
+	// Execute guest PPC code on `hCPU` until `remainingCycles <= 0` or `instructionPointer == 0` (callback exit).
+	// If `threadState` is null, looks up the current fiber's Poyo state (for nested PPCCore_executeCallbackInternal).
+	void ExecuteTimeslice(PPCInterpreter_t* hCPU, void* threadState = nullptr);
+}

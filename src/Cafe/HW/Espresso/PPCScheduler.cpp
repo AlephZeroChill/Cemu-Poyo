@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/CafeSystem.h"
 
 uint32 ppcThreadQuantum = 45000; // execute 45000 instructions before thread reschedule happens, this value can be overwritten by game profiles
@@ -79,13 +80,20 @@ PPCInterpreter_t* PPCCore_executeCallbackInternal(uint32 functionMPTR)
 		hCPU->skippedCycles = 0;
 		if (hCPU->remainingCycles > 0)
 		{
-			// try to enter recompiler immediately
-			PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer);
-			// execute any remaining instructions in interpreter
-			while ((--hCPU->remainingCycles) >= 0)
+			if (PoyoBridge::IsEnabled())
 			{
-				PPCInterpreterSlim_executeInstruction(hCPU);
-			};
+				PoyoBridge::ExecuteTimeslice(hCPU);
+			}
+			else
+			{
+				// try to enter recompiler immediately
+				PPCRecompiler_attemptEnter(hCPU, hCPU->instructionPointer);
+				// execute any remaining instructions in interpreter
+				while ((--hCPU->remainingCycles) >= 0)
+				{
+					PPCInterpreterSlim_executeInstruction(hCPU);
+				};
+			}
 		}
 		if (hCPU->instructionPointer == 0)
 		{

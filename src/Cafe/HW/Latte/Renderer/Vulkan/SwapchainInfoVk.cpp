@@ -1,3 +1,4 @@
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "SwapchainInfoVk.h"
 
 #include "config/CemuConfig.h"
@@ -340,6 +341,9 @@ VkExtent2D SwapchainInfoVk::ChooseSwapExtent(const VkSurfaceCapabilitiesKHR& cap
 VkPresentModeKHR SwapchainInfoVk::ChoosePresentMode(const std::vector<VkPresentModeKHR>& modes)
 {
 	m_maxQueued = 0;
+	// telemetry runs must never be throttled by the host display
+	if (FrameTelemetry::Enabled() && std::find(modes.cbegin(), modes.cend(), VK_PRESENT_MODE_IMMEDIATE_KHR) != modes.cend())
+		return VK_PRESENT_MODE_IMMEDIATE_KHR;
 	const auto vsyncState = (VSync)GetConfig().vsync.GetValue();
 	if (vsyncState == VSync::MAILBOX)
 	{

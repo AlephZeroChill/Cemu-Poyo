@@ -1,3 +1,4 @@
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "GX2.h"
@@ -66,6 +67,8 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	// Orochi Warriors seems to call GX2SwapScanBuffers on arbitrary threads/cores. The PM4 commands should go through to the GPU as long as there is no active display list and no other core is submitting commands simultaneously
 	// right now, we work around this by avoiding the infinite loop below (request counter incremented, but PM4 not sent)
 	uint32 coreIndex = coreinit::OSGetCoreId();
+	if (GX2::sGX2MainCoreIndex == coreIndex)
+		FrameTelemetry::OnGuestSwap();
 	if (GX2::sGX2MainCoreIndex == coreIndex)
 		LatteGPUState.sharedArea->flipRequestCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) + 1);
 

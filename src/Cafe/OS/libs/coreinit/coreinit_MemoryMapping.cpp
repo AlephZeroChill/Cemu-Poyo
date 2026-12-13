@@ -1,4 +1,5 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "util/MemMapper/MemMapper.h"
 
 #define OS_MAP_READ_ONLY		(1)
@@ -135,6 +136,7 @@ namespace coreinit
 			cemuLog_log(LogType::Force, "OSMapMemory failed");
 			return 0;
 		}
+		PoyoBridge::NotifyMemoryMapped(virtualAddress, size, mode == OS_MAP_READ_WRITE);
 		return 1;
 	}
 
@@ -147,6 +149,7 @@ namespace coreinit
 
 		uint8* virtualPtr = memory_getPointerFromVirtualOffset(virtualAddress);
 
+		PoyoBridge::NotifyMemoryUnmapped(virtualAddress, size);
 		MemMapper::FreeMemory(virtualPtr, size, true);
 		return 1;
 	}
