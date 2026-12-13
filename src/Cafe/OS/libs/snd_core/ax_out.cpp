@@ -2,6 +2,7 @@
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "audio/IAudioAPI.h"
 #include "config/CemuConfig.h"
+#include "config/LaunchSettings.h"
 #include "Common/CafeStaticVar.h"
 #include "Cafe/Rollback/Rollback.h"
 #include <cstring>
@@ -184,7 +185,7 @@ namespace snd_core
 		tempAudioBlockCounter++;
 		if (tempAudioBlockCounter == AX_FRAMES_PER_GROUP)
 		{
-			if(g_tvAudio)
+			if(g_tvAudio && !LaunchSettings::MuteAudioEnabled())
 				g_tvAudio->FeedBlock(tempTVChannelData);
 
 			tempAudioBlockCounter = 0;
@@ -322,7 +323,7 @@ namespace snd_core
 		tempDRCAudioBlockCounter++;
 		if (tempDRCAudioBlockCounter == AX_FRAMES_PER_GROUP)
 		{
-			if (g_padAudio)
+			if (g_padAudio && !LaunchSettings::MuteAudioEnabled())
 				g_padAudio->FeedBlock(tempDRCChannelData);
 
 			tempDRCAudioBlockCounter = 0;

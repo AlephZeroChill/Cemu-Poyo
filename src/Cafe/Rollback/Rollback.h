@@ -3,8 +3,17 @@
 #include "input/api/GameCube/GCPadStatus.h"
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
+
+namespace picojson
+{
+	class value;
+	using object = std::map<std::string, value>;
+}
 
 struct PPCInterpreter_t;
 
@@ -61,6 +70,28 @@ namespace Rollback
 
 	// Current rollback frame index (0 before active, monotonic per simulation frame, rewinds on rollback).
 	uint64_t GetSimFrame();
+	// Monotonic boot swap counter (increments on every rendered frame boundary from boot).
+	uint64_t GetBootSwapCount();
+	// Deterministic console RTC (seconds since 2000-01-01 UTC; default 2026-01-01 00:00:00 UTC).
+	uint64_t GetDeterministicRtcSecondsSince2000();
+
+	// Wait until GetBootSwapCount() >= targetFrame (returns true if reached, false on timeout).
+	bool WaitForBootFrame(uint64_t targetFrame, uint64_t timeoutMs);
+	// Pause/resume/step at clean frame boundaries (for BrawlOnline --harness-port).
+	void SetHarnessPaused(bool paused);
+	bool IsHarnessPaused();
+	void RequestHarnessFrameAdvance(uint64_t frames);
+
+	// Harness runtime netplay & timing diagnostics
+	std::optional<std::string> HarnessNetplayHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+	                                              int delay, bool gcMode, uint64_t startBootFrame);
+	std::optional<std::string> HarnessNetplayJoin(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+	                                              int slot, int delay, bool gcMode, uint64_t startBootFrame);
+	std::optional<std::string> HarnessNetplayStart();
+	void HarnessNetplayLeave();
+	void FillHarnessNetplayStatus(picojson::object& out);
+	void FillHarnessRollbackTimings(picojson::object& out);
+	void ShutdownAll();
 
 	// Returns true and writes deterministic input for (simFrame, channel) when rollback input override is active.
 	// Buttons use VPAD bitmask (0x8000=A, 0x4000=B, 0x2000=X, 0x1000=Y, etc.); stick in [-1, 1].

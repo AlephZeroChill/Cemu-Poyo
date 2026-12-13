@@ -9,6 +9,7 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "config/LaunchSettings.h"
 
 #include "poyo/engine.h"
 #include "poyo/state.h"
@@ -727,7 +728,13 @@ namespace PoyoBridge
 	{
 		static const bool enabled = [] {
 			const char* v = std::getenv("CEMU_POYO");
-			return v && v[0] != '\0' && v[0] != '0';
+			if (v && v[0] != '\0')
+				return v[0] != '0';
+			// Automatically engage Poyo JIT whenever BrawlOnline rollback/room netplay is launched via CLI/env.
+			if (LaunchSettings::HasBrawlOnlineRollbackMode())
+				return true;
+			const char* netPeer = std::getenv("CEMU_NET_PEER");
+			return netPeer && netPeer[0] != '\0';
 		}();
 		return enabled;
 	}

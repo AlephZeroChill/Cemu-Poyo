@@ -42,10 +42,40 @@ public:
 	static uint32 GetPPCRecLowerAddr() { return ppcRec_limitLowerAddr; };
 	static uint32 GetPPCRecUpperAddr() { return ppcRec_limitUpperAddr; };
 
+	// BrawlOnline.net launcher & harness integration options
+	static std::optional<fs::path> GetBrawlOnlineUserDir() { return s_brawlonline_user_dir; }
+	static std::optional<fs::path> GetBrawlOnlineDir() { return s_brawlonline_online_dir; }
+	static std::optional<std::string> GetModsRoomJson() { return s_mods_room_json; }
+	static std::optional<std::string> GetMachineSessionJson() { return s_machine_session_json; }
+	static std::optional<uint16> GetHarnessPort() { return s_harness_port; }
+	static std::optional<std::string> GetMatchmakingHost() { return s_mm_host; }
+	static std::optional<uint16> GetMatchmakingPort() { return s_mm_port; }
+	static bool UseDevServer() { return s_use_dev_server; }
+	static std::optional<int> GetInputDelay() { return s_input_delay; }
+	static std::optional<int> GetResimOptLevel() { return s_resim_opt_level; }
+	static bool RollbackNetplayEnabled() { return s_rollback_netplay; }
+	static bool MuteAudioEnabled() { return s_mute_audio; }
+	static std::optional<fs::path> GetLogFile() { return s_log_file; }
+	static bool HasBrawlOnlineRollbackMode();
+
 private:
 	inline static std::optional<fs::path> s_load_game_file{};
 	inline static std::optional<uint64> s_load_title_id{};
 	inline static std::optional<fs::path> s_mlc_path{};
+
+	inline static std::optional<fs::path> s_brawlonline_user_dir{};
+	inline static std::optional<fs::path> s_brawlonline_online_dir{};
+	inline static std::optional<std::string> s_mods_room_json{};
+	inline static std::optional<std::string> s_machine_session_json{};
+	inline static std::optional<uint16> s_harness_port{};
+	inline static std::optional<std::string> s_mm_host{};
+	inline static std::optional<uint16> s_mm_port{};
+	inline static bool s_use_dev_server = false;
+	inline static std::optional<int> s_input_delay{};
+	inline static std::optional<int> s_resim_opt_level{};
+	inline static bool s_rollback_netplay = false;
+	inline static bool s_mute_audio = false;
+	inline static std::optional<fs::path> s_log_file{};
 
 	inline static std::optional<bool> s_render_upside_down{};
 	inline static std::optional<bool> s_fullscreen{};

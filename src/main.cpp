@@ -11,6 +11,9 @@
 #include "input/InputManager.h"
 
 #include "Cafe/CafeSystem.h"
+#include "Cafe/Rollback/BrawlOnlineBridge.h"
+#include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/SaveList.h"
 
@@ -235,7 +238,10 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 	auto parse_rc = LaunchSettings::HandleCommandline(lpCmdLine);
 	if (parse_rc.has_value())
 		return *parse_rc;
+	BrawlOnline::Start();
+	RollbackHarness::Start();
 	WindowSystem::Create();
+	Rollback::ShutdownAll();
 	return 0;
 }
 
@@ -250,7 +256,10 @@ int main(int argc, char* argv[])
 	auto parse_rc = LaunchSettings::HandleCommandline(argc, argv);
 	if (parse_rc.has_value())
 		return *parse_rc;
+	BrawlOnline::Start();
+	RollbackHarness::Start();
 	WindowSystem::Create();
+	Rollback::ShutdownAll();
 	return 0;
 }
 
@@ -270,7 +279,10 @@ int main(int argc, char *argv[])
 	auto parse_rc = LaunchSettings::HandleCommandline(argc, argv);
   if (parse_rc.has_value())
 		return *parse_rc;
+	BrawlOnline::Start();
+	RollbackHarness::Start();
 	WindowSystem::Create();
+	Rollback::ShutdownAll();
 	return 0;
 }
 #endif

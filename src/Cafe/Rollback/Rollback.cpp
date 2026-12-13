@@ -1,6 +1,8 @@
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
@@ -16,16 +18,19 @@
 #include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "config/LaunchSettings.h"
 #include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -185,6 +190,12 @@ namespace Rollback
 		uint64_t g_nextAxCycle = 0;
 		uint64_t g_simFrame = 0;
 		uint64_t g_bootSwapCount = 0;
+		std::atomic<uint64_t> g_simFrameAtomic{0};
+		std::atomic<uint64_t> g_bootSwapCountAtomic{0};
+		std::mutex g_boundaryCvMtx;
+		std::condition_variable g_boundaryCv;
+		bool g_harnessPaused = false;
+		uint64_t g_harnessStepFrames = 0;
 		uint64_t g_prevRenderedHostMarker = 0;
 
 		CowTracker g_cow;
@@ -385,11 +396,19 @@ namespace Rollback
 		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
 		{
 			PadInput out{};
+			if (RollbackHarness::TryGetInjectedPad(g_net.LocalPlayer(), frameIdx, out))
+				return out;
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
 			if (g_net.IsGCMode())
 			{
 				GameCube::PadStatus gc{};
+				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc))
+				{
+					out.hasRawGC = true;
+					out.rawGC = gc;
+					return out;
+				}
 				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(0, gc, true))
 				{
 					out.hasRawGC = true;
@@ -503,7 +522,8 @@ namespace Rollback
 				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
 			}
 
-			if (captureMemoryDelta && (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop) && !g_resimulating.load(std::memory_order_relaxed))
+			const bool recordLiveNet = g_net.IsConnected() && g_test.saveMs.size() < 4096;
+			if (captureMemoryDelta && (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop || recordLiveNet) && !g_resimulating.load(std::memory_order_relaxed))
 			{
 				g_test.saveMs.push_back(static_cast<double>(NowNs() - t0) / 1e6);
 				g_test.saveCowMs.push_back(cowProf.totalMs);
@@ -565,7 +585,8 @@ namespace Rollback
 			}
 
 			const double ms = static_cast<double>(NowNs() - t0) / 1e6;
-			if (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop)
+			const bool recordLiveRestore = g_net.IsConnected() && g_test.restoreMs.size() < 4096;
+			if (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop || recordLiveRestore)
 			{
 				g_test.restoreMs.push_back(ms);
 				g_test.restoreCowMs.push_back(cowProf.totalMs);
@@ -597,7 +618,9 @@ namespace Rollback
 			const char* b = std::getenv("CEMU_ROLLBACK_TEST");
 			const char* c = std::getenv("CEMU_NET_PEER");
 			const char* d = std::getenv("CEMU_ROLLBACK_FUZZ");
-			return (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) || (d && d[0] && d[0] != '0');
+			return LaunchSettings::HasBrawlOnlineRollbackMode() ||
+			       LaunchSettings::GetHarnessPort().has_value() ||
+			       (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) || (d && d[0] && d[0] != '0');
 		}();
 		return enabled;
 	}
@@ -606,16 +629,24 @@ namespace Rollback
 	{
 		static const bool netEnabled = [] {
 			const char* c = std::getenv("CEMU_NET_PEER");
-			return c && c[0] != '\0';
+			return LaunchSettings::HasBrawlOnlineRollbackMode() || (c && c[0] != '\0');
 		}();
 		return netEnabled;
+	}
+
+	uint64_t GetDeterministicRtcSecondsSince2000()
+	{
+		InitConfigOnce();
+		const uint64_t unixSec = g_net.SessionRtc();
+		constexpr uint64_t kEpoch2000Unix = 946684800ULL;
+		return (unixSec > kEpoch2000Unix) ? (unixSec - kEpoch2000Unix) : 820454400ULL;
 	}
 
 	void InitDeterministicBootClock()
 	{
 		const char* db = std::getenv("CEMU_ROLLBACK_DETERMINISTIC_BOOT");
 		const bool detBoot = (db && db[0] && db[0] != '0');
-		if (!IsNetEnabled() && !detBoot)
+		if (!IsNetEnabled() && !detBoot && !LaunchSettings::GetHarnessPort().has_value())
 			return;
 		InitConfigOnce();
 		constexpr uint64_t kBootStartCycles = 1'000'000'000ULL;
@@ -731,17 +762,136 @@ namespace Rollback
 
 	uint64_t GetSimFrame()
 	{
-		return g_simFrame;
+		return g_simFrameAtomic.load(std::memory_order_acquire);
+	}
+
+	uint64_t GetBootSwapCount()
+	{
+		return g_bootSwapCountAtomic.load(std::memory_order_acquire);
+	}
+
+	bool WaitForBootFrame(uint64_t targetFrame, uint64_t timeoutMs)
+	{
+		std::unique_lock lk(g_boundaryCvMtx);
+		return g_boundaryCv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+			return g_bootSwapCountAtomic.load(std::memory_order_acquire) >= targetFrame;
+		});
+	}
+
+	void SetHarnessPaused(bool paused)
+	{
+		std::lock_guard lk(g_boundaryCvMtx);
+		g_harnessPaused = paused;
+		if (!paused)
+			g_harnessStepFrames = 0;
+		g_boundaryCv.notify_all();
+	}
+
+	bool IsHarnessPaused()
+	{
+		std::lock_guard lk(g_boundaryCvMtx);
+		return g_harnessPaused;
+	}
+
+	void RequestHarnessFrameAdvance(uint64_t frames)
+	{
+		std::lock_guard lk(g_boundaryCvMtx);
+		g_harnessStepFrames += frames;
+		g_boundaryCv.notify_all();
+	}
+
+	void NotifyBrawlOnlineRoomMembers(int localSlot, const std::vector<BrawlOnline::RoomMember>& members,
+	                                  const std::string& mmHost, uint16_t mmPort, const std::string& token, bool probed)
+	{
+		g_net.UpdateRoomMembers(localSlot, members, mmHost, mmPort, token, probed);
+	}
+
+	void NotifyBrawlOnlineInputDelay(int delay)
+	{
+		g_net.SetInputDelay(delay);
+	}
+
+	void NotifyBrawlOnlineController(const std::string& controller)
+	{
+		g_net.SetControllerMode(controller);
+	}
+
+	void NotifyBrawlOnlineRoomLeft()
+	{
+		g_net.StopSession();
+	}
+
+	std::string GetBrawlOnlineProbeState()
+	{
+		return g_net.ProbeState();
+	}
+
+	std::optional<std::string> HarnessNetplayHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+	                                              int delay, bool gcMode, uint64_t startBootFrame)
+	{
+		InitConfigOnce();
+		return g_net.ConfigureDirectHost(localPort, peerHost, peerPort, delay, gcMode, startBootFrame);
+	}
+
+	std::optional<std::string> HarnessNetplayJoin(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+	                                              int slot, int delay, bool gcMode, uint64_t startBootFrame)
+	{
+		InitConfigOnce();
+		return g_net.ConfigureDirectJoin(localPort, peerHost, peerPort, slot, delay, gcMode, startBootFrame);
+	}
+
+	std::optional<std::string> HarnessNetplayStart()
+	{
+		return g_net.RequestDirectStart();
+	}
+
+	void HarnessNetplayLeave()
+	{
+		g_net.StopSession();
+		g_sessionRunning.store(false, std::memory_order_release);
+		g_hasActiveNetOp = false;
+	}
+
+	void FillHarnessNetplayStatus(picojson::object& out)
+	{
+		out = g_net.BuildNetplayStatusJson();
+	}
+
+	void FillHarnessRollbackTimings(picojson::object& out)
+	{
+		out["save_ms_p50"] = picojson::value(Pct(g_test.saveMs, 0.50));
+		out["save_ms_p95"] = picojson::value(Pct(g_test.saveMs, 0.95));
+		out["save_ms_mean"] = picojson::value(Mean(g_test.saveMs));
+		out["save_samples"] = picojson::value(static_cast<double>(g_test.saveMs.size()));
+		out["restore_ms_p50"] = picojson::value(Pct(g_test.restoreMs, 0.50));
+		out["restore_ms_p95"] = picojson::value(Pct(g_test.restoreMs, 0.95));
+		out["restore_ms_mean"] = picojson::value(Mean(g_test.restoreMs));
+		out["restore_samples"] = picojson::value(static_cast<double>(g_test.restoreMs.size()));
+		out["hot_pages"] = picojson::value(static_cast<double>(g_cow.HotPageCount()));
+		out["opt_level"] = picojson::value(static_cast<double>(RollbackGameOpt::GetActiveOptLevel()));
+	}
+
+	void ShutdownAll()
+	{
+		g_net.Shutdown();
+		RollbackHarness::Shutdown();
+		BrawlOnline::Shutdown();
 	}
 
 	bool TryGetRollbackInput(int32_t channel, PadInput& out)
 	{
-		if (g_net.IsConnected() && g_hasActiveNetOp && (channel == 0 || channel == 1))
+		if (g_net.IsConnected() && g_hasActiveNetOp && channel >= 0 && channel < kMaxNetPlayers &&
+		    (g_activeNetOp.activeSlotMask & (1u << channel)))
 		{
 			if (g_net.IsGCMode())
 				return false;
 			out = g_activeNetOp.inputs[channel];
 			return true;
+		}
+		if (!g_net.IsConnected() && channel >= 0 && channel < kMaxNetPlayers)
+		{
+			if (RollbackHarness::TryGetInjectedPad(channel, g_bootSwapCountAtomic.load(std::memory_order_relaxed), out))
+				return true;
 		}
 		if (!g_sessionRunning.load(std::memory_order_relaxed) || channel != 0)
 			return false;
@@ -820,10 +970,16 @@ namespace Rollback
 
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out)
 	{
-		if (g_net.IsConnected() && g_net.IsGCMode() && g_hasActiveNetOp && (port == 0 || port == 1))
+		if (g_net.IsConnected() && g_net.IsGCMode() && g_hasActiveNetOp && port >= 0 && port < kMaxNetPlayers &&
+		    (g_activeNetOp.activeSlotMask & (1u << port)))
 		{
 			out = g_activeNetOp.gcInputs[port];
 			return true;
+		}
+		if (!g_net.IsConnected() && port >= 0 && port < kMaxNetPlayers)
+		{
+			if (RollbackHarness::TryGetInjectedGCPad(port, g_bootSwapCountAtomic.load(std::memory_order_relaxed), out))
+				return true;
 		}
 		if (!g_net.IsConnected() && g_sessionRunning.load(std::memory_order_relaxed) && (port == 0 || port == 1))
 		{
@@ -884,12 +1040,37 @@ namespace Rollback
 		g_pendingBoundary.store(false, std::memory_order_relaxed);
 		InitConfigOnce();
 		g_bootSwapCount++;
+		g_bootSwapCountAtomic.store(g_bootSwapCount, std::memory_order_release);
+		g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+		{
+			std::lock_guard lk(g_boundaryCvMtx);
+			g_boundaryCv.notify_all();
+		}
+
+		// Honor BrawlOnline room quit request (e.g. launcher clicked Leave / kicked / join refused)
+		if (BrawlOnline::TakeQuitRequest())
+		{
+			cemuLog_log(LogType::Force, "[BrawlOnline] Quit requested by room state; exiting cleanly");
+			ShutdownAll();
+			std::_Exit(0);
+		}
+
+		// Honor harness pause / frame_advance cleanly at frame boundary
+		{
+			std::unique_lock lk(g_boundaryCvMtx);
+			if (g_harnessPaused)
+			{
+				g_boundaryCv.wait(lk, [&] { return !g_harnessPaused || g_harnessStepFrames > 0; });
+				if (g_harnessPaused && g_harnessStepFrames > 0)
+					g_harnessStepFrames--;
+			}
+		}
 
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
 			if (g_net.IsConfigured())
 			{
-				if (g_bootSwapCount < g_net.StartBootFrame())
+				if (!g_net.ShouldAutoStartAtBoundary(g_bootSwapCount))
 					return;
 				// Freeze GPU & precompile, arm 4KiB hot-shadow CoW, and run BrawlOnline/GekkoNet handshake!
 				TCL::Rollback_WaitGpuIdle();
@@ -898,14 +1079,15 @@ namespace Rollback
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 					return;
 				g_simFrame = 0;
+				g_simFrameAtomic.store(0, std::memory_order_release);
 				ClearHistory();
+				RollbackGameOpt::OnRollbackArmed();
+				if (PoyoBridge::IsEnabled())
+					PoyoBridge::InstallResimSkipHooks();
 				const uint64_t ramHash0 = g_cow.GetRamXorHash();
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
-				RollbackGameOpt::OnRollbackArmed();
-				if (PoyoBridge::IsEnabled())
-					PoyoBridge::InstallResimSkipHooks();
 				g_sessionRunning.store(true, std::memory_order_release);
 
 				// Drive the very first GekkoNet step (Save(0) + Advance(0)) before leaving HandleBoundary!

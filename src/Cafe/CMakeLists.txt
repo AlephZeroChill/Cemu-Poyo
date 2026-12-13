@@ -116,12 +116,16 @@ add_library(CemuCafe
   HW/Latte/Core/LatteOverlay.h
   HW/Latte/Core/FrameTelemetry.cpp
   HW/Latte/Core/FrameTelemetry.h
+  Rollback/BrawlOnlineBridge.cpp
+  Rollback/BrawlOnlineBridge.h
   Rollback/Rollback.cpp
   Rollback/Rollback.h
   Rollback/RollbackCow.cpp
   Rollback/RollbackCow.h
   Rollback/RollbackGameOpt.cpp
   Rollback/RollbackGameOpt.h
+  Rollback/RollbackHarness.cpp
+  Rollback/RollbackHarness.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
@@ -671,9 +675,11 @@ target_link_libraries(CemuCafe PRIVATE
   ih264d
   poyo_runtime
   GekkoNet
+  brawlonline::enet
   zstd::zstd
   ${glslang_target}
   PUBLIC
+  brawlonline::picojson
   OpenSSL::SSL
 )
 

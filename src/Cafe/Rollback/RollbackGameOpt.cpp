@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/CafeSystem.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "config/LaunchSettings.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -84,6 +85,12 @@ namespace RollbackGameOpt
 
 		int ParseRequestedLevel()
 		{
+			if (const auto cliLevel = LaunchSettings::GetResimOptLevel(); cliLevel.has_value())
+			{
+				if (*cliLevel <= 0)
+					return 0;
+				return (*cliLevel >= 2) ? 2 : 1;
+			}
 			const char* env = std::getenv("CEMU_SMASH4_RESIM_OPT");
 			if (!env || !env[0])
 				env = std::getenv("CEMU_ROLLBACK_GAME_OPT");

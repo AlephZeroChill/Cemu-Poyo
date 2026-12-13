@@ -79,7 +79,21 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("force-interpreter", po::value<bool>()->implicit_value(true), "Force interpreter CPU emulation, disables recompiler. Useful for debugging purposes where you want to get accurate memory accesses and stack traces.")
 		("force-multicore-interpreter", po::value<bool>()->implicit_value(true), "Force multi-core interpreter CPU emulation, disables recompiler. Only useful for getting stack traces, but slightly faster than the single-core interpreter mode.")
 		("enable-gdbstub", po::value<bool>()->implicit_value(true), "Enable GDB stub to debug executables inside Cemu using an external debugger")
-		("open-debugger", po::value<bool>()->implicit_value(true), "Open the PPC debugger window on startup");
+		("open-debugger", po::value<bool>()->implicit_value(true), "Open the PPC debugger window on startup")
+
+		("user-dir", po::wvalue<std::wstring>(), "BrawlOnline User directory containing Online/{user.json,mods-request.json,mods-room.json}")
+		("online-dir", po::wvalue<std::wstring>(), "Direct path to BrawlOnline Online directory (overrides --user-dir/Online)")
+		("mods-room", po::value<std::string>(), "BrawlOnline --mods-room JSON payload (host or join an Other Games room)")
+		("machine-session", po::value<std::string>(), "BrawlOnline whole-machine rollback session JSON payload (direct 2-4P P2P)")
+		("harness-port", po::value<int>(), "Start BrawlOnline v1 JSON-over-TCP automation harness on 127.0.0.1:<port>")
+		("mm-host", po::value<std::string>(), "BrawlOnline matchmaking server host (default mm.brawlonline.net)")
+		("mm-port", po::value<int>(), "BrawlOnline matchmaking server UDP/ENet port (default 43113)")
+		("use-dev-server", po::value<bool>()->implicit_value(true), "Use local dev BrawlOnline server (127.0.0.1:43113)")
+		("input-delay", po::value<int>(), "Rollback input delay in frames (0-9)")
+		("resim-opt", po::value<int>(), "Game-specific resim optimization level (0=off, 1=exact visuals, 2=aggressive ResimHide)")
+		("rollback-netplay", po::value<bool>()->implicit_value(true), "Enable deterministic rollback + Poyo mode for netplay/harness sessions")
+		("mute-audio", po::value<bool>()->implicit_value(true), "Mute host audio output (auto-enabled with --harness-port unless PPR_HARNESS_AUDIO=1)")
+		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path");
 
 	po::options_description hidden{ "Hidden options" };
 	hidden.add_options()
@@ -199,6 +213,104 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		if (vm.count("open-debugger"))
 			s_open_debugger = vm["open-debugger"].as<bool>();
 
+		if (vm.count("user-dir"))
+		{
+			std::wstring tmp = vm["user-dir"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			s_brawlonline_user_dir = tmp;
+		}
+		else if (const char* envUser = std::getenv("CEMU_BRAWLONLINE_USER_DIR"); envUser && envUser[0])
+		{
+			s_brawlonline_user_dir = fs::path(boost::nowide::widen(envUser));
+		}
+
+		if (vm.count("online-dir"))
+		{
+			std::wstring tmp = vm["online-dir"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			s_brawlonline_online_dir = tmp;
+		}
+		else if (const char* envOnline = std::getenv("CEMU_BRAWLONLINE_ONLINE_DIR"); envOnline && envOnline[0])
+		{
+			s_brawlonline_online_dir = fs::path(boost::nowide::widen(envOnline));
+		}
+
+		if (vm.count("mods-room"))
+			s_mods_room_json = vm["mods-room"].as<std::string>();
+		else if (const char* envMods = std::getenv("PPR_MODS_ROOM"); envMods && envMods[0])
+			s_mods_room_json = envMods;
+
+		if (vm.count("machine-session"))
+			s_machine_session_json = vm["machine-session"].as<std::string>();
+		else if (const char* envMach = std::getenv("PPR_MACHINE_SESSION"); envMach && envMach[0])
+			s_machine_session_json = envMach;
+
+		if (vm.count("harness-port"))
+		{
+			const int p = vm["harness-port"].as<int>();
+			if (p > 0 && p <= 65535)
+				s_harness_port = static_cast<uint16>(p);
+		}
+		else if (const char* envHp = std::getenv("PPR_HARNESS_PORT"); envHp && envHp[0])
+		{
+			const int p = std::atoi(envHp);
+			if (p > 0 && p <= 65535)
+				s_harness_port = static_cast<uint16>(p);
+		}
+
+		if (vm.count("mm-host"))
+			s_mm_host = vm["mm-host"].as<std::string>();
+		else if (const char* envMmHost = std::getenv("CEMU_MM_HOST"); envMmHost && envMmHost[0])
+			s_mm_host = envMmHost;
+
+		if (vm.count("mm-port"))
+		{
+			const int p = vm["mm-port"].as<int>();
+			if (p > 0 && p <= 65535)
+				s_mm_port = static_cast<uint16>(p);
+		}
+		else if (const char* envMmPort = std::getenv("CEMU_MM_PORT"); envMmPort && envMmPort[0])
+		{
+			const int p = std::atoi(envMmPort);
+			if (p > 0 && p <= 65535)
+				s_mm_port = static_cast<uint16>(p);
+		}
+
+		if (vm.count("use-dev-server"))
+			s_use_dev_server = vm["use-dev-server"].as<bool>();
+
+		if (vm.count("input-delay"))
+		{
+			const int d = vm["input-delay"].as<int>();
+			if (d >= 0 && d <= 9)
+				s_input_delay = d;
+		}
+
+		if (vm.count("resim-opt"))
+			s_resim_opt_level = vm["resim-opt"].as<int>();
+
+		if (vm.count("rollback-netplay"))
+			s_rollback_netplay = vm["rollback-netplay"].as<bool>();
+
+		if (vm.count("mute-audio"))
+			s_mute_audio = vm["mute-audio"].as<bool>();
+		else if (s_harness_port.has_value())
+		{
+			// BrawlOnline harness contract: audio muted by default unless PPR_HARNESS_AUDIO=1.
+			const char* ha = std::getenv("PPR_HARNESS_AUDIO");
+			s_mute_audio = !(ha && ha[0] && ha[0] != '0');
+		}
+
+		if (vm.count("log-file"))
+		{
+			std::wstring tmp = vm["log-file"].as<std::wstring>();
+			if (!tmp.empty() && tmp.front() == L'=')
+				tmp.erase(tmp.begin());
+			s_log_file = tmp;
+		}
+
 		if (vm.count("forward-console-logging"))
 		{
 			requireConsole();
@@ -281,6 +393,11 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		return 1;
 	}
 	
+}
+
+bool LaunchSettings::HasBrawlOnlineRollbackMode()
+{
+	return s_rollback_netplay || s_mods_room_json.has_value() || s_machine_session_json.has_value();
 }
 
 bool LaunchSettings::ExtractorTool(std::wstring_view wud_path, std::string_view output_path, std::wstring_view log_path)

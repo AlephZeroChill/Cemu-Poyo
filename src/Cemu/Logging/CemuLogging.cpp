@@ -154,6 +154,13 @@ void cemuLog_thread()
 
 fs::path cemuLog_GetLogFilePath()
 {
+	if (const auto custom = LaunchSettings::GetLogFile(); custom.has_value() && !custom->empty())
+	{
+		std::error_code ec;
+		if (custom->has_parent_path())
+			fs::create_directories(custom->parent_path(), ec);
+		return *custom;
+	}
     return ActiveSettings::GetUserDataPath("log.txt");
 }
 

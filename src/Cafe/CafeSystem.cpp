@@ -374,9 +374,10 @@ void cemu_initForGame()
 	// determine cycle offset since 1.1.2000
 	if (Rollback::IsEnabled())
 	{
-		// Fixed deterministic epoch (2026-01-01 00:00:00 UTC) so peers across timezones match identically.
-		constexpr uint64 kFixedSecondsSince2000 = 820454400ULL;
-		ppcCyclesSince2000_UTC = kFixedSecondsSince2000 * (uint64)ESPRESSO_CORE_CLOCK;
+		// Fixed deterministic epoch (default 2026-01-01 00:00:00 UTC, matching BrawlOnline Machine::Options::rtc)
+		// so peers across timezones match identically.
+		const uint64 secondsSince2000 = Rollback::GetDeterministicRtcSecondsSince2000();
+		ppcCyclesSince2000_UTC = secondsSince2000 * (uint64)ESPRESSO_CORE_CLOCK;
 		ppcCyclesSince2000 = ppcCyclesSince2000_UTC;
 		ppcCyclesSince2000TimerClock = ppcCyclesSince2000 / 20ULL;
 		Rollback::InitDeterministicBootClock();

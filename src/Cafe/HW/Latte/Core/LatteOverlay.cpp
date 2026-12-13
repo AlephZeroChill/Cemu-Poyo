@@ -2,6 +2,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/Account/Account.h"
+#include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
 #include "WindowSystem.h"
@@ -514,10 +515,61 @@ void LatteOverlay_translateScreenPosition(ScreenPosition pos, const Vector2f& wi
 	}
 }
 
+void LatteOverlay_RenderBrawlOnlineHud(const BrawlOnline::HudSnapshot& hud, float fontSize)
+{
+	ImFont* font = ImGui_GetFont(fontSize);
+	if (!font)
+		return;
+	ImGui::PushFont(font);
+	ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always);
+	ImGui::SetNextWindowBgAlpha(0.72f);
+	constexpr ImGuiWindowFlags flags =
+		ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+		ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+		ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+	if (ImGui::Begin("##BrawlOnlineHud", nullptr, flags))
+	{
+		if (hud.inRoom && !hud.roomCode.empty())
+			ImGui::Text("BrawlOnline Room %s  |  P%d  |  Delay: %df", hud.roomCode.c_str(), hud.localSlot + 1, hud.inputDelay);
+		else
+			ImGui::Text("BrawlOnline Netplay  |  P%d/%d  |  Delay: %df", hud.localSlot + 1, hud.numPlayers, hud.inputDelay);
+
+		if (hud.connected)
+		{
+			if (hud.peerRttMs >= 0.0)
+				ImGui::Text("Ping: %.1f ms  |  RB: %llu (max %lluf)  |  F:%d",
+					hud.peerRttMs,
+					static_cast<unsigned long long>(hud.rollbacks),
+					static_cast<unsigned long long>(hud.maxRollbackDepth),
+					hud.gekkoFrame);
+			else
+				ImGui::Text("Connected  |  RB: %llu (max %lluf)  |  F:%d",
+					static_cast<unsigned long long>(hud.rollbacks),
+					static_cast<unsigned long long>(hud.maxRollbackDepth),
+					hud.gekkoFrame);
+		}
+		else
+		{
+			ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Status: %s",
+				hud.roomState.empty() ? "connecting..." : hud.roomState.c_str());
+		}
+
+		if (hud.desyncs > 0)
+			ImGui::TextColored(ImVec4(1.0f, 0.25f, 0.25f, 1.0f), "DESYNC DETECTED (%llu)",
+				static_cast<unsigned long long>(hud.desyncs));
+		if (!hud.error.empty())
+			ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", hud.error.c_str());
+	}
+	ImGui::End();
+	ImGui::PopFont();
+}
+
 void LatteOverlay_render(bool pad_view)
 {
 	const auto& config = GetConfig();
-	if(config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
+	const auto brawlHud = !pad_view ? BrawlOnline::GetHudSnapshot() : BrawlOnline::HudSnapshot{};
+	const bool showBrawlHud = brawlHud.active;
+	if (!showBrawlHud && config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
 		return;
 
 	sint32 w = 0, h = 0;
@@ -532,6 +584,12 @@ void LatteOverlay_render(bool pad_view)
 	const Vector2f window_size{ (float)w,(float)h };
 
 	float fontDPIScale = !pad_view ? WindowSystem::GetWindowDPIScale() : WindowSystem::GetPadDPIScale();
+
+	if (showBrawlHud)
+		LatteOverlay_RenderBrawlOnlineHud(brawlHud, 14.0f * fontDPIScale);
+
+	if (config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
+		return;
 
 	float overlayFontSize = 14.0f * (float)config.overlay.text_scale / 100.0f * fontDPIScale;
 
