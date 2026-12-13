@@ -1,6 +1,9 @@
 # Cemu-Poyo
 
-**Cemu-Poyo** is a fork of [Cemu](https://github.com/cemu-project/Cemu) built for low-latency, bit-exact **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
+> [!WARNING]
+> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork and is **not** ready for general daily use or public tournament play. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Only **Linux x86_64** has been tested so far (Windows x64 and macOS x64/ARM64 ports are untested on real hardware, and live WAN netplay has not yet been battle-tested). Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
+
+**Cemu-Poyo** is an experimental fork of [Cemu](https://github.com/cemu-project/Cemu) exploring low-latency, bit-exact **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
 
 ## What Makes Cemu-Poyo Different
 
@@ -19,7 +22,7 @@
   - Verified bit-exact rollback on **Super Smash Bros. for Wii U** (USA base v16 & v1.1.7/v304 + DLC), **Pokkén Tournament**, and **Tekken Tag Tournament 2**.
   - Optional Smash 4 USA v1.1.7 fast-boot straight to Character Select (`--boot-to-css`) and competitive singles ruleset defaults (`--competitive-rules`).
 
-> **Platform Status:** Tested and verified end-to-end on **Linux x86_64**. Cross-platform rollback, fiber, and networking ports for **Windows x64** and **macOS (x64 / ARM64)** are implemented and awaiting real-hardware CI verification.
+> **Platform Status:** Early testing has only been performed on **Linux x86_64** (headless and local loopback). Cross-platform rollback, fiber, and networking ports for **Windows x64** and **macOS (x64 / ARM64)** are implemented but uncompiled/untested on real hardware.
 
 ---
 
