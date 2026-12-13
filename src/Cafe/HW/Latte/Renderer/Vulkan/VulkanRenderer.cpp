@@ -32,8 +32,11 @@
 #include "Cafe/TitleList/GameInfo.h"
 
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
+#include "Cafe/Rollback/Rollback.h"
 
+#include <condition_variable>
 #include <cstdint>
+#include <thread>
 #include <glslang/Public/ShaderLang.h>
 
 #ifndef VK_API_VERSION_MAJOR
@@ -894,6 +897,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 VulkanRenderer::~VulkanRenderer()
 {
+	ShutdownDecoupledPresent();
 	SubmitCommandBuffer();
 	WaitDeviceIdle();
 	WaitCommandBufferFinished(GetCurrentCommandBufferId());
@@ -1747,8 +1751,651 @@ void VulkanRenderer::CreateCommandBuffers()
 
 bool VulkanRenderer::IsSwapchainInfoValid(bool mainWindow) const
 {
+	if (mainWindow && m_mainDecoupledPresent)
+		return true;
 	auto& chainInfo = GetChainInfoPtr(mainWindow);
 	return chainInfo && chainInfo->IsValid();
+}
+
+struct VulkanRenderer::DecoupledPresentState
+{
+	static constexpr int kRingSize = 3;
+	static constexpr int kPresentInFlight = 3;
+
+	struct Slot
+	{
+		VkImage image = VK_NULL_HANDLE;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		VkImageView view = VK_NULL_HANDLE;
+		VkFramebuffer framebuffer = VK_NULL_HANDLE;
+		VkExtent2D extent{};
+		bool hasDefinedImage = false;
+	};
+
+	VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
+	VkRenderPass renderPass = VK_NULL_HANDLE;
+	Slot slots[kRingSize]{};
+
+	std::mutex stateMutex;
+	std::condition_variable stateCv;
+	int drawingSlot = -1;
+	int latestSlot = -1;
+	int presentingSlot = -1;
+	uint64_t publishedSeq = 0;
+	uint64_t presentedSeq = 0;
+	bool stopRequested = false;
+	bool nullPresent = false;
+
+	VkCommandPool presentCmdPool = VK_NULL_HANDLE;
+	VkCommandBuffer presentCmdBufs[kPresentInFlight]{};
+	VkFence presentFences[kPresentInFlight]{};
+	int presentIdx = 0;
+	std::thread presentThread;
+
+	void DestroySlot(VkDevice device, Slot& s)
+	{
+		if (s.framebuffer != VK_NULL_HANDLE)
+		{
+			vkDestroyFramebuffer(device, s.framebuffer, nullptr);
+			s.framebuffer = VK_NULL_HANDLE;
+		}
+		if (s.view != VK_NULL_HANDLE)
+		{
+			vkDestroyImageView(device, s.view, nullptr);
+			s.view = VK_NULL_HANDLE;
+		}
+		if (s.image != VK_NULL_HANDLE)
+		{
+			vkDestroyImage(device, s.image, nullptr);
+			s.image = VK_NULL_HANDLE;
+		}
+		if (s.memory != VK_NULL_HANDLE)
+		{
+			vkFreeMemory(device, s.memory, nullptr);
+			s.memory = VK_NULL_HANDLE;
+		}
+		s.extent = { 0, 0 };
+		s.hasDefinedImage = false;
+	}
+
+	bool CreateSlot(VulkanRenderer& renderer, Slot& s, VkExtent2D ext)
+	{
+		VkDevice device = renderer.GetLogicalDevice();
+		DestroySlot(device, s);
+		if (ext.width == 0 || ext.height == 0)
+			return false;
+
+		VkImageCreateInfo imgInfo{};
+		imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+		imgInfo.imageType = VK_IMAGE_TYPE_2D;
+		imgInfo.format = format;
+		imgInfo.extent = { ext.width, ext.height, 1 };
+		imgInfo.mipLevels = 1;
+		imgInfo.arrayLayers = 1;
+		imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+		imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+		imgInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		if (vkCreateImage(device, &imgInfo, nullptr, &s.image) != VK_SUCCESS)
+			return false;
+
+		VkMemoryRequirements memReq{};
+		vkGetImageMemoryRequirements(device, s.image, &memReq);
+		uint32 memIndex = 0;
+		if (!renderer.memoryManager->FindMemoryType(memReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memIndex))
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+
+		VkMemoryAllocateInfo allocInfo{};
+		allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		allocInfo.allocationSize = memReq.size;
+		allocInfo.memoryTypeIndex = memIndex;
+		if (vkAllocateMemory(device, &allocInfo, nullptr, &s.memory) != VK_SUCCESS)
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+		if (vkBindImageMemory(device, s.image, s.memory, 0) != VK_SUCCESS)
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+
+		VkImageViewCreateInfo viewInfo{};
+		viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		viewInfo.image = s.image;
+		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		viewInfo.format = format;
+		viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		viewInfo.subresourceRange.baseMipLevel = 0;
+		viewInfo.subresourceRange.levelCount = 1;
+		viewInfo.subresourceRange.baseArrayLayer = 0;
+		viewInfo.subresourceRange.layerCount = 1;
+		if (vkCreateImageView(device, &viewInfo, nullptr, &s.view) != VK_SUCCESS)
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+
+		VkFramebufferCreateInfo fbInfo{};
+		fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fbInfo.renderPass = renderPass;
+		fbInfo.attachmentCount = 1;
+		fbInfo.pAttachments = &s.view;
+		fbInfo.width = ext.width;
+		fbInfo.height = ext.height;
+		fbInfo.layers = 1;
+		if (vkCreateFramebuffer(device, &fbInfo, nullptr, &s.framebuffer) != VK_SUCCESS)
+		{
+			DestroySlot(device, s);
+			return false;
+		}
+
+		s.extent = ext;
+		s.hasDefinedImage = false;
+		return true;
+	}
+};
+
+bool VulkanRenderer::ShouldUseDecoupledPresent() const
+{
+	if (!m_mainSwapchainInfo || !m_mainSwapchainInfo->IsValid())
+		return false;
+	if (const char* env = std::getenv("CEMU_VK_PRESENT_THREAD"); env && env[0])
+		return env[0] != '0';
+	return Rollback::IsEnabled();
+}
+
+void VulkanRenderer::InitDecoupledPresent()
+{
+	if (!ShouldUseDecoupledPresent())
+		return;
+
+	auto state = std::make_unique<DecoupledPresentState>();
+	state->format = m_mainSwapchainInfo->m_surfaceFormat.format;
+	if (const char* np = std::getenv("CEMU_VK_NULL_PRESENT"); np && np[0] && np[0] != '0')
+		state->nullPresent = true;
+
+	VkAttachmentDescription colorAttachment{};
+	colorAttachment.format = state->format;
+	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+
+	VkAttachmentReference colorRef{};
+	colorRef.attachment = 0;
+	colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	VkSubpassDescription subpass{};
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorRef;
+
+	// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
+	VkSubpassDependency depIn{};
+	depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
+	depIn.dstSubpass = 0;
+	depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+	VkSubpassDependency depOut{};
+	depOut.srcSubpass = 0;
+	depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
+	depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+	VkSubpassDependency deps[2] = { depIn, depOut };
+
+	VkRenderPassCreateInfo rpInfo{};
+	rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	rpInfo.attachmentCount = 1;
+	rpInfo.pAttachments = &colorAttachment;
+	rpInfo.subpassCount = 1;
+	rpInfo.pSubpasses = &subpass;
+	rpInfo.dependencyCount = 2;
+	rpInfo.pDependencies = deps;
+	if (vkCreateRenderPass(m_logicalDevice, &rpInfo, nullptr, &state->renderPass) != VK_SUCCESS)
+	{
+		cemuLog_log(LogType::Force, "[Vulkan] Failed to create offscreen present renderpass; falling back to direct present");
+		return;
+	}
+
+	const VkExtent2D initExt = m_mainSwapchainInfo->getExtent();
+	for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
+	{
+		if (!state->CreateSlot(*this, state->slots[i], initExt))
+		{
+			for (int j = 0; j < DecoupledPresentState::kRingSize; ++j)
+				state->DestroySlot(m_logicalDevice, state->slots[j]);
+			vkDestroyRenderPass(m_logicalDevice, state->renderPass, nullptr);
+			cemuLog_log(LogType::Force, "[Vulkan] Failed to create offscreen present ring slots; falling back to direct present");
+			return;
+		}
+	}
+
+	VkCommandPoolCreateInfo poolInfo{};
+	poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	poolInfo.queueFamilyIndex = m_indices.graphicsFamily;
+	poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	if (vkCreateCommandPool(m_logicalDevice, &poolInfo, nullptr, &state->presentCmdPool) != VK_SUCCESS)
+	{
+		for (int j = 0; j < DecoupledPresentState::kRingSize; ++j)
+			state->DestroySlot(m_logicalDevice, state->slots[j]);
+		vkDestroyRenderPass(m_logicalDevice, state->renderPass, nullptr);
+		return;
+	}
+
+	VkCommandBufferAllocateInfo cbInfo{};
+	cbInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cbInfo.commandPool = state->presentCmdPool;
+	cbInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cbInfo.commandBufferCount = DecoupledPresentState::kPresentInFlight;
+	if (vkAllocateCommandBuffers(m_logicalDevice, &cbInfo, state->presentCmdBufs) != VK_SUCCESS)
+	{
+		vkDestroyCommandPool(m_logicalDevice, state->presentCmdPool, nullptr);
+		for (int j = 0; j < DecoupledPresentState::kRingSize; ++j)
+			state->DestroySlot(m_logicalDevice, state->slots[j]);
+		vkDestroyRenderPass(m_logicalDevice, state->renderPass, nullptr);
+		return;
+	}
+
+	VkFenceCreateInfo fenceInfo{};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+	for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
+	{
+		if (vkCreateFence(m_logicalDevice, &fenceInfo, nullptr, &state->presentFences[i]) != VK_SUCCESS)
+			UnrecoverableError("Failed to create decoupled present fence");
+	}
+
+	m_mainDecoupledPresent = std::move(state);
+	m_mainDecoupledPresent->presentThread = std::thread(&VulkanRenderer::DecoupledPresentThreadFunc, this);
+	cemuLog_log(LogType::Force, "[Vulkan] Decoupled {}-slot offscreen present ring + Present thread enabled ({}x{}, nullPresent={})",
+		DecoupledPresentState::kRingSize, initExt.width, initExt.height, m_mainDecoupledPresent->nullPresent ? "on" : "off");
+}
+
+void VulkanRenderer::ShutdownDecoupledPresent()
+{
+	if (!m_mainDecoupledPresent)
+		return;
+
+	auto& st = *m_mainDecoupledPresent;
+	{
+		std::lock_guard<std::mutex> lock(st.stateMutex);
+		st.stopRequested = true;
+	}
+	st.stateCv.notify_all();
+	if (st.presentThread.joinable())
+		st.presentThread.join();
+
+	WaitDeviceIdle();
+	for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
+	{
+		if (st.presentFences[i] != VK_NULL_HANDLE)
+			vkDestroyFence(m_logicalDevice, st.presentFences[i], nullptr);
+	}
+	if (st.presentCmdPool != VK_NULL_HANDLE)
+		vkDestroyCommandPool(m_logicalDevice, st.presentCmdPool, nullptr);
+	for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
+		st.DestroySlot(m_logicalDevice, st.slots[i]);
+	if (st.renderPass != VK_NULL_HANDLE)
+		vkDestroyRenderPass(m_logicalDevice, st.renderPass, nullptr);
+
+	m_mainDecoupledPresent.reset();
+}
+
+bool VulkanRenderer::AcquireOffscreenSlot()
+{
+	auto& st = *m_mainDecoupledPresent;
+	if (st.drawingSlot != -1)
+		return true;
+
+	int width = 0, height = 0;
+	WindowSystem::GetWindowPhysSize(width, height);
+	VkExtent2D desiredExt = st.slots[0].extent;
+	if (width > 0 && height > 0)
+		desiredExt = { (uint32)width, (uint32)height };
+
+	if (desiredExt.width != st.slots[0].extent.width || desiredExt.height != st.slots[0].extent.height)
+	{
+		// Window resized: drain in-flight work cleanly and resize all 3 offscreen slots
+		SubmitCommandBuffer();
+		{
+			std::unique_lock<std::mutex> lock(st.stateMutex);
+			st.latestSlot = -1;
+			st.stateCv.wait(lock, [&] { return st.presentingSlot == -1 || st.stopRequested; });
+			WaitDeviceIdle();
+			for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
+				st.CreateSlot(*this, st.slots[i], desiredExt);
+			st.drawingSlot = 0;
+		}
+		return st.slots[0].image != VK_NULL_HANDLE;
+	}
+
+	std::lock_guard<std::mutex> lock(st.stateMutex);
+	for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
+	{
+		if (i != st.latestSlot && i != st.presentingSlot)
+		{
+			st.drawingSlot = i;
+			st.slots[i].hasDefinedImage = false;
+			return true;
+		}
+	}
+	return false;
+}
+
+void VulkanRenderer::PublishOffscreenSlot()
+{
+	auto& st = *m_mainDecoupledPresent;
+	if (!AcquireOffscreenSlot())
+		return;
+
+	auto& slot = st.slots[st.drawingSlot];
+	if (!slot.hasDefinedImage)
+	{
+		VkClearColorValue clearColor{ 0, 0, 0, 0 };
+		ClearColorImageRaw(slot.image, 0, 0, clearColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		slot.hasDefinedImage = true;
+	}
+
+	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
+	SubmitCommandBuffer();
+
+	// Bound LatteThread to <= 1 frame of GPU work ahead (pure GPU render time, never WSI VBlank)
+	WaitCommandBufferFinished(m_commandBufferIDOfPrevFrame);
+	m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
+
+	{
+		std::lock_guard<std::mutex> lock(st.stateMutex);
+		slot.hasDefinedImage = false;
+		st.latestSlot = st.drawingSlot;
+		st.drawingSlot = -1;
+		++st.publishedSeq;
+	}
+	st.stateCv.notify_one();
+}
+
+bool VulkanRenderer::UpdatePresentSwapchain()
+{
+	auto& chainInfo = *m_mainSwapchainInfo;
+	int width = 0, height = 0;
+	WindowSystem::GetWindowPhysSize(width, height);
+	if (width <= 0 || height <= 0)
+		return false;
+
+	bool stateChanged = chainInfo.m_shouldRecreate;
+	const auto configValue = (SwapchainInfoVk::VSync)GetConfig().vsync.GetValue();
+	if (chainInfo.m_vsyncState != configValue)
+		stateChanged = true;
+
+	const auto extent = chainInfo.getExtent();
+	if ((uint32)width != extent.width || (uint32)height != extent.height)
+		stateChanged = true;
+
+	if (stateChanged)
+	{
+		try
+		{
+			WaitDeviceIdle();
+			chainInfo.swapchainImageIndex = (uint32)-1;
+			chainInfo.Cleanup();
+			chainInfo.m_desiredExtent = { width, height };
+			chainInfo.Create();
+		}
+		catch (const std::exception&)
+		{
+			return false;
+		}
+		chainInfo.m_shouldRecreate = false;
+		chainInfo.m_vsyncState = configValue;
+	}
+	return chainInfo.IsValid();
+}
+
+void VulkanRenderer::DecoupledPresentThreadFunc()
+{
+	SetThreadName("vkPresentThread");
+	auto& st = *m_mainDecoupledPresent;
+
+	while (true)
+	{
+		VkImage srcImage = VK_NULL_HANDLE;
+		VkExtent2D srcExtent{};
+		{
+			std::unique_lock<std::mutex> lock(st.stateMutex);
+			st.stateCv.wait(lock, [&] { return st.stopRequested || st.latestSlot != -1; });
+			if (st.stopRequested)
+				break;
+			st.presentingSlot = st.latestSlot;
+			st.latestSlot = -1;
+			st.presentedSeq = st.publishedSeq;
+			srcImage = st.slots[st.presentingSlot].image;
+			srcExtent = st.slots[st.presentingSlot].extent;
+		}
+
+		auto releaseSlot = [&] {
+			std::lock_guard<std::mutex> lock(st.stateMutex);
+			st.presentingSlot = -1;
+			st.stateCv.notify_all();
+		};
+
+		if (st.nullPresent || srcImage == VK_NULL_HANDLE || !m_mainSwapchainInfo)
+		{
+			releaseSlot();
+			continue;
+		}
+
+		if (!UpdatePresentSwapchain())
+		{
+			releaseSlot();
+			continue;
+		}
+
+		auto& chainInfo = *m_mainSwapchainInfo;
+		if (!chainInfo.AcquireImage())
+		{
+			releaseSlot();
+			continue;
+		}
+
+		const uint32 swapIdx = chainInfo.swapchainImageIndex;
+		const VkImage dstImage = chainInfo.m_swapchainImages[swapIdx];
+		const VkExtent2D dstExtent = chainInfo.getExtent();
+
+		const int pIdx = st.presentIdx;
+		VkFence fence = st.presentFences[pIdx];
+		vkWaitForFences(m_logicalDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+		vkResetFences(m_logicalDevice, 1, &fence);
+
+		VkCommandBuffer cmd = st.presentCmdBufs[pIdx];
+		vkResetCommandBuffer(cmd, 0);
+		VkCommandBufferBeginInfo beginInfo{};
+		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		vkBeginCommandBuffer(cmd, &beginInfo);
+
+		VkImageMemoryBarrier preBarriers[2]{};
+		preBarriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		preBarriers[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		preBarriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		preBarriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		preBarriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+		preBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		preBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		preBarriers[0].image = srcImage;
+		preBarriers[0].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+		preBarriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		preBarriers[1].srcAccessMask = 0;
+		preBarriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		preBarriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		preBarriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		preBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		preBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		preBarriers[1].image = dstImage;
+		preBarriers[1].subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+		vkCmdPipelineBarrier(cmd,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			0, 0, nullptr, 0, nullptr, 2, preBarriers);
+
+		if (srcExtent.width == dstExtent.width && srcExtent.height == dstExtent.height)
+		{
+			VkImageCopy copyRegion{};
+			copyRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			copyRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			copyRegion.extent = { dstExtent.width, dstExtent.height, 1 };
+			vkCmdCopyImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+		}
+		else
+		{
+			VkImageBlit blitRegion{};
+			blitRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			blitRegion.srcOffsets[1] = { (sint32)srcExtent.width, (sint32)srcExtent.height, 1 };
+			blitRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			blitRegion.dstOffsets[1] = { (sint32)dstExtent.width, (sint32)dstExtent.height, 1 };
+			vkCmdBlitImage(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blitRegion, VK_FILTER_LINEAR);
+		}
+
+		VkImageMemoryBarrier postBarrier{};
+		postBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		postBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		postBarrier.dstAccessMask = 0;
+		postBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		postBarrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		postBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		postBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		postBarrier.image = dstImage;
+		postBarrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+		vkCmdPipelineBarrier(cmd,
+			VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			0, 0, nullptr, 0, nullptr, 1, &postBarrier);
+
+		vkEndCommandBuffer(cmd);
+
+		VkSemaphore acquireSem = chainInfo.ConsumeAcquireSemaphore();
+		VkSemaphore presentSem = chainInfo.m_presentSemaphores[swapIdx];
+		const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+		VkSubmitInfo submitInfo{};
+		submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submitInfo.commandBufferCount = 1;
+		submitInfo.pCommandBuffers = &cmd;
+		if (acquireSem != VK_NULL_HANDLE)
+		{
+			submitInfo.waitSemaphoreCount = 1;
+			submitInfo.pWaitSemaphores = &acquireSem;
+			submitInfo.pWaitDstStageMask = &waitStage;
+		}
+		submitInfo.signalSemaphoreCount = 1;
+		submitInfo.pSignalSemaphores = &presentSem;
+
+		VkPresentIdKHR presentId{};
+		VkPresentInfoKHR presentInfo{};
+		presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+		presentInfo.swapchainCount = 1;
+		presentInfo.pSwapchains = &chainInfo.m_swapchain;
+		presentInfo.pImageIndices = &swapIdx;
+		presentInfo.waitSemaphoreCount = 1;
+		presentInfo.pWaitSemaphores = &presentSem;
+
+		// Any blocking vkWaitForPresentKHR happens outside m_queueSubmitMutex so LatteThread is never stalled
+		if (m_featureControl.deviceExtensions.present_wait && chainInfo.m_maxQueued > 0)
+		{
+			presentId.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR;
+			presentId.swapchainCount = 1;
+			presentId.pPresentIds = &chainInfo.m_presentId;
+			presentInfo.pNext = &presentId;
+
+			if (chainInfo.m_queueDepth >= chainInfo.m_maxQueued)
+			{
+				uint64 waitFrameId = chainInfo.m_presentId - chainInfo.m_queueDepth;
+				vkWaitForPresentKHR(m_logicalDevice, chainInfo.m_swapchain, waitFrameId, 40'000'000);
+				chainInfo.m_queueDepth--;
+			}
+		}
+
+		VkResult presentRes = VK_SUCCESS;
+		{
+			std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
+			VkResult submitRes = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, fence);
+			if (submitRes != VK_SUCCESS)
+				UnrecoverableError(fmt::format("Decoupled present vkQueueSubmit failed: {}", (sint32)submitRes).c_str());
+			presentRes = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+		}
+
+		if (presentRes == VK_ERROR_OUT_OF_DATE_KHR || presentRes == VK_SUBOPTIMAL_KHR)
+			chainInfo.m_shouldRecreate = true;
+		if (presentRes >= 0)
+		{
+			chainInfo.m_queueDepth++;
+			chainInfo.m_presentId++;
+		}
+		chainInfo.swapchainImageIndex = (uint32)-1;
+		st.presentIdx = (pIdx + 1) % DecoupledPresentState::kPresentInFlight;
+
+		releaseSlot();
+	}
+}
+
+VkRenderPass VulkanRenderer::GetRenderTargetRenderPass(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->renderPass;
+	return GetChainInfo(mainWindow).m_swapchainRenderPass;
+}
+
+VkFramebuffer VulkanRenderer::GetRenderTargetFramebuffer(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->slots[m_mainDecoupledPresent->drawingSlot].framebuffer;
+	auto& chainInfo = GetChainInfo(mainWindow);
+	return chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex];
+}
+
+VkImage VulkanRenderer::GetRenderTargetImage(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->slots[m_mainDecoupledPresent->drawingSlot].image;
+	auto& chainInfo = GetChainInfo(mainWindow);
+	return chainInfo.m_swapchainImages[chainInfo.swapchainImageIndex];
+}
+
+VkExtent2D VulkanRenderer::GetRenderTargetExtent(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->slots[m_mainDecoupledPresent->drawingSlot].extent;
+	return GetChainInfo(mainWindow).getExtent();
+}
+
+bool VulkanRenderer::HasDefinedRenderTargetImage(bool mainWindow) const
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		return m_mainDecoupledPresent->slots[m_mainDecoupledPresent->drawingSlot].hasDefinedImage;
+	return GetChainInfo(mainWindow).hasDefinedSwapchainImage;
+}
+
+void VulkanRenderer::SetHasDefinedRenderTargetImage(bool mainWindow, bool defined)
+{
+	if (mainWindow && m_mainDecoupledPresent)
+		m_mainDecoupledPresent->slots[m_mainDecoupledPresent->drawingSlot].hasDefinedImage = defined;
+	else
+		GetChainInfo(mainWindow).hasDefinedSwapchainImage = defined;
 }
 
 
@@ -1853,14 +2500,15 @@ void VulkanRenderer::ImguiInit()
 	VkRenderPass prevRenderPass = m_imguiRenderPass;
 
 	VkAttachmentDescription colorAttachment = {};
-	colorAttachment.format = m_mainSwapchainInfo->m_surfaceFormat.format;
+	colorAttachment.format = m_mainDecoupledPresent ? m_mainDecoupledPresent->format : m_mainSwapchainInfo->m_surfaceFormat.format;
 	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
 	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	const VkImageLayout imguiLayout = m_mainDecoupledPresent ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	colorAttachment.initialLayout = imguiLayout;
+	colorAttachment.finalLayout = imguiLayout;
 
 	VkAttachmentReference colorAttachmentRef = {};
 	colorAttachmentRef.attachment = 0;
@@ -1888,7 +2536,7 @@ void VulkanRenderer::ImguiInit()
 	info.Queue = m_presentQueue;
 	info.PipelineCache = m_pipeline_cache;
 	info.DescriptorPool = m_descriptorPool;
-	info.MinImageCount = m_mainSwapchainInfo->m_swapchainImages.size();
+	info.MinImageCount = m_mainDecoupledPresent ? DecoupledPresentState::kRingSize : m_mainSwapchainInfo->m_swapchainImages.size();
 	info.ImageCount = info.MinImageCount;
 
 	ImGui_ImplVulkan_Init(&info, m_imguiRenderPass);
@@ -1902,12 +2550,14 @@ void VulkanRenderer::Initialize()
 	Renderer::Initialize();
 	InitFirstCommandBuffer();
 	CreatePipelineCache();
+	InitDecoupledPresent();
 	ImguiInit();
 	CreateNullObjects();
 }
 
 void VulkanRenderer::Shutdown()
 {
+	ShutdownDecoupledPresent();
 	SubmitCommandBuffer();
 	WaitDeviceIdle();
 	// stop compilation threads
@@ -2091,8 +2741,6 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 	if (!Renderer::ImguiBegin(mainWindow))
 		return false;
 
-	auto& chainInfo = GetChainInfo(mainWindow);
-
 	if (!AcquireNextSwapchainImage(mainWindow))
 		return false;
 
@@ -2100,7 +2748,7 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 	m_state.currentPipeline = VK_NULL_HANDLE;
 
 	ImGui_ImplVulkan_CreateFontsTexture(m_state.currentCommandBuffer);
-	ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex], chainInfo.getExtent());
+	ImGui_ImplVulkan_NewFrame(m_state.currentCommandBuffer, GetRenderTargetFramebuffer(mainWindow), GetRenderTargetExtent(mainWindow));
 	ImGui_UpdateWindowInformation(mainWindow);
 	ImGui::NewFrame();
 	return true;
@@ -2109,7 +2757,11 @@ bool VulkanRenderer::ImguiBegin(bool mainWindow)
 void VulkanRenderer::ImguiEnd()
 {
 	ImGui::Render();
-	ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
+	{
+		// ImGui_ImplVulkan_RenderDrawData may call vkDeviceWaitIdle() when resizing dynamic vertex buffers
+		std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
+		ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
+	}
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -2156,13 +2808,12 @@ bool VulkanRenderer::BeginFrame(bool mainWindow)
 	if (!AcquireNextSwapchainImage(mainWindow))
 		return false;
 
-	auto& chainInfo = GetChainInfo(mainWindow);
-
 	VkClearColorValue clearColor{ 0, 0, 0, 0 };
-	ClearColorImageRaw(chainInfo.m_swapchainImages[chainInfo.swapchainImageIndex], 0, 0, clearColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+	const VkImageLayout targetLayout = (mainWindow && m_mainDecoupledPresent) ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	ClearColorImageRaw(GetRenderTargetImage(mainWindow), 0, 0, clearColor, VK_IMAGE_LAYOUT_UNDEFINED, targetLayout);
 
-	// mark current swapchain image as well defined
-	chainInfo.hasDefinedSwapchainImage = true;
+	// mark current target image as well defined
+	SetHasDefinedRenderTargetImage(mainWindow, true);
 
 	return true;
 }
@@ -2268,19 +2919,33 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 		submitInfo.pSignalSemaphores = &m_commandBufferSemaphores[m_commandBufferIndex]; // signal current
 	}
 
-	// wait for previous command buffer semaphore
+	// wait for previous command buffer semaphore (plus any pending direct-swapchain acquire semaphore)
 	VkSemaphore prevSem = GetLastSubmittedCmdBufferSemaphore();
-	const VkPipelineStageFlags semWaitStageMask[2] = { VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT };
-	VkSemaphore waitSemArray[2];
+	const VkPipelineStageFlags semWaitStageMask[3] = {
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+	};
+	VkSemaphore waitSemArray[3];
 	submitInfo.waitSemaphoreCount = 0;
 	if (m_numSubmittedCmdBuffers > 0)
 		waitSemArray[submitInfo.waitSemaphoreCount++] = prevSem; // wait on semaphore from previous submit
 	if (waitSemaphore != VK_NULL_HANDLE)
 		waitSemArray[submitInfo.waitSemaphoreCount++] = waitSemaphore;
+	if (m_pendingAcquireSemaphore != VK_NULL_HANDLE)
+	{
+		if (m_pendingAcquireSemaphore != waitSemaphore)
+			waitSemArray[submitInfo.waitSemaphoreCount++] = m_pendingAcquireSemaphore;
+		m_pendingAcquireSemaphore = VK_NULL_HANDLE;
+	}
 	submitInfo.pWaitDstStageMask = semWaitStageMask;
 	submitInfo.pWaitSemaphores = waitSemArray;
 
-	const VkResult result = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, m_cmdBufferFences[m_commandBufferIndex]);
+	VkResult result = VK_SUCCESS;
+	{
+		std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
+		result = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, m_cmdBufferFences[m_commandBufferIndex]);
+	}
 	if (result != VK_SUCCESS)
 		UnrecoverableError(fmt::format("failed to submit command buffer. Error {}", result).c_str());
 	m_numSubmittedCmdBuffers++;
@@ -2853,8 +3518,6 @@ VkPipelineShaderStageCreateInfo VulkanRenderer::CreatePipelineShaderStageCreateI
 
 VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSetLayout descriptorLayout, bool padView, RendererOutputShader* shader)
 {
-	auto& chainInfo = GetChainInfo(!padView);
-
 	RendererShaderVk* vertexRendererShader = static_cast<RendererShaderVk*>(shader->GetVertexShader());
 	RendererShaderVk* fragmentRendererShader = static_cast<RendererShaderVk*>(shader->GetFragmentShader());
 
@@ -2951,7 +3614,7 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 	pipelineInfo.pMultisampleState = &multisampling;
 	pipelineInfo.pColorBlendState = &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = chainInfo.m_swapchainRenderPass;
+	pipelineInfo.renderPass = GetRenderTargetRenderPass(!padView);
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
@@ -2972,6 +3635,9 @@ VkPipeline VulkanRenderer::backbufferBlit_createGraphicsPipeline(VkDescriptorSet
 
 bool VulkanRenderer::AcquireNextSwapchainImage(bool mainWindow)
 {
+	if (mainWindow && m_mainDecoupledPresent)
+		return AcquireOffscreenSlot();
+
 	if(!IsSwapchainInfoValid(mainWindow))
 		return false;
 
@@ -2995,7 +3661,10 @@ bool VulkanRenderer::AcquireNextSwapchainImage(bool mainWindow)
 	if (!result)
 		return false;
 
-	SubmitCommandBuffer(VK_NULL_HANDLE, chainInfo.ConsumeAcquireSemaphore());
+	// Defer waiting on the acquire semaphore into the next SubmitCommandBuffer() (avoids an extra vkQueueSubmit per frame)
+	if (m_pendingAcquireSemaphore != VK_NULL_HANDLE)
+		SubmitCommandBuffer();
+	m_pendingAcquireSemaphore = chainInfo.ConsumeAcquireSemaphore();
 	return true;
 }
 
@@ -3066,6 +3735,12 @@ bool VulkanRenderer::UpdateSwapchainProperties(bool mainWindow)
 
 void VulkanRenderer::SwapBuffer(bool mainWindow)
 {
+	if (mainWindow && m_mainDecoupledPresent)
+	{
+		PublishOffscreenSlot();
+		return;
+	}
+
 	if(!AcquireNextSwapchainImage(mainWindow))
 		return;
 
@@ -3081,15 +3756,13 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 	const size_t currentFrameCmdBufferID = GetCurrentCommandBufferId();
 
 	VkSemaphore presentSemaphore = chainInfo.m_presentSemaphores[chainInfo.swapchainImageIndex];
-	SubmitCommandBuffer(presentSemaphore); // submit all command and signal semaphore
+	SubmitCommandBuffer(presentSemaphore); // submit all commands (waits on m_pendingAcquireSemaphore if set) and signal presentSemaphore
 
 	cemu_assert_debug(m_numSubmittedCmdBuffers > 0);
 
 	// wait for the previous frame to finish rendering
 	WaitCommandBufferFinished(m_commandBufferIDOfPrevFrame);
 	m_commandBufferIDOfPrevFrame = currentFrameCmdBufferID;
-
-	chainInfo.WaitAvailableFence();
 
 	VkPresentIdKHR presentId = {};
 
@@ -3120,7 +3793,11 @@ void VulkanRenderer::SwapBuffer(bool mainWindow)
 		}
 	}
 
-	VkResult result = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+	VkResult result = VK_SUCCESS;
+	{
+		std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
+		result = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+	}
 	if (result < 0 && result != VK_ERROR_OUT_OF_DATE_KHR)
 	{
 		throw std::runtime_error(fmt::format("Failed to present image: {}", result));
@@ -3157,13 +3834,21 @@ void VulkanBenchmarkPrintResults();
 
 void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 {
-	SubmitCommandBuffer();
-
+	bool swappedAny = false;
 	if (swapTV && IsSwapchainInfoValid(true))
+	{
 		SwapBuffer(true);
+		swappedAny = true;
+	}
 
 	if (swapDRC && IsSwapchainInfoValid(false))
+	{
 		SwapBuffer(false);
+		swappedAny = true;
+	}
+
+	if (!swappedAny)
+		SubmitCommandBuffer();
 
 	if(swapTV)
 		VulkanBenchmarkPrintResults();
@@ -3171,10 +3856,20 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
 {
-	if (!IsSwapchainInfoValid(!padView))
+	const bool mainWindow = !padView;
+	if (!IsSwapchainInfoValid(mainWindow))
 		return;
 
-	auto& chainInfo = GetChainInfo(!padView);
+	if (mainWindow && m_mainDecoupledPresent)
+	{
+		if (m_mainDecoupledPresent->drawingSlot == -1)
+			return;
+		VkClearColorValue clearColor{ 0, 0, 0, 0 };
+		ClearColorImageRaw(GetRenderTargetImage(true), 0, 0, clearColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		return;
+	}
+
+	auto& chainInfo = GetChainInfo(mainWindow);
 	if (chainInfo.swapchainImageIndex == -1)
 		return;
 
@@ -3249,10 +3944,11 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 
 void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground)
 {
-	if(!AcquireNextSwapchainImage(!padView))
+	const bool mainWindow = !padView;
+	if(!AcquireNextSwapchainImage(mainWindow))
 		return;
 
-	auto& chainInfo = GetChainInfo(!padView);
+	const VkExtent2D targetExtent = GetRenderTargetExtent(mainWindow);
 	LatteTextureViewVk* texViewVk = (LatteTextureViewVk*)texView;
 	draw_endRenderPass();
 
@@ -3269,10 +3965,10 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	VkRenderPassBeginInfo renderPassInfo = {};
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	renderPassInfo.renderPass = chainInfo.m_swapchainRenderPass;
-	renderPassInfo.framebuffer = chainInfo.m_swapchainFramebuffers[chainInfo.swapchainImageIndex];
+	renderPassInfo.renderPass = GetRenderTargetRenderPass(mainWindow);
+	renderPassInfo.framebuffer = GetRenderTargetFramebuffer(mainWindow);
 	renderPassInfo.renderArea.offset = { 0, 0 };
-	renderPassInfo.renderArea.extent = chainInfo.getExtent();
+	renderPassInfo.renderArea.extent = targetExtent;
 	renderPassInfo.clearValueCount = 0;
 
 	VkViewport viewport{};
@@ -3285,7 +3981,7 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &viewport);
 
 	VkRect2D scissor{};
-	scissor.extent = chainInfo.getExtent();
+	scissor.extent = targetExtent;
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &scissor);
 
 	auto descriptSet = backbufferBlit_createDescriptorSet(m_swapchainDescriptorSetLayout, texViewVk, useLinearTexFilter);
@@ -3298,7 +3994,7 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 		clearAttachment.clearValue = {0,0,0,0};
 		clearAttachment.colorAttachment = 0;
 		clearAttachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-		VkClearRect clearExtent = {{{0,0},chainInfo.m_actualExtent}, 0, 1};
+		VkClearRect clearExtent = {{{0,0}, targetExtent}, 0, 1};
 		vkCmdClearAttachments(m_state.currentCommandBuffer, 1, &clearAttachment, 1, &clearExtent);
 	}
 
@@ -3319,8 +4015,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	// restore viewport
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 
-	// mark current swapchain image as well defined
-	chainInfo.hasDefinedSwapchainImage = true;
+	// mark current target image as well defined
+	SetHasDefinedRenderTargetImage(mainWindow, true);
 }
 
 void VulkanRenderer::CreateDescriptorPool()

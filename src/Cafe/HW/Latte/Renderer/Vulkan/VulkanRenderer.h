@@ -231,7 +231,11 @@ public:
 
 	VkDescriptorPool GetDescriptorPool() const { return m_descriptorPool; }
 
-	void WaitDeviceIdle() const { vkDeviceWaitIdle(m_logicalDevice); }
+	void WaitDeviceIdle() const
+	{
+		std::lock_guard<std::mutex> lock(m_queueSubmitMutex);
+		vkDeviceWaitIdle(m_logicalDevice);
+	}
 
 	void Initialize() override;
 	void Shutdown() override;
@@ -430,6 +434,26 @@ private:
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};
 	std::atomic_flag m_destroyPadSwapchainNextAcquire{};
 	bool IsSwapchainInfoValid(bool mainWindow) const;
+
+	// Decoupled offscreen TV target ring + dedicated Present thread (eliminates VBlank stalls on LatteThread)
+	struct DecoupledPresentState;
+	std::unique_ptr<DecoupledPresentState> m_mainDecoupledPresent{};
+	mutable std::mutex m_queueSubmitMutex;
+	VkSemaphore m_pendingAcquireSemaphore = VK_NULL_HANDLE;
+
+	bool ShouldUseDecoupledPresent() const;
+	void InitDecoupledPresent();
+	void ShutdownDecoupledPresent();
+	bool AcquireOffscreenSlot();
+	void PublishOffscreenSlot();
+	void DecoupledPresentThreadFunc();
+	bool UpdatePresentSwapchain();
+	VkRenderPass GetRenderTargetRenderPass(bool mainWindow) const;
+	VkFramebuffer GetRenderTargetFramebuffer(bool mainWindow) const;
+	VkImage GetRenderTargetImage(bool mainWindow) const;
+	VkExtent2D GetRenderTargetExtent(bool mainWindow) const;
+	bool HasDefinedRenderTargetImage(bool mainWindow) const;
+	void SetHasDefinedRenderTargetImage(bool mainWindow, bool defined);
 
 	VkRenderPass m_imguiRenderPass = VK_NULL_HANDLE;
 
