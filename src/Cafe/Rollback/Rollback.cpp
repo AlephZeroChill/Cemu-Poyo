@@ -75,7 +75,7 @@ namespace Rollback
 			uint64_t decValue = 0;
 			uint64_t cyclesSince2000Timer = 0;
 
-			std::vector<uint8_t> threadsBlob;
+			std::shared_ptr<coreinit::RollbackThreadsSnapshot> threadsSnap;
 			std::vector<uint8_t> alarmsBlob;
 			std::vector<uint8_t> gx2Blob;
 			std::vector<uint8_t> tclBlob;
@@ -147,6 +147,7 @@ namespace Rollback
 		uint64_t g_nextAxCycle = 0;
 		uint64_t g_simFrame = 0;
 		uint64_t g_bootSwapCount = 0;
+		uint64_t g_prevRenderedHostMarker = 0;
 
 		CowTracker g_cow;
 		std::deque<FrameSnapshot> g_history;
@@ -165,6 +166,7 @@ namespace Rollback
 
 		void RecycleSnapshotSlot(FrameSnapshot&& s)
 		{
+			s.threadsSnap.reset();
 			s.h264Snap.reset();
 			g_freeSnapshots.push_back(std::move(s));
 		}
@@ -224,6 +226,8 @@ namespace Rollback
 			std::vector<double> resim4Ms;
 			std::vector<double> resimFrameMs[4];
 			std::vector<double> render1GpuWaitMs;
+			std::vector<double> preRestoreGpuWaitMs;
+			uint64_t compiledAtStressStart = 0;
 			std::vector<size_t> dirtyPages;
 			std::vector<size_t> bytesLogged;
 			std::vector<uint32_t> faults;
@@ -283,7 +287,7 @@ namespace Rollback
 
 		void CaptureHleBlobs(FrameSnapshot& snap)
 		{
-			coreinit::Rollback_CaptureThreads(snap.threadsBlob);
+			coreinit::Rollback_CaptureThreads(snap.threadsSnap);
 			coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
 			GX2::Rollback_CaptureState(snap.gx2Blob);
 			TCL::Rollback_CaptureState(snap.tclBlob);
@@ -298,7 +302,7 @@ namespace Rollback
 
 		void RestoreHleBlobs(const FrameSnapshot& snap)
 		{
-			coreinit::Rollback_RestoreThreads(snap.threadsBlob);
+			coreinit::Rollback_RestoreThreads(snap.threadsSnap);
 			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob);
 			GX2::Rollback_RestoreState(snap.gx2Blob);
 			TCL::Rollback_RestoreState(snap.tclBlob);
@@ -397,6 +401,12 @@ namespace Rollback
 			if (targetIdx >= g_history.size())
 				return false;
 
+			// Ensure async GPU execution is fully idle before rewinding guest RAM.
+			const uint64_t tgpu0 = NowNs();
+			TCL::Rollback_WaitGpuIdle();
+			const double preRestoreGpuMs = static_cast<double>(NowNs() - tgpu0) / 1e6;
+			g_prevRenderedHostMarker = 0;
+
 			const uint64_t t0 = NowNs();
 			const FrameSnapshot& snap = g_history[targetIdx];
 			CowRestoreProfile cowProf{};
@@ -431,6 +441,7 @@ namespace Rollback
 				g_test.restoreMs.push_back(ms);
 				g_test.restoreCowMs.push_back(cowProf.totalMs);
 				g_test.restoreHleMs.push_back(hleMs);
+				g_test.preRestoreGpuWaitMs.push_back(preRestoreGpuMs);
 			}
 			return true;
 		}
@@ -780,7 +791,7 @@ namespace Rollback
 				g_test.baseSimFrame = 0;
 				g_test.phase = TestPhase::RunA;
 				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at bootFrame={}, captured S0 (threadsBlob={} B, vcyc={}, flipReq={}, flipReqBE={}, flipExecBE={})",
-					g_bootSwapCount, g_history.back().threadsBlob.size(), g_virtualCycles.load(std::memory_order_relaxed),
+					g_bootSwapCount, coreinit::Rollback_GetThreadsSnapshotBytes(g_history.back().threadsSnap), g_virtualCycles.load(std::memory_order_relaxed),
 					LatteGPUState.flipRequestCount.load(),
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) : 0u,
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) : 0u);
@@ -788,11 +799,16 @@ namespace Rollback
 			return;
 		}
 
-		// Active rollback session: drain GPU on rendered frames before scanning dirty pages.
+		// Active rollback session: 1-frame pipelined GPU sync on rendered frames (wait only for previous
+		// rendered frame unless a GPU->guest-RAM write occurred; RestoreToFrame drains fully before rewind).
 		if (!g_resimulating.load(std::memory_order_relaxed))
 		{
 			const uint64_t tg0 = NowNs();
-			TCL::Rollback_WaitGpuIdle();
+			if (TCL::Rollback_ConsumeFrameHasGpuGuestWrite())
+				TCL::Rollback_WaitGpuIdle();
+			else if (g_prevRenderedHostMarker != 0)
+				TCL::Rollback_WaitGpuMarker(g_prevRenderedHostMarker);
+			g_prevRenderedHostMarker = TCL::Rollback_GetHostSubmittedMarker();
 			g_test.lastGpuWaitMs = static_cast<double>(NowNs() - tg0) / 1e6;
 		}
 		else
@@ -853,6 +869,7 @@ namespace Rollback
 			{
 				if (const char* ae = std::getenv("CEMU_NET_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 				{
+					TCL::Rollback_WaitGpuIdle();
 					g_net.LogSummary();
 					std::_Exit(0);
 				}
@@ -998,6 +1015,7 @@ namespace Rollback
 				g_test.stressRollbacksDone = 0;
 				g_test.resimTargetFrame = 0;
 				g_test.divergeInput = false;
+				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
 			}
 			break;
 
@@ -1046,7 +1064,7 @@ namespace Rollback
 						"save_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f}) | "
 						"dirtyPg={:.0f} logged={:.1f} KiB/f faults/f={:.2f} hot={} | "
 						"restore_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f} clean={}/{}) | "
-						"4f_resim_ms mean={:.2f} p50={:.2f} p95={:.2f} (f1={:.2f} f2={:.2f} f3={:.2f} f4_cpu={:.2f} f4_gpuW={:.2f})",
+						"4f_resim_ms mean={:.2f} p50={:.2f} p95={:.2f} (preGpuW_p50={:.2f}/p95={:.2f} f1={:.2f} f2={:.2f} f3={:.2f} f4_cpu={:.2f} f4_gpuW={:.2f} +jit={})",
 						g_test.stressRollbacksDone, g_cow.ActiveSimdName(), g_cow.ActiveWorkerCount(),
 						Mean(g_test.saveMs), Pct(g_test.saveMs, 0.5), Pct(g_test.saveMs, 0.95),
 						Pct(g_test.saveCowMs, 0.5), Pct(g_test.saveHleMs, 0.5),
@@ -1055,9 +1073,11 @@ namespace Rollback
 						Pct(g_test.restoreCowMs, 0.5), Pct(g_test.restoreHleMs, 0.5),
 						cc.cleanRestores, cc.restores,
 						Mean(g_test.resim4Ms), Pct(g_test.resim4Ms, 0.5), Pct(g_test.resim4Ms, 0.95),
+						Pct(g_test.preRestoreGpuWaitMs, 0.5), Pct(g_test.preRestoreGpuWaitMs, 0.95),
 						Pct(g_test.resimFrameMs[0], 0.5), Pct(g_test.resimFrameMs[1], 0.5),
 						Pct(g_test.resimFrameMs[2], 0.5), Pct(g_test.resimFrameMs[3], 0.5),
-						Pct(g_test.render1GpuWaitMs, 0.5));
+						Pct(g_test.render1GpuWaitMs, 0.5),
+						PoyoBridge::GetCompiledCount() - g_test.compiledAtStressStart);
 					g_test.phase = TestPhase::Done;
 					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 						std::_Exit(0);

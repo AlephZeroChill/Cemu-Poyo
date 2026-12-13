@@ -791,16 +791,20 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				hookKind = PoyoBridge::HleHookKind::UnlockMutex;
 			else if (std::strcmp(funcName, "OSTryLockMutex") == 0)
 				hookKind = PoyoBridge::HleHookKind::TryLockMutex;
+			else if (std::strcmp(funcName, "OSGetCoreId") == 0)
+				hookKind = PoyoBridge::HleHookKind::GetCoreId;
+			else if (std::strcmp(funcName, "DCZeroRange") == 0)
+				hookKind = PoyoBridge::HleHookKind::DCZeroRange;
 			else
 			{
 				static const char* const kLeafCoreinitExports[] = {
-					"DCZeroRange", "DCFlushRange", "DCFlushRangeNoSync", "DCInvalidateRange",
+					"DCFlushRange", "DCFlushRangeNoSync", "DCInvalidateRange",
 					"DCStoreRange", "DCStoreRangeNoSync",
 					"LCStoreDMABlocks", "LCLoadDMABlocks", "LCWaitDMAQueue", "LCGetDMAQueueLength",
 					"LCAlloc", "LCDealloc", "LCGetAllocatableSize", "LCGetMaxSize",
 					"OSGetTime", "OSGetSystemTime", "OSGetTick", "OSGetSystemTick",
 					"OSDisableInterrupts", "OSEnableInterrupts", "OSRestoreInterrupts",
-					"OSGetCurrentThread", "OSGetCoreId", "OSGetCoreCount", "OSGetMainCoreId",
+					"OSGetCurrentThread", "OSGetCoreCount", "OSGetMainCoreId",
 					"OSGetThreadAffinity", "OSGetThreadPriority", "OSGetThreadSpecific", "OSSetThreadSpecific",
 					"OSBlockMove", "OSBlockSet", "memcpy", "memset", "memmove", "memcmp",
 					"OSMemoryBarrier", "OSEnforceInorderIO",
@@ -895,6 +899,8 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				{"GX2RUnlockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2RLockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2RInvalidateBuffer", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
+				{"GX2GetSurfaceMipPitch", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
+				{"GX2GetSurfaceMipSliceSize", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2SetColorBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetDepthBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 			};
@@ -1871,7 +1877,21 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 		const uint32_t textStart = rplLoaderContext->regionMappingBase_text.GetMPTR();
 		const uint32_t textEnd = textStart + rplLoaderContext->regionSize_text;
 		std::vector<uint32_t> entries;
-		entries.reserve(rplLoaderContext->regionSize_text / 128);
+		entries.reserve(rplLoaderContext->regionSize_text / 64);
+
+		auto isValidCodeWord = [](uint32_t w) noexcept -> bool {
+			const uint32_t op = w >> 26;
+			return w != 0 && op > 1u && op < 64u;
+		};
+		auto isTerminatorOrPad = [](uint32_t w) noexcept -> bool {
+			if (w == 0 || w == 0x4E800020u || w == 0x4E800420u) // pad, blr, bctr
+				return true;
+			// Unconditional direct branch `b` (tail call)
+			return (w >> 26) == 18u && (w & 1u) == 0u;
+		};
+
+		// 1. Scan .text for direct `bl` call targets and function prologues (`stwu r1, -N(r1)` / `mflr r0`).
+		uint32_t prevWord = 0;
 		for (uint32_t pc = textStart; pc < textEnd; pc += 4)
 		{
 			const uint32_t w = memory_readU32(pc);
@@ -1884,7 +1904,77 @@ void RPLLoader_LinkSingleModule(RPLModule* rplLoaderContext, bool resolveOnlyExp
 				if (target >= textStart && target < textEnd)
 					entries.push_back(target);
 			}
+			// Function prologue: `stwu r1, -N(r1)` (negative stack frame allocation)
+			if ((w & 0xFFFF8000u) == 0x94218000u)
+			{
+				// If preceded by `mflr r0` (0x7C0802A6), the function starts at `pc - 4`.
+				if (prevWord == 0x7C0802A6u && pc > textStart)
+					entries.push_back(pc - 4);
+				else
+					entries.push_back(pc);
+			}
+			else if (w == 0x7C0802A6u && (prevWord & 0xFFFF8000u) != 0x94218000u)
+			{
+				// Standalone `mflr r0` prologue (only if next word stores LR or sets up stack).
+				if (pc + 4 < textEnd)
+				{
+					const uint32_t nw = memory_readU32(pc + 4);
+					if ((nw & 0xFFFF8000u) == 0x94218000u || (nw & 0xFFFF0000u) == 0x90010000u)
+						entries.push_back(pc);
+				}
+			}
+			prevWord = w;
 		}
+
+		// 2. Scan .rodata (regionMappingBase_loaderInfo) and .data (regionMappingBase_data) for function pointers
+		//    (C++ vtables, state/callback tables, switch jump tables).
+		auto scanPtrRegion = [&](uint32_t regionBase, uint32_t regionSize) {
+			if (regionBase == 0 || regionSize < 4)
+				return;
+			const uint32_t end = regionBase + (regionSize & ~3u);
+			bool prevWasCodePtr = false;
+			uint32_t prevCodePtr = 0;
+			for (uint32_t addr = regionBase; addr < end; addr += 4)
+			{
+				const uint32_t val = memory_readU32(addr);
+				bool isCodePtr = false;
+				if (val >= textStart && val < textEnd && (val & 3u) == 0u)
+				{
+					const uint32_t tw = memory_readU32(val);
+					if (isValidCodeWord(tw))
+					{
+						isCodePtr = true;
+						const bool atFuncBoundary = (val == textStart) || isTerminatorOrPad(memory_readU32(val - 4));
+						if (atFuncBoundary)
+						{
+							entries.push_back(val);
+						}
+						else if (prevWasCodePtr)
+						{
+							// >= 2 consecutive code pointers (vtable / jump table): include both!
+							entries.push_back(prevCodePtr);
+							entries.push_back(val);
+						}
+					}
+				}
+				prevWasCodePtr = isCodePtr;
+				prevCodePtr = val;
+			}
+		};
+		scanPtrRegion(rplLoaderContext->regionMappingBase_loaderInfo, rplLoaderContext->regionSize_loaderInfo);
+		scanPtrRegion(rplLoaderContext->regionMappingBase_data, rplLoaderContext->regionSize_data);
+
+		// 3. Exported module functions.
+		if (rplLoaderContext->exportFDataPtr && rplLoaderContext->exportFCount > 0)
+		{
+			for (uint32_t i = 0; i < rplLoaderContext->exportFCount; ++i)
+			{
+				const uint32_t target = rplLoaderContext->exportFDataPtr[i].virtualOffset;
+				if (target >= textStart && target < textEnd && (target & 3u) == 0u)
+					entries.push_back(target);
+			}
+		}
+
 		std::sort(entries.begin(), entries.end());
 		entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
 		if (!entries.empty())

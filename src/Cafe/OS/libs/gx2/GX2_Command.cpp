@@ -251,13 +251,21 @@ namespace GX2
 		cmd[3] = sizeInU32s;
 		if (completionGPUReadPointer)
 		{
-			// append command to update completionGPUReadPointer after the GPU is done with the command buffer
-			cmd[4] = pm4HeaderType3(IT_MEM_WRITE, 4);
-			cmd[5] = memory_virtualToPhysical(MEMPTR<void>(completionGPUReadPointer).GetMPTR()) | 2;
-			cmd[6] = 0x40000;
-			cmd[7] = MEMPTR<void>(buffer + sizeInU32s).GetMPTR(); // value to write
-			cmd[8] = 0x00000000;
-			cmdLen = 9;
+			if (Rollback::IsActive())
+			{
+				// Update deterministically on CPU thread so async GPU execution does not race with snapshots.
+				*completionGPUReadPointer = buffer + sizeInU32s;
+			}
+			else
+			{
+				// append command to update completionGPUReadPointer after the GPU is done with the command buffer
+				cmd[4] = pm4HeaderType3(IT_MEM_WRITE, 4);
+				cmd[5] = memory_virtualToPhysical(MEMPTR<void>(completionGPUReadPointer).GetMPTR()) | 2;
+				cmd[6] = 0x40000;
+				cmd[7] = MEMPTR<void>(buffer + sizeInU32s).GetMPTR(); // value to write
+				cmd[8] = 0x00000000;
+				cmdLen = 9;
+			}
 		}
 
 		betype<TCL::TCLSubmissionFlag> submissionFlags{};

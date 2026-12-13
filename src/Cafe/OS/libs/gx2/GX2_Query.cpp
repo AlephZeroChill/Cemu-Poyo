@@ -3,6 +3,7 @@
 #include "GX2.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "GX2_Query.h"
 
 #define LATTE_GC_NUM_RB							2
@@ -33,6 +34,8 @@ namespace GX2
 			}
 			else
 			{
+				if (Rollback::IsActive())
+					TCL::Rollback_MarkFrameHasGpuGuestWrite();
 				GX2ReserveCmdSpace(5 * _QUERY_REG_COUNT);
 				MPTR queryInfoPhys = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(queryInfo));
 				for (sint32 i = 0; i < _QUERY_REG_COUNT; i++)

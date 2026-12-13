@@ -627,9 +627,16 @@ LatteCMDPtr LatteCP_itEventWriteEOP(LatteCMDPtr cmd, uint32 nWords)
 
 	if (word0 == 0x504 && (word2&0x40000000)) // todo - figure out the flags
 	{
-		stdx::atomic_ref<uint64be> atomicRef(*(uint64be*)memory_getPointerFromPhysicalOffset(word1));
 		uint64 val = ((uint64)word4 << 32) | word3;
-		atomicRef.store(val);
+		if (word1 == 0)
+		{
+			TCL::TCLGPUHostRetireMarker(val);
+		}
+		else
+		{
+			stdx::atomic_ref<uint64be> atomicRef(*(uint64be*)memory_getPointerFromPhysicalOffset(word1));
+			atomicRef.store(val);
+		}
 	}
 	else
 	{	cemu_assert_unimplemented();

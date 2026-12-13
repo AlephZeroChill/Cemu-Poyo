@@ -1,6 +1,7 @@
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/EspressoISA.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -12,10 +13,12 @@
 #include "poyo/state.h"
 #include "mem/guest_memory.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace PoyoBridge
@@ -50,6 +53,10 @@ namespace PoyoBridge
 
 		std::mutex g_trampolineMtx;
 		std::vector<TrampolineEntry> g_trampolines;
+
+		std::mutex g_precompileMtx;
+		std::vector<uint32_t> g_deferredPrecompilePcs;
+		bool g_precompileReleased = false;
 
 		// Packed little-endian 4-byte representations of CR fields (byte 0=LT, 1=GT, 2=EQ, 3=SO).
 		constexpr uint32_t kCrNibbleToBytes[16] = {
@@ -302,6 +309,30 @@ namespace PoyoBridge
 			return poyo::HookResult::Return;
 		}
 
+		// Direct zero-copy leaf fast path for coreinit.OSGetCoreId.
+		poyo::HookResult HleGetCoreIdLeafThunk(poyo::State& state, void*) noexcept
+		{
+			state.gpr[3] = state.spr[poyo::spr::kUpir];
+			return poyo::HookResult::Return;
+		}
+
+		// Direct zero-copy leaf fast path for coreinit.DCZeroRange.
+		poyo::HookResult HleDCZeroRangeLeafThunk(poyo::State& state, void*) noexcept
+		{
+			const uint32_t addr = state.gpr[3];
+			const uint32_t size = state.gpr[4];
+			const uint32_t alignedAddr = addr & ~31u;
+			const uint32_t cachelineOffset = addr & 31u;
+			const uint32_t blocks = (cachelineOffset + size + 31u) / 32u;
+			if (blocks > 0)
+			{
+				const uint32_t byteCount = blocks * 32u;
+				std::memset(memory_getPointerFromVirtualOffset(alignedAddr), 0, byteCount);
+				LatteBufferCache_notifyDCFlush(alignedAddr, byteCount);
+			}
+			return poyo::HookResult::Return;
+		}
+
 		// Fast leaf hook for integer-arg GX2 commands with optional zero-copy resim PM4 skip.
 		template <bool CopyFloatArgs>
 		poyo::HookResult HleGx2LeafHookThunk(poyo::State& state, void* user) noexcept
@@ -385,6 +416,12 @@ namespace PoyoBridge
 				break;
 			case HleHookKind::TryLockMutex:
 				g_engine->SetLeafHook(t.addr, &HleTryLockMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::GetCoreId:
+				g_engine->SetLeafHook(t.addr, &HleGetCoreIdLeafThunk, nullptr);
+				break;
+			case HleHookKind::DCZeroRange:
+				g_engine->SetLeafHook(t.addr, &HleDCZeroRangeLeafThunk, nullptr);
 				break;
 			case HleHookKind::Gx2Leaf:
 				g_engine->SetLeafHook(t.addr, &HleGx2LeafHookThunk<false>,
@@ -493,6 +530,13 @@ namespace PoyoBridge
 		opt.enableQuantum = true;
 		opt.directStores = !trackDirty;
 		opt.precompileTruncatedExits = true;
+		{
+			const uint32_t hw = std::thread::hardware_concurrency();
+			uint32_t ct = std::clamp(hw / 2u, 4u, 8u);
+			if (const char* envCt = std::getenv("CEMU_POYO_COMPILE_THREADS"); envCt && *envCt)
+				ct = std::clamp(static_cast<uint32_t>(std::strtoul(envCt, nullptr, 10)), 1u, 16u);
+			opt.compileThreads = ct;
+		}
 		std::string err;
 		g_engine = poyo::Engine::Create(opt, &err);
 		if (!g_engine)
@@ -524,6 +568,11 @@ namespace PoyoBridge
 			std::lock_guard lock(g_trampolineMtx);
 			g_trampolines.clear();
 		}
+		{
+			std::lock_guard lock(g_precompileMtx);
+			g_deferredPrecompilePcs.clear();
+			g_precompileReleased = false;
+		}
 	}
 
 	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, HleHookKind kind,
@@ -550,7 +599,34 @@ namespace PoyoBridge
 	{
 		if (!g_engine || !pcs || count == 0)
 			return;
+		{
+			std::lock_guard lock(g_precompileMtx);
+			if (!g_precompileReleased)
+			{
+				g_deferredPrecompilePcs.insert(g_deferredPrecompilePcs.end(), pcs, pcs + count);
+				return;
+			}
+		}
 		g_engine->Precompile(pcs, count, false);
+	}
+
+	void ReleaseDeferredPrecompile()
+	{
+		if (!g_engine)
+			return;
+		std::vector<uint32_t> batch;
+		{
+			std::lock_guard lock(g_precompileMtx);
+			if (g_precompileReleased)
+				return;
+			g_precompileReleased = true;
+			batch.swap(g_deferredPrecompilePcs);
+		}
+		if (!batch.empty())
+		{
+			cemuLog_log(LogType::Force, "[Poyo] Releasing {} deferred function entries for SDA/GQR-specialized precompile", batch.size());
+			g_engine->Precompile(batch.data(), batch.size(), false);
+		}
 	}
 
 	void* CreateThreadState()
@@ -594,8 +670,14 @@ namespace PoyoBridge
 
 	void WaitForPrecompile()
 	{
+		ReleaseDeferredPrecompile();
 		if (g_engine)
 			g_engine->WaitForPrecompile();
+	}
+
+	uint64_t GetCompiledCount()
+	{
+		return g_engine ? g_engine->GetCompileStats().compiled : 0;
 	}
 
 	void ExecuteTimeslice(PPCInterpreter_t* hCPU, void* threadState)

@@ -77,10 +77,40 @@ namespace coreinit
 	thread_local uint32 t_assignedCoreIndex;
 	thread_local Fiber* t_schedulerFiber;
 
+	struct OSHostThread;
+
+	struct ThreadFiberBlob
+	{
+		uint64_t gen = 0;
+		uint32 selectedCore = 0;
+		PPCInterpreter_t ppcInstance{};
+		std::vector<uint8_t> poyoStateBytes;
+		bool hasFiber = false;
+		FiberSnapshot fiberSnap;
+	};
+
+	struct RollbackThreadsSnapshot
+	{
+		struct Entry
+		{
+			OSThread_t* thread = nullptr;
+			OSHostThread* hostThread = nullptr;
+			std::shared_ptr<const ThreadFiberBlob> blob;
+		};
+
+		uint32 lehmerLcg[PPC_CORE_COUNT]{};
+		OSThread_t* currentCoreThread[Espresso::CORE_COUNT]{};
+		std::vector<Entry> entries;
+		size_t totalBytes = 0;
+	};
+
+	static uint64_t s_nextFiberGen = 1;
+
 	struct OSHostThread
 	{
 		OSHostThread(OSThread_t* thread) : m_thread(thread), m_fiber((void(*)(void*))__OSFiberThreadEntry, this, this)
 		{
+			runGen = s_nextFiberGen++;
 			ppcInstance.poyoState = nullptr;
 			if (PoyoBridge::IsEnabled())
 			{
@@ -105,6 +135,9 @@ namespace coreinit
 		PPCInterpreter_t ppcInstance{};
 		void* poyoState = nullptr;
 		uint32 selectedCore{0};
+		uint64_t runGen = 0;
+		uint64_t cachedGen = 0;
+		std::shared_ptr<const ThreadFiberBlob> cachedBlob;
 	};
 
 	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
@@ -1059,6 +1092,7 @@ namespace coreinit
 
 		OSHostThread* hostThread = s_threadToFiber.find(thread)->second;
 		hostThread->selectedCore = coreIndex;
+		hostThread->runGen = s_nextFiberGen++;
 		Fiber::Switch(hostThread->m_fiber);
 	}
 
@@ -1725,126 +1759,111 @@ namespace coreinit
 		}
 	}
 
-	void Rollback_CaptureThreads(std::vector<uint8_t>& out)
+	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in)
 	{
-		out.clear();
-		if (out.capacity() < 768 * 1024)
-			out.reserve(768 * 1024);
+		return in ? in->totalBytes : 0;
+	}
+
+	void Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out)
+	{
+		if (!out || out.use_count() > 1)
+			out = std::make_shared<RollbackThreadsSnapshot>();
+		RollbackThreadsSnapshot& snap = *out;
+		snap.entries.clear();
+		snap.totalBytes = 0;
+
 		__OSLockScheduler();
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
-			AppendPod(out, s_lehmer_lcg[i]);
+			snap.lehmerLcg[i] = s_lehmer_lcg[i];
 		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
-			AppendPod(out, __currentCoreThread[i]);
+			snap.currentCoreThread[i] = __currentCoreThread[i];
 
-		const uint32_t threadCount = static_cast<uint32_t>(s_activeThreads.size());
-		AppendPod(out, threadCount);
-		const uint32_t poyoStateSize = PoyoBridge::IsEnabled() ? static_cast<uint32_t>(PoyoBridge::GetThreadStateByteSize()) : 0u;
-		AppendPod(out, poyoStateSize);
+		const size_t poyoStateSize = PoyoBridge::IsEnabled() ? PoyoBridge::GetThreadStateByteSize() : 0u;
+		snap.entries.reserve(s_activeThreads.size());
 
-		static thread_local FiberSnapshot fsnap;
 		for (OSThread_t* t : s_activeThreads)
 		{
-			AppendPod(out, t);
 			auto it = s_threadToFiber.find(t);
 			OSHostThread* ht = (it != s_threadToFiber.end()) ? it->second : nullptr;
-			AppendPod(out, ht);
-			if (!ht)
-				continue;
-			AppendPod(out, ht->selectedCore);
-			AppendPod(out, ht->ppcInstance);
-			if (poyoStateSize > 0 && ht->poyoState)
+			RollbackThreadsSnapshot::Entry entry;
+			entry.thread = t;
+			entry.hostThread = ht;
+			if (ht)
 			{
-				const size_t off = out.size();
-				out.resize(off + poyoStateSize);
-				PoyoBridge::CopyThreadState(out.data() + off, ht->poyoState);
+				if (ht->cachedGen == ht->runGen && ht->cachedBlob)
+				{
+					// Sleeping/untouched thread since last snapshot: zero-copy reuse!
+					entry.blob = ht->cachedBlob;
+				}
+				else
+				{
+					auto blob = std::make_shared<ThreadFiberBlob>();
+					blob->gen = ht->runGen;
+					blob->selectedCore = ht->selectedCore;
+					blob->ppcInstance = ht->ppcInstance;
+					if (poyoStateSize > 0 && ht->poyoState)
+					{
+						blob->poyoStateBytes.resize(poyoStateSize);
+						PoyoBridge::CopyThreadState(blob->poyoStateBytes.data(), ht->poyoState);
+					}
+					blob->hasFiber = ht->m_fiber.CaptureState(blob->fiberSnap);
+					ht->cachedGen = ht->runGen;
+					ht->cachedBlob = blob;
+					entry.blob = std::move(blob);
+				}
+				snap.totalBytes += sizeof(PPCInterpreter_t) + entry.blob->poyoStateBytes.size()
+					+ entry.blob->fiberSnap.contextBytes.size() + entry.blob->fiberSnap.stackBytes.size();
 			}
-			const bool hasFiber = ht->m_fiber.CaptureState(fsnap);
-			const uint8_t hasF = hasFiber ? 1u : 0u;
-			AppendPod(out, hasF);
-			if (hasFiber)
-			{
-				const uint32_t ctxLen = static_cast<uint32_t>(fsnap.contextBytes.size());
-				const uint32_t stkLen = static_cast<uint32_t>(fsnap.stackBytes.size());
-				AppendPod(out, ctxLen);
-				AppendPod(out, fsnap.stackLow);
-				AppendPod(out, stkLen);
-				const size_t off = out.size();
-				out.resize(off + ctxLen + stkLen);
-				std::memcpy(out.data() + off, fsnap.contextBytes.data(), ctxLen);
-				std::memcpy(out.data() + off + ctxLen, fsnap.stackBytes.data(), stkLen);
-			}
+			snap.entries.push_back(std::move(entry));
 		}
 
 		__OSUnlockScheduler();
 	}
 
-	void Rollback_RestoreThreads(const std::vector<uint8_t>& in)
+	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in)
 	{
-		size_t off = 0;
+		if (!in)
+			return;
+		const RollbackThreadsSnapshot& snap = *in;
 		__OSLockScheduler();
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
-			ReadPod(in, off, s_lehmer_lcg[i]);
+			s_lehmer_lcg[i] = snap.lehmerLcg[i];
 		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
-			ReadPod(in, off, __currentCoreThread[i]);
+			__currentCoreThread[i] = snap.currentCoreThread[i];
 
-		uint32_t threadCount = 0;
-		uint32_t poyoStateSize = 0;
-		ReadPod(in, off, threadCount);
-		ReadPod(in, off, poyoStateSize);
-
-		// Move any currently-mapped host threads not in restored snapshot into graveyard (so nothing leaks or dangles).
 		s_activeThreadListSRWLock.LockWrite();
 		s_activeThreads.clear();
 		s_threadToFiber.clear();
 
 		std::vector<const void*> livePoyoStates;
-		livePoyoStates.reserve(threadCount);
+		livePoyoStates.reserve(snap.entries.size());
 
-		static thread_local FiberSnapshot fsnap;
-		for (uint32_t i = 0; i < threadCount; ++i)
+		for (const auto& entry : snap.entries)
 		{
-			OSThread_t* t = nullptr;
-			OSHostThread* ht = nullptr;
-			ReadPod(in, off, t);
-			ReadPod(in, off, ht);
-			s_activeThreads.push_back(t);
-			if (!ht)
+			s_activeThreads.push_back(entry.thread);
+			OSHostThread* ht = entry.hostThread;
+			if (!ht || !entry.blob)
 				continue;
-			s_threadToFiber.emplace(t, ht);
-			ReadPod(in, off, ht->selectedCore);
-			ReadPod(in, off, ht->ppcInstance);
-			if (poyoStateSize > 0 && ht->poyoState)
+			s_threadToFiber.emplace(entry.thread, ht);
+			const ThreadFiberBlob& blob = *entry.blob;
+			if (ht->runGen != blob.gen)
 			{
-				if (off + poyoStateSize <= in.size())
-				{
-					PoyoBridge::RestoreThreadState(ht->poyoState, in.data() + off);
-					off += poyoStateSize;
-				}
+				// Only restore threads that actually executed since this snapshot was captured!
+				ht->selectedCore = blob.selectedCore;
+				ht->ppcInstance = blob.ppcInstance;
+				if (!blob.poyoStateBytes.empty() && ht->poyoState)
+					PoyoBridge::RestoreThreadState(ht->poyoState, blob.poyoStateBytes.data());
 				ht->ppcInstance.poyoState = ht->poyoState;
+				if (blob.hasFiber)
+					ht->m_fiber.RestoreState(blob.fiberSnap);
+				ht->runGen = blob.gen;
+				ht->cachedGen = blob.gen;
+				ht->cachedBlob = entry.blob;
+			}
+			if (ht->poyoState)
 				livePoyoStates.push_back(ht->poyoState);
-			}
-			uint8_t hasF = 0;
-			ReadPod(in, off, hasF);
-			if (hasF)
-			{
-				uint32_t ctxLen = 0, stkLen = 0;
-				uintptr_t stackLow = 0;
-				ReadPod(in, off, ctxLen);
-				ReadPod(in, off, stackLow);
-				ReadPod(in, off, stkLen);
-				fsnap.contextBytes.resize(ctxLen);
-				fsnap.stackLow = stackLow;
-				fsnap.stackBytes.resize(stkLen);
-				if (off + ctxLen + stkLen <= in.size())
-				{
-					std::memcpy(fsnap.contextBytes.data(), in.data() + off, ctxLen);
-					std::memcpy(fsnap.stackBytes.data(), in.data() + off + ctxLen, stkLen);
-					off += ctxLen + stkLen;
-					ht->m_fiber.RestoreState(fsnap);
-				}
-			}
 		}
 		s_activeThreadListSRWLock.UnlockWrite();
 

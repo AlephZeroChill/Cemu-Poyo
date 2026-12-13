@@ -105,8 +105,10 @@ namespace Rollback
 // Subsystem snapshot/restore functions declared in their respective namespaces:
 namespace coreinit
 {
-	void Rollback_CaptureThreads(std::vector<uint8_t>& out);
-	void Rollback_RestoreThreads(const std::vector<uint8_t>& in);
+	struct RollbackThreadsSnapshot;
+	void Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out);
+	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in);
+	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	uint64_t Rollback_HashThreads();
 	void Rollback_CaptureAlarms(std::vector<uint8_t>& out);
 	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
@@ -125,6 +127,10 @@ namespace TCL
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
 	void Rollback_AdvanceRetireMarkerFake(void* timestampOutBe64);
 	void Rollback_WaitGpuIdle();
+	void Rollback_WaitGpuMarker(uint64_t targetHostSeq);
+	uint64_t Rollback_GetHostSubmittedMarker();
+	void Rollback_MarkFrameHasGpuGuestWrite();
+	bool Rollback_ConsumeFrameHasGpuGuestWrite();
 }
 
 namespace snd_core

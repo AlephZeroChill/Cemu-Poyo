@@ -21,6 +21,7 @@
 #include "GX2_Texture.h"
 #include "GX2_TilingAperture.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include <cstring>
 
 #define GX2_TV_RENDER_NONE			0
@@ -72,7 +73,15 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	if (GX2::sGX2MainCoreIndex == coreIndex && !Rollback::IsResimulating())
 		FrameTelemetry::OnGuestSwap();
 	if (GX2::sGX2MainCoreIndex == coreIndex)
+	{
 		LatteGPUState.sharedArea->flipRequestCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) + 1);
+		if (PoyoBridge::IsEnabled())
+		{
+			static uint32 s_swapCounterForPrecompile = 0;
+			if (++s_swapCounterForPrecompile == 5)
+				PoyoBridge::ReleaseDeferredPrecompile();
+		}
+	}
 
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));
 	gx2WriteGather_submitU32AsBE(0); // reserved

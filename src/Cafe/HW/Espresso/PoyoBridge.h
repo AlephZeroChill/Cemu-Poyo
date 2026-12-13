@@ -28,6 +28,8 @@ namespace PoyoBridge
 		LockMutex,
 		UnlockMutex,
 		TryLockMutex,
+		GetCoreId,
+		DCZeroRange,
 		Gx2Leaf,
 		Gx2FloatLeaf,
 	};
@@ -44,6 +46,9 @@ namespace PoyoBridge
 	// Queue guest function entry PCs for background precompilation.
 	void PrecompileFunctions(const uint32_t* pcs, size_t count);
 
+	// Release deferred RPL precompile queue once guest CRT/OSInit has initialized r2/r13 (SDA) and GQR0..7.
+	void ReleaseDeferredPrecompile();
+
 	// Per-fiber Poyo State lifetime (owned by coreinit::OSHostThread).
 	void* CreateThreadState();
 	void DestroyThreadState(void* state);
@@ -54,6 +59,7 @@ namespace PoyoBridge
 	void RestoreThreadState(void* state, const void* srcBytes);
 	void RebuildActivations(const void* const* states, size_t count);
 	void WaitForPrecompile();
+	uint64_t GetCompiledCount();
 
 	// Execute guest PPC code on `hCPU` until `remainingCycles <= 0` or `instructionPointer == 0` (callback exit).
 	// If `threadState` is null, looks up the current fiber's Poyo state (for nested PPCCore_executeCallbackInternal).
