@@ -74,7 +74,11 @@ bool Fiber::CaptureState(FiberSnapshot& out) const
 
 	const uintptr_t stackBase = reinterpret_cast<uintptr_t>(m_stackPtr);
 	const uintptr_t stackEnd = stackBase + kFiberStackSize;
-#if defined(__x86_64__)
+#if defined(__APPLE__) && defined(__x86_64__)
+	const uintptr_t sp = ctx->uc_mcontext ? static_cast<uintptr_t>(ctx->uc_mcontext->__ss.__rsp) : stackBase;
+#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+	const uintptr_t sp = ctx->uc_mcontext ? static_cast<uintptr_t>(ctx->uc_mcontext->__ss.__sp) : stackBase;
+#elif defined(__x86_64__)
 	const uintptr_t sp = static_cast<uintptr_t>(ctx->uc_mcontext.gregs[REG_RSP]);
 #elif defined(__aarch64__)
 	const uintptr_t sp = static_cast<uintptr_t>(ctx->uc_mcontext.sp);
@@ -99,7 +103,9 @@ bool Fiber::RestoreState(const FiberSnapshot& in)
 		return false;
 	ucontext_t* ctx = static_cast<ucontext_t*>(m_implData);
 	std::memcpy(ctx, in.contextBytes.data(), sizeof(ucontext_t));
-#if defined(__x86_64__)
+#if defined(__APPLE__)
+	ctx->uc_mcontext = &ctx->__mcontext_data;
+#elif defined(__x86_64__)
 	ctx->uc_mcontext.fpregs = &ctx->__fpregs_mem;
 #endif
 	const uintptr_t stackBase = reinterpret_cast<uintptr_t>(m_stackPtr);

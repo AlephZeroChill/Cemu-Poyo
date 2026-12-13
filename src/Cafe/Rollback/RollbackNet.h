@@ -137,7 +137,8 @@ namespace Rollback
 		uint32_t m_gcLocalPort = 0;
 		uint64_t m_lastHwSuggestNs = 0;
 		int32_t m_hwCrossFrame = -1;
-		int m_sock = -1;
+		intptr_t m_sock = -1;
+		bool m_wsaStarted = false;
 		int m_localPlayer = 0;
 		int m_localPort = 7000;
 		std::string m_peerHost;

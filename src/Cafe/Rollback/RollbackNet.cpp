@@ -12,12 +12,12 @@
 #include <cstring>
 #include <thread>
 
+#include "Common/socket.h"
+
 #if defined(__linux__) || defined(__APPLE__)
 #include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#elif defined(_WIN32)
+#pragma comment(lib, "Ws2_32.lib")
 #endif
 
 namespace Rollback
@@ -409,28 +409,46 @@ namespace Rollback
 			}
 		}
 
-#if defined(__linux__) || defined(__APPLE__)
-		m_sock = ::socket(AF_INET, SOCK_DGRAM, 0);
-		if (m_sock < 0)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+#if defined(_WIN32)
+		if (!m_wsaStarted)
+		{
+			WSADATA wsaData{};
+			if (::WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
+			{
+				cemuLog_log(LogType::Force, "[RollbackNet] WSAStartup() failed");
+				return false;
+			}
+			m_wsaStarted = true;
+		}
+#endif
+		const SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		if (s == INVALID_SOCKET)
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] socket() failed");
 			return false;
 		}
+		m_sock = static_cast<intptr_t>(s);
 		int reuse = 1;
-		::setsockopt(m_sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+		::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 		sockaddr_in localAddr{};
 		localAddr.sin_family = AF_INET;
 		localAddr.sin_addr.s_addr = INADDR_ANY;
 		localAddr.sin_port = htons(static_cast<uint16_t>(m_localPort));
-		if (::bind(m_sock, reinterpret_cast<sockaddr*>(&localAddr), sizeof(localAddr)) < 0)
+		if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr), sizeof(localAddr)) == SOCKET_ERROR)
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] bind(port={}) failed", m_localPort);
-			::close(m_sock);
+			::closesocket(s);
 			m_sock = -1;
 			return false;
 		}
-		int flags = ::fcntl(m_sock, F_GETFL, 0);
-		::fcntl(m_sock, F_SETFL, flags | O_NONBLOCK);
+#if defined(_WIN32)
+		u_long nonblock = 1;
+		::ioctlsocket(s, FIONBIO, &nonblock);
+#else
+		int flags = ::fcntl(s, F_GETFL, 0);
+		::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+#endif
 #endif
 		m_configured = true;
 		cemuLog_log(LogType::Force,
@@ -442,14 +460,15 @@ namespace Rollback
 
 	void RollbackNet::SendRawPacket(const void* data, size_t len)
 	{
-#if defined(__linux__) || defined(__APPLE__)
-		if (m_sock < 0)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+		if (m_sock == -1)
 			return;
 		sockaddr_in dst{};
 		dst.sin_family = AF_INET;
 		dst.sin_port = htons(static_cast<uint16_t>(m_peerPort));
 		::inet_pton(AF_INET, m_peerHost.c_str(), &dst.sin_addr);
-		::sendto(m_sock, data, len, 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+		::sendto(static_cast<SOCKET>(m_sock), reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+			reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
 		m_ioPacketsSent.fetch_add(1, std::memory_order_relaxed);
 #endif
 	}
@@ -484,18 +503,20 @@ namespace Rollback
 
 	void RollbackNet::IoThreadMain()
 	{
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		uint8_t buf[2048];
 		while (!m_ioStop.load(std::memory_order_acquire))
 		{
 			const uint64_t now = NowNs();
-			if (m_sock >= 0)
+			if (m_sock != -1)
 			{
 				sockaddr_in src{};
 				socklen_t slen = sizeof(src);
 				while (true)
 				{
-					ssize_t n = ::recvfrom(m_sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src), &slen);
+					const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
+						reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+						reinterpret_cast<sockaddr*>(&src), &slen));
 					if (n <= 0)
 						break;
 					m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
@@ -565,14 +586,14 @@ namespace Rollback
 
 	void RollbackNet::DrainSocketIntoQueues()
 	{
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		std::vector<std::vector<uint8_t>> batch;
 		if (m_ioThread.joinable())
 		{
 			std::lock_guard _lk(m_ioMtx);
 			batch.swap(m_readyPackets);
 		}
-		else if (m_sock >= 0)
+		else if (m_sock != -1)
 		{
 			const uint64_t now = NowNs();
 			uint8_t buf[2048];
@@ -580,7 +601,9 @@ namespace Rollback
 			socklen_t slen = sizeof(src);
 			while (true)
 			{
-				ssize_t n = ::recvfrom(m_sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src), &slen);
+				const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
+					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+					reinterpret_cast<sockaddr*>(&src), &slen));
 				if (n <= 0)
 					break;
 				m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
@@ -713,14 +736,16 @@ namespace Rollback
 				}
 				lastSend = now;
 			}
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 			uint8_t buf[2048];
 			sockaddr_in src{};
 			socklen_t slen = sizeof(src);
-			ssize_t n = ::recvfrom(m_sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src), &slen);
+			int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
+				reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+				reinterpret_cast<sockaddr*>(&src), &slen));
 			while (n > 0)
 			{
-				if (n == (ssize_t)sizeof(HelloDatagram) && buf[0] == kHelloTag && buf[1] == kHelloVersion)
+				if (n == static_cast<int>(sizeof(HelloDatagram)) && buf[0] == kHelloTag && buf[1] == kHelloVersion)
 				{
 					HelloDatagram pkt;
 					std::memcpy(&pkt, buf, sizeof(pkt));
@@ -741,7 +766,9 @@ namespace Rollback
 					// Early GekkoNet packet from a peer that already entered GekkoNet sync: preserve it!
 					m_gekkoInbox.emplace_back(buf, buf + n);
 				}
-				n = ::recvfrom(m_sock, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&src), &slen);
+				n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
+					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
+					reinterpret_cast<sockaddr*>(&src), &slen));
 			}
 #endif
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1089,12 +1116,19 @@ namespace Rollback
 		}
 		if (g_activeNet == this)
 			g_activeNet = nullptr;
-#if defined(__linux__) || defined(__APPLE__)
-		if (m_sock >= 0)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+		if (m_sock != -1)
 		{
-			::close(m_sock);
+			::closesocket(static_cast<SOCKET>(m_sock));
 			m_sock = -1;
 		}
+#if defined(_WIN32)
+		if (m_wsaStarted)
+		{
+			::WSACleanup();
+			m_wsaStarted = false;
+		}
+#endif
 #endif
 	}
 }

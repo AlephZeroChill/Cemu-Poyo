@@ -695,5 +695,5 @@ if (ENABLE_LIBUSB)
 endif()
 
 if(WIN32)
-	target_link_libraries(CemuCafe PRIVATE iphlpapi)
+	target_link_libraries(CemuCafe PRIVATE iphlpapi ws2_32)
 endif()

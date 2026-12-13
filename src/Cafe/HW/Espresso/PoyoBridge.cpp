@@ -66,7 +66,7 @@ namespace PoyoBridge
 			0x00000101u, 0x01000101u, 0x00010101u, 0x01010101u,
 		};
 
-		__attribute__((always_inline)) inline void SyncCrHcpuToPoyo(const PPCInterpreter_t* hCPU, poyo::State& s) noexcept
+		FORCE_INLINE void SyncCrHcpuToPoyo(const PPCInterpreter_t* hCPU, poyo::State& s) noexcept
 		{
 			for (uint32_t i = 0; i < 8; ++i)
 			{
@@ -78,7 +78,7 @@ namespace PoyoBridge
 			}
 		}
 
-		__attribute__((always_inline)) inline void SyncCrPoyoToHcpu(const poyo::State& s, PPCInterpreter_t* hCPU) noexcept
+		FORCE_INLINE void SyncCrPoyoToHcpu(const poyo::State& s, PPCInterpreter_t* hCPU) noexcept
 		{
 			for (uint32_t i = 0; i < 8; ++i)
 			{
@@ -87,7 +87,7 @@ namespace PoyoBridge
 			}
 		}
 
-		__attribute__((always_inline)) inline void SyncHcpuToPoyo(const PPCInterpreter_t* hCPU, poyo::State& s) noexcept
+		FORCE_INLINE void SyncHcpuToPoyo(const PPCInterpreter_t* hCPU, poyo::State& s) noexcept
 		{
 			std::memcpy(s.gpr, hCPU->gpr, sizeof(s.gpr));
 			SyncCrHcpuToPoyo(hCPU, s);
@@ -112,7 +112,7 @@ namespace PoyoBridge
 			s.spr[poyo::spr::kPvr] = 0x70010101u;
 		}
 
-		__attribute__((always_inline)) inline void SyncPoyoToHcpu(const poyo::State& s, PPCInterpreter_t* hCPU) noexcept
+		FORCE_INLINE void SyncPoyoToHcpu(const poyo::State& s, PPCInterpreter_t* hCPU) noexcept
 		{
 			std::memcpy(hCPU->gpr, s.gpr, sizeof(hCPU->gpr));
 			SyncCrPoyoToHcpu(s, hCPU);
@@ -139,7 +139,7 @@ namespace PoyoBridge
 			return PPCInterpreter_GetMFTB();
 		}
 
-		__attribute__((always_inline)) inline void InvokeHle(PPCInterpreter_t* hCPU, int32_t hleFuncId) noexcept
+		FORCE_INLINE void InvokeHle(PPCInterpreter_t* hCPU, int32_t hleFuncId) noexcept
 		{
 			if (hleFuncId == 0xFFD0) [[unlikely]]
 			{

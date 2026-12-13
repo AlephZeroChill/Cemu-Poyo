@@ -27,15 +27,6 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(__linux__)
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <signal.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
-
 extern uint64 ppcMainThreadDECCycleValue;
 extern uint64 ppcMainThreadDECCycleStart;
 extern uint64 ppcCyclesSince2000TimerClock;

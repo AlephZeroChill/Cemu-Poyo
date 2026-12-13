@@ -17,6 +17,14 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 #if defined(__linux__)
@@ -26,6 +34,25 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#elif defined(__APPLE__)
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <malloc.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define COW_TARGET(t) __attribute__((target(t)))
+#else
+#define COW_TARGET(t)
 #endif
 
 namespace Rollback
@@ -59,12 +86,20 @@ namespace Rollback
 			const size_t padded = (bytes + 63) & ~size_t{63};
 			if (padded == 0)
 				return nullptr;
+#if defined(_WIN32)
+			return static_cast<uint8_t*>(_aligned_malloc(padded, 64));
+#else
 			return static_cast<uint8_t*>(std::aligned_alloc(64, padded));
+#endif
 		}
 
 		void AlignedFree64(uint8_t* p)
 		{
+#if defined(_WIN32)
+			_aligned_free(p);
+#else
 			std::free(p);
+#endif
 		}
 
 		struct AlignedDeleter
@@ -79,6 +114,8 @@ namespace Rollback
 			_mm_pause();
 #elif defined(__aarch64__)
 			asm volatile("yield" ::: "memory");
+#elif defined(_M_ARM64)
+			__yield();
 #endif
 		}
 
@@ -88,6 +125,7 @@ namespace Rollback
 			SSE2 = 1,
 			AVX2 = 2,
 			AVX512 = 3,
+			NEON = 4,
 		};
 
 		SimdTier DetectSimdTier()
@@ -98,6 +136,7 @@ namespace Rollback
 				if (std::strcmp(env, "sse2") == 0)   return SimdTier::SSE2;
 				if (std::strcmp(env, "avx2") == 0)   return SimdTier::AVX2;
 				if (std::strcmp(env, "avx512") == 0) return SimdTier::AVX512;
+				if (std::strcmp(env, "neon") == 0)   return SimdTier::NEON;
 			}
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 			if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq"))
@@ -105,6 +144,36 @@ namespace Rollback
 			if (__builtin_cpu_supports("avx2"))
 				return SimdTier::AVX2;
 			return SimdTier::SSE2;
+#elif defined(_MSC_VER) && defined(_M_X64)
+			int cpuInfo[4] = {};
+			__cpuid(cpuInfo, 0);
+			const int maxLeaf = cpuInfo[0];
+			if (maxLeaf >= 7)
+			{
+				int leaf1[4] = {};
+				__cpuid(leaf1, 1);
+				const bool osxsave = (leaf1[2] & (1 << 27)) != 0;
+				const bool avx = (leaf1[2] & (1 << 28)) != 0;
+				if (osxsave && avx)
+				{
+					const unsigned long long xcr0 = _xgetbv(0);
+					const bool ymmOk = (xcr0 & 0x6ULL) == 0x6ULL;
+					const bool zmmOk = (xcr0 & 0xE6ULL) == 0xE6ULL;
+					int leaf7[4] = {};
+					__cpuidex(leaf7, 7, 0);
+					const bool avx2 = (leaf7[1] & (1 << 5)) != 0;
+					const bool avx512f = (leaf7[1] & (1 << 16)) != 0;
+					const bool avx512dq = (leaf7[1] & (1 << 17)) != 0;
+					const bool avx512bw = (leaf7[1] & (1 << 30)) != 0;
+					if (zmmOk && avx512f && avx512bw && avx512dq)
+						return SimdTier::AVX512;
+					if (ymmOk && avx2)
+						return SimdTier::AVX2;
+				}
+			}
+			return SimdTier::SSE2;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			return SimdTier::NEON;
 #else
 			return SimdTier::Scalar;
 #endif
@@ -117,6 +186,12 @@ namespace Rollback
 					return false;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 				return __builtin_cpu_supports("aes") && __builtin_cpu_supports("sse4.1");
+#elif defined(_MSC_VER) && defined(_M_X64)
+				int leaf1[4] = {};
+				__cpuid(leaf1, 1);
+				return ((leaf1[2] & (1 << 25)) != 0) && ((leaf1[2] & (1 << 19)) != 0); // AES-NI + SSE4.1
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_AES)
+				return true;
 #else
 				return false;
 #endif
@@ -131,6 +206,7 @@ namespace Rollback
 			case SimdTier::AVX512: return "AVX-512";
 			case SimdTier::AVX2:   return "AVX2";
 			case SimdTier::SSE2:   return "SSE2";
+			case SimdTier::NEON:   return "NEON";
 			default:               return "Scalar";
 			}
 		}
@@ -155,8 +231,8 @@ namespace Rollback
 			return h;
 		}
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-		__attribute__((target("aes,sse4.1")))
+#if defined(__x86_64__) || defined(_M_X64)
+		COW_TARGET("aes,sse4.1")
 		inline uint64_t HashGranule64_AES_Xmm(uint32_t pageIdx, uint32_t granuleIdx,
 		                                      __m128i v0, __m128i v1, __m128i v2, __m128i v3) noexcept
 		{
@@ -174,7 +250,7 @@ namespace Rollback
 			       static_cast<uint64_t>(_mm_extract_epi64(c, 1));
 		}
 
-		__attribute__((target("aes,sse4.1")))
+		COW_TARGET("aes,sse4.1")
 		uint64_t HashGranule64_AES_Mem(uint32_t pageIdx, uint32_t granuleIdx, const uint8_t* p) noexcept
 		{
 			const __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(p));
@@ -184,7 +260,45 @@ namespace Rollback
 			return HashGranule64_AES_Xmm(pageIdx, granuleIdx, v0, v1, v2, v3);
 		}
 
-		__attribute__((target("aes,sse4.1")))
+		COW_TARGET("aes,sse4.1")
+		uint64_t HashPage4K_AES(uint32_t pageIdx, const uint8_t* p) noexcept
+		{
+			uint64_t acc = 0;
+			for (uint32_t g = 0; g < 64; ++g)
+				acc ^= HashGranule64_AES_Mem(pageIdx, g, p + static_cast<size_t>(g) * 64);
+			return acc;
+		}
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_AES)
+		// Bit-for-bit identical to x86_64 _mm_aesenc_si128 HashGranule64_AES_Xmm so cross-platform
+		// x86_64 <-> Apple Silicon ARM64 GekkoNet checksums match identically!
+		inline uint64_t HashGranule64_AES_Neon(uint32_t pageIdx, uint32_t granuleIdx,
+		                                       uint8x16_t v0, uint8x16_t v1, uint8x16_t v2, uint8x16_t v3) noexcept
+		{
+			const uint8x16_t any = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+			const uint64x2_t any64 = vreinterpretq_u64_u8(any);
+			if ((vgetq_lane_u64(any64, 0) | vgetq_lane_u64(any64, 1)) == 0)
+				return 0;
+			const uint64_t tag = (static_cast<uint64_t>(pageIdx) << 6) | granuleIdx;
+			const uint64x2_t key64 = vcombine_u64(
+				vcreate_u64(tag * 0xBF58476D1CE4E5B9ULL),
+				vcreate_u64(tag ^ 0x9E3779B97F4A7C15ULL));
+			const uint8x16_t key = vreinterpretq_u8_u64(key64);
+			const uint8x16_t zero = vdupq_n_u8(0);
+			// vaeseq_u8(x, k) = ShiftRows(SubBytes(x ^ k)); vaesmcq_u8 = MixColumns.
+			const uint8x16_t a = veorq_u8(vaesmcq_u8(vaeseq_u8(v0, key)), v1);
+			const uint8x16_t b = veorq_u8(vaesmcq_u8(vaeseq_u8(v2, key)), v3);
+			const uint8x16_t ab = veorq_u8(vaesmcq_u8(vaeseq_u8(a, zero)), b);
+			const uint8x16_t c = veorq_u8(vaesmcq_u8(vaeseq_u8(ab, zero)), key);
+			const uint64x2_t c64 = vreinterpretq_u64_u8(c);
+			return vgetq_lane_u64(c64, 0) ^ vgetq_lane_u64(c64, 1);
+		}
+
+		inline uint64_t HashGranule64_AES_Mem(uint32_t pageIdx, uint32_t granuleIdx, const uint8_t* p) noexcept
+		{
+			return HashGranule64_AES_Neon(pageIdx, granuleIdx,
+				vld1q_u8(p), vld1q_u8(p + 16), vld1q_u8(p + 32), vld1q_u8(p + 48));
+		}
+
 		uint64_t HashPage4K_AES(uint32_t pageIdx, const uint8_t* p) noexcept
 		{
 			uint64_t acc = 0;
@@ -196,7 +310,7 @@ namespace Rollback
 
 		inline uint64_t HashPage4K(uint32_t pageIdx, const uint8_t* p) noexcept
 		{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64) || ((defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_AES))
 			if (HasAesHash())
 				return HashPage4K_AES(pageIdx, p);
 #endif
@@ -399,8 +513,8 @@ namespace Rollback
 		// ---- Fused Two-Level SIMD Kernels ----
 		// 256B coarse -> 64B fine diff + non-temporal undo-arena stream + shadow update + in-register AES-NI hash!
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-		__attribute__((target("avx512f,avx512bw,avx512dq,aes,sse4.1")))
+#if defined(__x86_64__) || defined(_M_X64)
+		COW_TARGET("avx512f,avx512bw,avx512dq,aes,sse4.1")
 		uint64_t ScanAndLogPage4K_AVX512_AES(uint32_t pageIdx, const uint8_t* __restrict live,
 		                                     uint8_t* __restrict shadow, uint8_t* __restrict out,
 		                                     size_t* __restrict outBytes, uint64_t* __restrict hashDelta)
@@ -460,7 +574,7 @@ namespace Rollback
 			return mask;
 		}
 
-		__attribute__((target("avx512f,avx512bw,avx512dq")))
+		COW_TARGET("avx512f,avx512bw,avx512dq")
 		uint64_t ScanAndLogPage4K_AVX512_ScalarHash(uint32_t pageIdx, const uint8_t* __restrict live,
 		                                            uint8_t* __restrict shadow, uint8_t* __restrict out,
 		                                            size_t* __restrict outBytes, uint64_t* __restrict hashDelta)
@@ -513,7 +627,7 @@ namespace Rollback
 			return mask;
 		}
 
-		__attribute__((target("avx512f,avx512bw,avx512dq")))
+		COW_TARGET("avx512f,avx512bw,avx512dq")
 		void RestoreShadow4K_AVX512(uint8_t* __restrict live, const uint8_t* __restrict shadow)
 		{
 			for (size_t base = 0; base < 4096; base += 256)
@@ -543,7 +657,7 @@ namespace Rollback
 			}
 		}
 
-		__attribute__((target("avx512f")))
+		COW_TARGET("avx512f")
 		void ApplyLineDelta_AVX512(uint64_t mask, const uint8_t* __restrict packed,
 		                             uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
 		{
@@ -571,7 +685,7 @@ namespace Rollback
 			}
 		}
 
-		__attribute__((target("avx2,aes,sse4.1")))
+		COW_TARGET("avx2,aes,sse4.1")
 		uint64_t ScanAndLogPage4K_AVX2_AES(uint32_t pageIdx, const uint8_t* __restrict live,
 		                                   uint8_t* __restrict shadow, uint8_t* __restrict out,
 		                                   size_t* __restrict outBytes, uint64_t* __restrict hashDelta)
@@ -625,7 +739,7 @@ namespace Rollback
 			return mask;
 		}
 
-		__attribute__((target("avx2")))
+		COW_TARGET("avx2")
 		uint64_t ScanAndLogPage4K_AVX2_ScalarHash(uint32_t pageIdx, const uint8_t* __restrict live,
 		                                          uint8_t* __restrict shadow, uint8_t* __restrict out,
 		                                          size_t* __restrict outBytes, uint64_t* __restrict hashDelta)
@@ -673,7 +787,7 @@ namespace Rollback
 			return mask;
 		}
 
-		__attribute__((target("avx2")))
+		COW_TARGET("avx2")
 		void RestoreShadow4K_AVX2(uint8_t* __restrict live, const uint8_t* __restrict shadow)
 		{
 			for (size_t base = 0; base < 4096; base += 256)
@@ -706,7 +820,7 @@ namespace Rollback
 			}
 		}
 
-		__attribute__((target("avx2")))
+		COW_TARGET("avx2")
 		void ApplyLineDelta_AVX2(uint64_t mask, const uint8_t* __restrict packed,
 		                           uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
 		{
@@ -824,6 +938,130 @@ namespace Rollback
 				}
 			}
 		}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+		uint64_t ScanAndLogPage4K_NEON(uint32_t pageIdx, const uint8_t* __restrict live,
+		                               uint8_t* __restrict shadow, uint8_t* __restrict out,
+		                               size_t* __restrict outBytes, uint64_t* __restrict hashDelta, bool useAes)
+		{
+			uint64_t mask = 0;
+			size_t written = 0;
+			uint64_t hXor = 0;
+			for (uint32_t g = 0; g < 64; g += 4)
+			{
+				const size_t base = static_cast<size_t>(g) * 64;
+				uint8x16_t acc = veorq_u8(vld1q_u8(live + base), vld1q_u8(shadow + base));
+				for (size_t k = 16; k < 256; k += 16)
+					acc = vorrq_u8(acc, veorq_u8(vld1q_u8(live + base + k), vld1q_u8(shadow + base + k)));
+				const uint64x2_t acc64 = vreinterpretq_u64_u8(acc);
+				if ((vgetq_lane_u64(acc64, 0) | vgetq_lane_u64(acc64, 1)) == 0) [[likely]]
+					continue;
+				for (uint32_t j = 0; j < 4; ++j)
+				{
+					const size_t off = base + static_cast<size_t>(j) * 64;
+					const uint8x16_t l0 = vld1q_u8(live + off);
+					const uint8x16_t s0 = vld1q_u8(shadow + off);
+					const uint8x16_t l1 = vld1q_u8(live + off + 16);
+					const uint8x16_t s1 = vld1q_u8(shadow + off + 16);
+					const uint8x16_t l2 = vld1q_u8(live + off + 32);
+					const uint8x16_t s2 = vld1q_u8(shadow + off + 32);
+					const uint8x16_t l3 = vld1q_u8(live + off + 48);
+					const uint8x16_t s3 = vld1q_u8(shadow + off + 48);
+					const uint8x16_t diff = vorrq_u8(
+						vorrq_u8(veorq_u8(l0, s0), veorq_u8(l1, s1)),
+						vorrq_u8(veorq_u8(l2, s2), veorq_u8(l3, s3)));
+					const uint64x2_t d64 = vreinterpretq_u64_u8(diff);
+					if ((vgetq_lane_u64(d64, 0) | vgetq_lane_u64(d64, 1)) != 0)
+					{
+						const uint32_t gi = g + j;
+						mask |= uint64_t{1} << gi;
+						vst1q_u8(out + written, s0);
+						vst1q_u8(out + written + 16, s1);
+						vst1q_u8(out + written + 32, s2);
+						vst1q_u8(out + written + 48, s3);
+						vst1q_u8(shadow + off, l0);
+						vst1q_u8(shadow + off + 16, l1);
+						vst1q_u8(shadow + off + 32, l2);
+						vst1q_u8(shadow + off + 48, l3);
+#if defined(__ARM_FEATURE_AES)
+						if (useAes)
+							hXor ^= HashGranule64_AES_Neon(pageIdx, gi, s0, s1, s2, s3) ^
+							        HashGranule64_AES_Neon(pageIdx, gi, l0, l1, l2, l3);
+						else
+#endif
+							hXor ^= HashGranule64_Scalar(pageIdx, gi, out + written) ^
+							        HashGranule64_Scalar(pageIdx, gi, live + off);
+						written += 64;
+					}
+				}
+			}
+			(void)useAes;
+			*outBytes = written;
+			*hashDelta ^= hXor;
+			return mask;
+		}
+
+		void RestoreShadow4K_NEON(uint8_t* __restrict live, const uint8_t* __restrict shadow)
+		{
+			for (size_t base = 0; base < 4096; base += 256)
+			{
+				uint8x16_t acc = veorq_u8(vld1q_u8(live + base), vld1q_u8(shadow + base));
+				for (size_t k = 16; k < 256; k += 16)
+					acc = vorrq_u8(acc, veorq_u8(vld1q_u8(live + base + k), vld1q_u8(shadow + base + k)));
+				const uint64x2_t acc64 = vreinterpretq_u64_u8(acc);
+				if ((vgetq_lane_u64(acc64, 0) | vgetq_lane_u64(acc64, 1)) == 0) [[likely]]
+					continue;
+				for (size_t j = 0; j < 256; j += 64)
+				{
+					const size_t off = base + j;
+					const uint8x16_t s0 = vld1q_u8(shadow + off);
+					const uint8x16_t s1 = vld1q_u8(shadow + off + 16);
+					const uint8x16_t s2 = vld1q_u8(shadow + off + 32);
+					const uint8x16_t s3 = vld1q_u8(shadow + off + 48);
+					vst1q_u8(live + off, s0);
+					vst1q_u8(live + off + 16, s1);
+					vst1q_u8(live + off + 32, s2);
+					vst1q_u8(live + off + 48, s3);
+				}
+			}
+		}
+
+		void ApplyLineDelta_NEON(uint64_t mask, const uint8_t* __restrict packed,
+		                         uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
+		{
+			const uint8_t* src = packed;
+			if (dst2)
+			{
+				for (uint64_t m = mask; m != 0; m &= m - 1)
+				{
+					const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+					const uint8x16_t v0 = vld1q_u8(src);
+					const uint8x16_t v1 = vld1q_u8(src + 16);
+					const uint8x16_t v2 = vld1q_u8(src + 32);
+					const uint8x16_t v3 = vld1q_u8(src + 48);
+					vst1q_u8(dst1 + off, v0);
+					vst1q_u8(dst1 + off + 16, v1);
+					vst1q_u8(dst1 + off + 32, v2);
+					vst1q_u8(dst1 + off + 48, v3);
+					vst1q_u8(dst2 + off, v0);
+					vst1q_u8(dst2 + off + 16, v1);
+					vst1q_u8(dst2 + off + 32, v2);
+					vst1q_u8(dst2 + off + 48, v3);
+					src += kGranuleSize;
+				}
+			}
+			else
+			{
+				for (uint64_t m = mask; m != 0; m &= m - 1)
+				{
+					const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+					vst1q_u8(dst1 + off, vld1q_u8(src));
+					vst1q_u8(dst1 + off + 16, vld1q_u8(src + 16));
+					vst1q_u8(dst1 + off + 32, vld1q_u8(src + 32));
+					vst1q_u8(dst1 + off + 48, vld1q_u8(src + 48));
+					src += kGranuleSize;
+				}
+			}
+		}
 #endif
 
 		uint64_t ScanAndLogPage4K_Scalar(uint32_t pageIdx, const uint8_t* __restrict live,
@@ -839,7 +1077,7 @@ namespace Rollback
 				if (std::memcmp(live + off, shadow + off, 64) != 0)
 				{
 					mask |= uint64_t{1} << g;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64) || ((defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_FEATURE_AES))
 					if (useAes)
 						hXor ^= HashGranule64_AES_Mem(pageIdx, g, shadow + off) ^ HashGranule64_AES_Mem(pageIdx, g, live + off);
 					else
@@ -884,7 +1122,11 @@ namespace Rollback
 		std::atomic<bool> armed{false};
 		uint8_t* memBase = nullptr;
 		std::vector<WritableSpan> spans;
+		size_t hostPageSize = kPageSize;
+		uint32_t pagesPerHostPage = 1;
+#if defined(__linux__)
 		int pagemapFd = -1;
+#endif
 
 		// Config knobs
 		SimdTier simdTier = SimdTier::AVX2;
@@ -921,10 +1163,49 @@ namespace Rollback
 		bool dirtySinceSnapshot = true;
 		CowCounters counters{};
 
-#if defined(__linux__)
-		struct sigaction prevAction{};
-		bool sigInstalled = false;
+#if defined(__linux__) || defined(__APPLE__)
+		struct sigaction prevSegvAction{};
+		bool segvInstalled = false;
+#if defined(__APPLE__)
+		struct sigaction prevBusAction{};
+		bool busInstalled = false;
 #endif
+#elif defined(_WIN32)
+		void* vehHandle = nullptr;
+#endif
+
+		static void ProtectRange(uint8_t* addr, size_t len, bool writable) noexcept
+		{
+			if (len == 0)
+				return;
+#if defined(__linux__) || defined(__APPLE__)
+			::mprotect(addr, len, writable ? (PROT_READ | PROT_WRITE) : PROT_READ);
+#elif defined(_WIN32)
+			const DWORD prot = writable ? PAGE_READWRITE : PAGE_READONLY;
+			uint8_t* cur = addr;
+			uint8_t* const end = addr + len;
+			while (cur < end)
+			{
+				MEMORY_BASIC_INFORMATION mbi{};
+				if (::VirtualQuery(cur, &mbi, sizeof(mbi)) == 0)
+					break;
+				uint8_t* regEnd = static_cast<uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+				uint8_t* chunkEnd = (regEnd < end) ? regEnd : end;
+				if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 && (mbi.Protect & PAGE_GUARD) == 0)
+				{
+					DWORD oldProt = 0;
+					::VirtualProtect(cur, static_cast<size_t>(chunkEnd - cur), prot, &oldProt);
+				}
+				if (chunkEnd <= cur)
+					break;
+				cur = chunkEnd;
+			}
+#else
+			(void)addr;
+			(void)len;
+			(void)writable;
+#endif
+		}
 
 		inline void LockFault() noexcept
 		{
@@ -1026,31 +1307,70 @@ namespace Rollback
 
 		void ReprotectPages(const std::vector<uint32_t>& sortedPages)
 		{
-#if defined(__linux__)
-			size_t i = 0;
-			const size_t n = sortedPages.size();
-			while (i < n)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+			if (pagesPerHostPage == 1)
 			{
-				const uint32_t p0 = sortedPages[i];
-				size_t j = i + 1;
-				while (j < n && sortedPages[j] == sortedPages[j - 1] + 1)
-					++j;
-				const size_t count = j - i;
-				::mprotect(memBase + (static_cast<size_t>(p0) << 12), count * kPageSize, PROT_READ);
-				for (size_t k = i; k < j; ++k)
-					ClearOpen(sortedPages[k]);
-				counters.pagesReprotected += count;
-				i = j;
+				size_t i = 0;
+				const size_t n = sortedPages.size();
+				while (i < n)
+				{
+					const uint32_t p0 = sortedPages[i];
+					size_t j = i + 1;
+					while (j < n && sortedPages[j] == sortedPages[j - 1] + 1)
+						++j;
+					const size_t count = j - i;
+					ProtectRange(memBase + (static_cast<size_t>(p0) << 12), count * kPageSize, false);
+					for (size_t k = i; k < j; ++k)
+						ClearOpen(sortedPages[k]);
+					counters.pagesReprotected += count;
+					i = j;
+				}
+			}
+			else
+			{
+				// Host OS page spans multiple 4KiB logical pages (e.g. 16KiB Apple Silicon):
+				// only reprotect a host page once every tracked 4KiB subpage inside it is cold.
+				const uint32_t mask = ~(pagesPerHostPage - 1u);
+				uint32_t lastGroup = ~uint32_t{0};
+				for (uint32_t pg : sortedPages)
+				{
+					const uint32_t groupBase = pg & mask;
+					if (groupBase == lastGroup)
+						continue;
+					lastGroup = groupBase;
+					bool allCold = true;
+					for (uint32_t sub = 0; sub < pagesPerHostPage; ++sub)
+					{
+						const uint32_t p = groupBase + sub;
+						if (!IsTracked(p) || shadowPtr[p] != nullptr || heat[p] != 0)
+						{
+							allCold = false;
+							break;
+						}
+					}
+					if (!allCold)
+						continue;
+					ProtectRange(memBase + (static_cast<size_t>(groupBase) << 12), hostPageSize, false);
+					for (uint32_t sub = 0; sub < pagesPerHostPage; ++sub)
+					{
+						const uint32_t p = groupBase + sub;
+						if (IsTracked(p))
+						{
+							ClearOpen(p);
+							++counters.pagesReprotected;
+						}
+					}
+				}
 			}
 #else
 			(void)sortedPages;
 #endif
 		}
 
-		// Signal-safe fault / host-write opener (MUST NOT allocate heap memory!)
+		// Signal/VEH-safe fault / host-write opener (MUST NOT allocate heap memory!)
 		bool OpenPageSignalSafe(uint32_t pageIdx, bool recordFault)
 		{
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 			if (!IsTracked(pageIdx))
 				return false;
 			if (IsOpen(pageIdx))
@@ -1063,28 +1383,40 @@ namespace Rollback
 				return true;
 			}
 
-			if (recordFault && !shadowPtr[pageIdx] && !logs.empty())
+			const uint32_t groupBase = (pagesPerHostPage > 1) ? (pageIdx & ~(pagesPerHostPage - 1u)) : pageIdx;
+			const uint32_t groupEnd = groupBase + pagesPerHostPage;
+			if (recordFault && !logs.empty())
 			{
 				EpochDelta& newest = *logs.back();
-				if (faultRecordedIn[pageIdx] != newest.id && !faultFree.empty() &&
-					newest.faultEntries.size() < newest.faultEntries.capacity())
+				for (uint32_t p = groupBase; p < groupEnd; ++p)
 				{
-					uint8_t* buf = faultFree.back();
-					faultFree.pop_back();
-					std::memcpy(buf, memBase + (static_cast<size_t>(pageIdx) << 12), kPageSize);
-					newest.faultEntries.push_back(PageBackup{pageIdx, buf});
-					faultRecordedIn[pageIdx] = newest.id;
-					faultRecordedPtr[pageIdx] = buf;
+					if (!IsTracked(p) || IsOpen(p) || shadowPtr[p] != nullptr)
+						continue;
+					if (faultRecordedIn[p] != newest.id && !faultFree.empty() &&
+						newest.faultEntries.size() < newest.faultEntries.capacity())
+					{
+						uint8_t* buf = faultFree.back();
+						faultFree.pop_back();
+						std::memcpy(buf, memBase + (static_cast<size_t>(p) << 12), kPageSize);
+						newest.faultEntries.push_back(PageBackup{p, buf});
+						faultRecordedIn[p] = newest.id;
+						faultRecordedPtr[p] = buf;
+					}
 				}
 			}
 
-			::mprotect(memBase + (static_cast<size_t>(pageIdx) << 12), kPageSize, PROT_READ | PROT_WRITE);
-			SetOpen(pageIdx);
-			if (!shadowPtr[pageIdx])
+			ProtectRange(memBase + (static_cast<size_t>(groupBase) << 12), hostPageSize, true);
+			for (uint32_t p = groupBase; p < groupEnd; ++p)
 			{
-				heat[pageIdx] = heatAfterFault;
-				if (openUnshadowed.size() < openUnshadowed.capacity())
-					openUnshadowed.push_back(pageIdx);
+				if (!IsTracked(p) || IsOpen(p))
+					continue;
+				SetOpen(p);
+				if (!shadowPtr[p])
+				{
+					heat[p] = heatAfterFault;
+					if (openUnshadowed.size() < openUnshadowed.capacity())
+						openUnshadowed.push_back(p);
+				}
 			}
 			dirtySinceSnapshot = true;
 			UnlockFault();
@@ -1127,7 +1459,7 @@ namespace Rollback
 		uint64_t FusedDiffPage(uint32_t pageIdx, const uint8_t* live, uint8_t* shadow,
 		                       uint8_t* out, size_t* outBytes, uint64_t* hashDelta) const
 		{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64)
 			switch (simdTier)
 			{
 			case SimdTier::AVX512:
@@ -1143,13 +1475,16 @@ namespace Rollback
 			default:
 				break;
 			}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			if (simdTier == SimdTier::NEON)
+				return ScanAndLogPage4K_NEON(pageIdx, live, shadow, out, outBytes, hashDelta, useAesHash);
 #endif
 			return ScanAndLogPage4K_Scalar(pageIdx, live, shadow, out, outBytes, hashDelta, useAesHash);
 		}
 
 		void SyncShadowToLive(uint8_t* live, const uint8_t* shadow) const
 		{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64)
 			switch (simdTier)
 			{
 			case SimdTier::AVX512:
@@ -1164,6 +1499,12 @@ namespace Rollback
 			default:
 				break;
 			}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			if (simdTier == SimdTier::NEON)
+			{
+				RestoreShadow4K_NEON(live, shadow);
+				return;
+			}
 #endif
 			RestoreShadow4K_Scalar(live, shadow);
 		}
@@ -1172,7 +1513,7 @@ namespace Rollback
 		void ApplyLineDelta(uint64_t mask, const uint8_t* packed,
 		                            uint8_t* dst1, uint8_t* dst2) const noexcept
 		{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) || defined(_M_X64)
 			switch (simdTier)
 			{
 			case SimdTier::AVX512:
@@ -1184,17 +1525,25 @@ namespace Rollback
 			default:
 				break;
 			}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+			if (simdTier == SimdTier::NEON)
+			{
+				ApplyLineDelta_NEON(mask, packed, dst1, dst2);
+				return;
+			}
 #endif
 			ApplyLineDelta_Scalar(mask, packed, dst1, dst2);
 		}
 	};
 
-#if defined(__linux__)
-	static std::atomic<CowTracker::Impl*> g_activeSigImpl{nullptr};
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+	static std::atomic<CowTracker::Impl*> g_activeFaultImpl{nullptr};
+#endif
 
-	static void CowSigsegvHandler(int sig, siginfo_t* si, void* uctx)
+#if defined(__linux__) || defined(__APPLE__)
+	static void CowSignalHandler(int sig, siginfo_t* si, void* uctx)
 	{
-		CowTracker::Impl* impl = g_activeSigImpl.load(std::memory_order_acquire);
+		CowTracker::Impl* impl = g_activeFaultImpl.load(std::memory_order_acquire);
 		if (impl && impl->armed.load(std::memory_order_relaxed) && si)
 		{
 			const uintptr_t addr = reinterpret_cast<uintptr_t>(si->si_addr);
@@ -1209,23 +1558,57 @@ namespace Rollback
 				}
 			}
 		}
-		if (impl && impl->sigInstalled)
+		if (impl)
 		{
-			if ((impl->prevAction.sa_flags & SA_SIGINFO) && impl->prevAction.sa_sigaction)
+			const struct sigaction* prev = nullptr;
+			if (sig == SIGSEGV && impl->segvInstalled)
+				prev = &impl->prevSegvAction;
+#if defined(__APPLE__)
+			else if (sig == SIGBUS && impl->busInstalled)
+				prev = &impl->prevBusAction;
+#endif
+			if (prev)
 			{
-				impl->prevAction.sa_sigaction(sig, si, uctx);
-				return;
-			}
-			if (impl->prevAction.sa_handler != SIG_DFL &&
-				impl->prevAction.sa_handler != SIG_IGN &&
-				impl->prevAction.sa_handler != nullptr)
-			{
-				impl->prevAction.sa_handler(sig);
-				return;
+				if ((prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction)
+				{
+					prev->sa_sigaction(sig, si, uctx);
+					return;
+				}
+				if (prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler != nullptr)
+				{
+					prev->sa_handler(sig);
+					return;
+				}
 			}
 		}
 		::signal(sig, SIG_DFL);
 		::raise(sig);
+	}
+#elif defined(_WIN32)
+	static LONG CALLBACK CowVehHandler(EXCEPTION_POINTERS* ep)
+	{
+		if (ep && ep->ExceptionRecord &&
+			ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+			ep->ExceptionRecord->NumberParameters >= 2 &&
+			ep->ExceptionRecord->ExceptionInformation[0] == 1) // 1 == write access violation
+		{
+			CowTracker::Impl* impl = g_activeFaultImpl.load(std::memory_order_acquire);
+			if (impl && impl->armed.load(std::memory_order_relaxed))
+			{
+				const uintptr_t addr = static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
+				const uintptr_t base = reinterpret_cast<uintptr_t>(impl->memBase);
+				if (addr >= base && addr < base + 0x100000000ULL)
+				{
+					const uint32_t pageIdx = static_cast<uint32_t>((addr - base) >> 12);
+					if (impl->OpenPageSignalSafe(pageIdx, true))
+					{
+						impl->faultsSincePrev.fetch_add(1, std::memory_order_relaxed);
+						return EXCEPTION_CONTINUE_EXECUTION;
+					}
+				}
+			}
+		}
+		return EXCEPTION_CONTINUE_SEARCH;
 	}
 #endif
 
@@ -1238,7 +1621,7 @@ namespace Rollback
 
 	uint64_t CowTracker::Init(uint8_t* memBase, const std::vector<WritableSpan>& spans)
 	{
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		Impl& t = *m_impl;
 		if (t.armed.load(std::memory_order_acquire))
 			Shutdown();
@@ -1246,6 +1629,15 @@ namespace Rollback
 		const uint64_t t0 = NowNs();
 		t.memBase = memBase;
 		t.spans = spans;
+#if defined(_WIN32)
+		SYSTEM_INFO sysInfo{};
+		::GetSystemInfo(&sysInfo);
+		t.hostPageSize = std::max<size_t>(kPageSize, static_cast<size_t>(sysInfo.dwPageSize));
+#else
+		const long osPageSize = ::sysconf(_SC_PAGESIZE);
+		t.hostPageSize = std::max<size_t>(kPageSize, osPageSize > 0 ? static_cast<size_t>(osPageSize) : kPageSize);
+#endif
+		t.pagesPerHostPage = static_cast<uint32_t>(std::max<size_t>(1, t.hostPageSize / kPageSize));
 		t.simdTier = DetectSimdTier();
 		t.useAesHash = HasAesHash();
 		t.heatAfterFault = static_cast<uint8_t>(EnvInt("CEMU_COW_FAULT_HEAT", 180, 1, 255));
@@ -1255,12 +1647,14 @@ namespace Rollback
 		t.diffHelpers = EnvInt("CEMU_COW_DIFF_THREADS", defaultHelpers, 0, static_cast<int>(kMaxParts) - 1);
 		t.pool = std::make_unique<WorkerPool>(t.diffHelpers);
 
+#if defined(__linux__)
 		t.pagemapFd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
 		if (t.pagemapFd < 0)
 		{
 			cemuLog_log(LogType::Force, "[RollbackCow] Failed to open /proc/self/pagemap");
 			return 0;
 		}
+#endif
 
 		t.trackedBits.fill(0);
 		for (auto& w : t.openBits)
@@ -1301,26 +1695,63 @@ namespace Rollback
 		t.faultsSincePrev.store(0, std::memory_order_relaxed);
 		t.dirtySinceSnapshot = false;
 
-		g_activeSigImpl.store(&t, std::memory_order_release);
-		if (!t.sigInstalled)
+		g_activeFaultImpl.store(&t, std::memory_order_release);
+#if defined(__linux__) || defined(__APPLE__)
+		if (!t.segvInstalled)
 		{
 			struct sigaction sa{};
-			sa.sa_sigaction = CowSigsegvHandler;
+			sa.sa_sigaction = CowSignalHandler;
 			sigemptyset(&sa.sa_mask);
 			sa.sa_flags = SA_SIGINFO;
-			if (::sigaction(SIGSEGV, &sa, &t.prevAction) == 0)
-				t.sigInstalled = true;
+			if (::sigaction(SIGSEGV, &sa, &t.prevSegvAction) == 0)
+				t.segvInstalled = true;
+#if defined(__APPLE__)
+			if (!t.busInstalled && ::sigaction(SIGBUS, &sa, &t.prevBusAction) == 0)
+				t.busInstalled = true;
+#endif
 		}
+#elif defined(_WIN32)
+		if (!t.vehHandle)
+			t.vehHandle = ::AddVectoredExceptionHandler(1, CowVehHandler);
+#endif
 		t.armed.store(true, std::memory_order_release);
 
+		const size_t hpMask = t.hostPageSize - 1;
 		for (const auto& sp : t.spans)
-			::mprotect(t.memBase + sp.base, sp.size, PROT_READ);
+		{
+			const size_t protStart = (static_cast<size_t>(sp.base) + hpMask) & ~hpMask;
+			const size_t protEnd = (static_cast<size_t>(sp.base) + sp.size) & ~hpMask;
+			if (protEnd > protStart)
+				Impl::ProtectRange(t.memBase + protStart, protEnd - protStart, false);
+			// Any unaligned 4KiB edge pages on 16KiB-page hosts stay writable and tracked via shadow!
+			if (t.pagesPerHostPage > 1)
+			{
+				const uint32_t spFirst = sp.base >> 12;
+				const uint32_t spLast = (sp.base + sp.size) >> 12;
+				const uint32_t pFirst = static_cast<uint32_t>(protStart >> 12);
+				const uint32_t pLast = static_cast<uint32_t>(protEnd >> 12);
+				for (uint32_t pg = spFirst; pg < std::min(spLast, pFirst); ++pg)
+				{
+					t.SetOpen(pg);
+					t.heat[pg] = t.heatAfterFault;
+					t.openUnshadowed.push_back(pg);
+				}
+				for (uint32_t pg = std::max(spFirst, pLast); pg < spLast; ++pg)
+				{
+					t.SetOpen(pg);
+					t.heat[pg] = t.heatAfterFault;
+					t.openUnshadowed.push_back(pg);
+				}
+			}
+		}
+		if (!t.openUnshadowed.empty())
+			t.PromoteOpenUnshadowed(t.heatAfterFault);
 
 		const double ms = static_cast<double>(NowNs() - t0) / 1e6;
 		cemuLog_log(LogType::Force,
-			"[RollbackCow] Armed 4KiB hot-shadow CoW ({}{}, {} threads, heat={}/{}, {} tracked pages) in {:.2f} ms",
+			"[RollbackCow] Armed 4KiB hot-shadow CoW ({}{}, {} threads, osPage={}KiB, heat={}/{}, {} tracked pages) in {:.2f} ms",
 			SimdTierName(t.simdTier), t.useAesHash ? "+AES" : "", t.pool->Parts(),
-			t.heatAfterFault, t.heatWhileChanging, trackedPages, ms);
+			t.hostPageSize / 1024, t.heatAfterFault, t.heatWhileChanging, trackedPages, ms);
 		return s0Id;
 #else
 		(void)memBase;
@@ -1331,23 +1762,46 @@ namespace Rollback
 
 	void CowTracker::Shutdown()
 	{
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		Impl& t = *m_impl;
 		if (!t.armed.exchange(false, std::memory_order_acq_rel))
 			return;
+		const size_t hpMask = t.hostPageSize - 1;
 		for (const auto& sp : t.spans)
-			::mprotect(t.memBase + sp.base, sp.size, PROT_READ | PROT_WRITE);
-		if (t.sigInstalled)
 		{
-			::sigaction(SIGSEGV, &t.prevAction, nullptr);
-			t.sigInstalled = false;
+			const size_t protStart = (static_cast<size_t>(sp.base) + hpMask) & ~hpMask;
+			const size_t protEnd = (static_cast<size_t>(sp.base) + sp.size) & ~hpMask;
+			if (protEnd > protStart)
+				Impl::ProtectRange(t.memBase + protStart, protEnd - protStart, true);
 		}
-		g_activeSigImpl.store(nullptr, std::memory_order_release);
+#if defined(__linux__) || defined(__APPLE__)
+		if (t.segvInstalled)
+		{
+			::sigaction(SIGSEGV, &t.prevSegvAction, nullptr);
+			t.segvInstalled = false;
+		}
+#if defined(__APPLE__)
+		if (t.busInstalled)
+		{
+			::sigaction(SIGBUS, &t.prevBusAction, nullptr);
+			t.busInstalled = false;
+		}
+#endif
+#elif defined(_WIN32)
+		if (t.vehHandle)
+		{
+			::RemoveVectoredExceptionHandler(t.vehHandle);
+			t.vehHandle = nullptr;
+		}
+#endif
+		g_activeFaultImpl.store(nullptr, std::memory_order_release);
+#if defined(__linux__)
 		if (t.pagemapFd >= 0)
 		{
 			::close(t.pagemapFd);
 			t.pagemapFd = -1;
 		}
+#endif
 		t.logs.clear();
 		t.freeLogs.clear();
 		t.hotPages.clear();
@@ -1539,21 +1993,73 @@ namespace Rollback
 		const uint64_t tSettle0 = NowNs();
 		t.coldScratch.clear();
 		size_t writeIdx = 0;
-		for (size_t i = 0; i < t.hotPages.size(); ++i)
+		if (t.pagesPerHostPage == 1)
 		{
-			const ShadowEntry& hp = t.hotPages[i];
-			if (hp.heat > 0)
+			for (size_t i = 0; i < t.hotPages.size(); ++i)
 			{
-				if (writeIdx != i)
-					t.hotPages[writeIdx] = hp;
-				++writeIdx;
+				const ShadowEntry& hp = t.hotPages[i];
+				if (hp.heat > 0)
+				{
+					if (writeIdx != i)
+						t.hotPages[writeIdx] = hp;
+					++writeIdx;
+				}
+				else
+				{
+					t.shadowFree.push_back(hp.shadow);
+					t.shadowPtr[hp.pageIdx] = nullptr;
+					t.heat[hp.pageIdx] = 0;
+					t.coldScratch.push_back(hp.pageIdx);
+				}
 			}
-			else
+		}
+		else
+		{
+			// On 16KiB+ host pages (e.g. Apple Silicon), hotPages is sorted by pageIdx so all hot
+			// 4KiB subpages of a host page are contiguous. Only cool & reprotect a host page when
+			// every 4KiB subpage inside it is tracked, shadowed, and cooled to heat == 0.
+			const uint32_t groupMask = ~(t.pagesPerHostPage - 1u);
+			size_t i = 0;
+			const size_t nHot = t.hotPages.size();
+			while (i < nHot)
 			{
-				t.shadowFree.push_back(hp.shadow);
-				t.shadowPtr[hp.pageIdx] = nullptr;
-				t.heat[hp.pageIdx] = 0;
-				t.coldScratch.push_back(hp.pageIdx);
+				const uint32_t groupBase = t.hotPages[i].pageIdx & groupMask;
+				size_t j = i + 1;
+				while (j < nHot && (t.hotPages[j].pageIdx & groupMask) == groupBase)
+					++j;
+				bool canCoolGroup = (j - i == t.pagesPerHostPage);
+				if (canCoolGroup)
+				{
+					for (size_t k = i; k < j; ++k)
+					{
+						if (t.hotPages[k].heat > 0 || !t.IsTracked(t.hotPages[k].pageIdx))
+						{
+							canCoolGroup = false;
+							break;
+						}
+					}
+				}
+				if (canCoolGroup)
+				{
+					for (size_t k = i; k < j; ++k)
+					{
+						const ShadowEntry& hp = t.hotPages[k];
+						t.shadowFree.push_back(hp.shadow);
+						t.shadowPtr[hp.pageIdx] = nullptr;
+						t.heat[hp.pageIdx] = 0;
+						t.coldScratch.push_back(hp.pageIdx);
+					}
+				}
+				else
+				{
+					for (size_t k = i; k < j; ++k)
+					{
+						if (writeIdx != k)
+							t.hotPages[writeIdx] = t.hotPages[k];
+						++writeIdx;
+					}
+				}
+				i = j;
 			}
 		}
 		t.hotPages.resize(writeIdx);
@@ -1862,8 +2368,8 @@ namespace Rollback
 	{
 		const Impl& t = *m_impl;
 		uint64_t totalXor = 0;
-#if defined(__linux__)
-		if (t.pagemapFd < 0 || !t.memBase)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+		if (!t.memBase)
 			return 0;
 
 		struct PresentSpan
@@ -1873,10 +2379,13 @@ namespace Rollback
 		};
 		std::vector<PresentSpan> present;
 		present.reserve(4096);
-		std::vector<page_region> regions(8192);
 		const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(t.memBase);
 		size_t totalPages = 0;
 
+#if defined(__linux__)
+		if (t.pagemapFd < 0)
+			return 0;
+		std::vector<page_region> regions(8192);
 		for (const auto& sp : t.spans)
 		{
 			uint64_t cur = baseAddr + sp.base;
@@ -1890,8 +2399,13 @@ namespace Rollback
 				arg.end = end;
 				arg.vec = reinterpret_cast<uint64_t>(regions.data());
 				arg.vec_len = regions.size();
+#ifdef PAGE_IS_SWAPPED
+				arg.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+				arg.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+#else
 				arg.category_mask = PAGE_IS_PRESENT;
 				arg.return_mask = PAGE_IS_PRESENT;
+#endif
 				long n = ::ioctl(t.pagemapFd, PAGEMAP_SCAN, &arg);
 				if (n < 0)
 					break;
@@ -1907,6 +2421,74 @@ namespace Rollback
 				cur = arg.walk_end;
 			}
 		}
+#elif defined(__APPLE__)
+		std::vector<char> coreVec;
+		const size_t hpMask = t.hostPageSize - 1;
+		for (const auto& sp : t.spans)
+		{
+			const size_t alignedStart = static_cast<size_t>(sp.base) & ~hpMask;
+			const size_t alignedEnd = (static_cast<size_t>(sp.base) + sp.size + hpMask) & ~hpMask;
+			const size_t hostCount = (alignedEnd - alignedStart) / t.hostPageSize;
+			coreVec.resize(hostCount);
+			if (::mincore(t.memBase + alignedStart, alignedEnd - alignedStart, coreVec.data()) != 0)
+			{
+				const uint32_t firstPg = sp.base >> 12;
+				const uint32_t numPg = sp.size >> 12;
+				present.push_back(PresentSpan{firstPg, numPg});
+				totalPages += numPg;
+				continue;
+			}
+			const uint32_t spLoPg = sp.base >> 12;
+			const uint32_t spHiPg = (sp.base + sp.size) >> 12;
+			size_t i = 0;
+			while (i < hostCount)
+			{
+				if ((coreVec[i] & 1) == 0)
+				{
+					++i;
+					continue;
+				}
+				size_t j = i + 1;
+				while (j < hostCount && (coreVec[j] & 1) != 0)
+					++j;
+				const uint32_t runStart = std::max(spLoPg, static_cast<uint32_t>((alignedStart + i * t.hostPageSize) >> 12));
+				const uint32_t runEnd = std::min(spHiPg, static_cast<uint32_t>((alignedStart + j * t.hostPageSize) >> 12));
+				if (runEnd > runStart)
+				{
+					present.push_back(PresentSpan{runStart, runEnd - runStart});
+					totalPages += (runEnd - runStart);
+				}
+				i = j;
+			}
+		}
+#elif defined(_WIN32)
+		for (const auto& sp : t.spans)
+		{
+			uintptr_t cur = baseAddr + sp.base;
+			const uintptr_t end = cur + sp.size;
+			while (cur < end)
+			{
+				MEMORY_BASIC_INFORMATION mbi{};
+				if (::VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0)
+					break;
+				const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+				const uintptr_t chunkEnd = std::min(regEnd, end);
+				if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_NOACCESS) == 0 && (mbi.Protect & PAGE_GUARD) == 0)
+				{
+					const uint32_t firstPg = static_cast<uint32_t>((cur - baseAddr) >> 12);
+					const uint32_t numPg = static_cast<uint32_t>((chunkEnd - cur) >> 12);
+					if (numPg > 0)
+					{
+						present.push_back(PresentSpan{firstPg, numPg});
+						totalPages += numPg;
+					}
+				}
+				if (chunkEnd <= cur)
+					break;
+				cur = chunkEnd;
+			}
+		}
+#endif
 
 		if (t.pool && t.pool->Parts() > 1 && totalPages >= 512)
 		{
