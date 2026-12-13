@@ -1726,7 +1726,8 @@ namespace coreinit
 	void Rollback_CaptureThreads(std::vector<uint8_t>& out)
 	{
 		out.clear();
-		out.reserve(256 * 1024);
+		if (out.capacity() < 768 * 1024)
+			out.reserve(768 * 1024);
 		__OSLockScheduler();
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
@@ -1739,7 +1740,7 @@ namespace coreinit
 		const uint32_t poyoStateSize = PoyoBridge::IsEnabled() ? static_cast<uint32_t>(PoyoBridge::GetThreadStateByteSize()) : 0u;
 		AppendPod(out, poyoStateSize);
 
-		FiberSnapshot fsnap;
+		static thread_local FiberSnapshot fsnap;
 		for (OSThread_t* t : s_activeThreads)
 		{
 			AppendPod(out, t);
@@ -1799,7 +1800,7 @@ namespace coreinit
 		std::vector<const void*> livePoyoStates;
 		livePoyoStates.reserve(threadCount);
 
-		FiberSnapshot fsnap;
+		static thread_local FiberSnapshot fsnap;
 		for (uint32_t i = 0; i < threadCount; ++i)
 		{
 			OSThread_t* t = nullptr;

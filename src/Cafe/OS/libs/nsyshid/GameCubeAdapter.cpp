@@ -34,6 +34,29 @@ namespace nsyshid
 			GameCube::PadStatus pad{};
 		};
 
+		bool ShouldSuppressHostRumble()
+		{
+			if (Rollback::IsResimulating())
+				return true;
+			static const bool scriptedRun = [] {
+				const char* envs[] = {
+					"CEMU_GC_DISABLE_HOST_RUMBLE",
+					"CEMU_GC_SCRIPT",
+					"CEMU_GC_P0_SCRIPT",
+					"CEMU_GC_P1_SCRIPT",
+					"CEMU_NET_SCRIPT",
+					"CEMU_ROLLBACK_TEST",
+				};
+				for (const char* name : envs)
+				{
+					if (const char* v = std::getenv(name); v && v[0] && v[0] != '0')
+						return true;
+				}
+				return false;
+			}();
+			return scriptedRun;
+		}
+
 		struct GCScriptTable
 		{
 			bool loaded = false;
@@ -394,8 +417,8 @@ namespace nsyshid
 	{
 		if (port >= GameCube::kNumPorts)
 			return;
-		// Never buzz hardware motors during rollback re-simulation frames!
-		if (Rollback::IsResimulating())
+		// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
+		if (ShouldSuppressHostRumble())
 			return;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
@@ -448,8 +471,8 @@ namespace nsyshid
 				for (size_t i = 0; i < GameCube::kNumPorts; ++i)
 					m_rumbleState[i] = data[1 + i];
 			}
-			// Never buzz hardware motors during rollback re-simulation frames!
-			if (Rollback::IsResimulating())
+			// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
+			if (ShouldSuppressHostRumble())
 				return;
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)

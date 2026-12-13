@@ -129,7 +129,18 @@ void LatteTiming_signalVsync()
 			else
 			{
 				// old code for all other games
-				if (LatteGPUState.flipRequestCount > 0)
+				if (Rollback::IsActive())
+				{
+					uint32 req = _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE);
+					uint32 exec = _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE);
+					if ((sint32)(req - exec) > 0)
+					{
+						if (LatteGPUState.flipRequestCount > 0)
+							LatteGPUState.flipRequestCount.fetch_sub(1);
+						LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(exec + 1);
+					}
+				}
+				else if (LatteGPUState.flipRequestCount > 0)
 				{
 					LatteGPUState.flipRequestCount.fetch_sub(1);
 					LatteGPUState.sharedArea->flipExecuteCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) + 1);

@@ -1,4 +1,5 @@
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackCow.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
@@ -54,40 +55,15 @@ namespace Rollback
 				std::chrono::steady_clock::now().time_since_epoch()).count();
 		}
 
-		inline uint64_t Mix64(uint64_t h, uint64_t v) noexcept
+		inline uint32_t FoldHash64(uint64_t h) noexcept
 		{
-			h ^= v;
-			h *= 0x9E3779B97F4A7C15ULL;
-			h ^= h >> 30;
-			return h;
+			return static_cast<uint32_t>(h ^ (h >> 32));
 		}
-
-		inline uint64_t HashBytes(uint64_t h, const void* ptr, size_t len) noexcept
-		{
-			const uint64_t* p64 = static_cast<const uint64_t*>(ptr);
-			const size_t n64 = len / 8;
-			for (size_t i = 0; i < n64; ++i)
-				h = Mix64(h, p64[i]);
-			const uint8_t* tail = reinterpret_cast<const uint8_t*>(p64 + n64);
-			for (size_t i = 0; i < (len & 7); ++i)
-				h = Mix64(h, tail[i]);
-			return h;
-		}
-
-		struct UndoPage
-		{
-			uint32_t pageIdx; // guestAddr >> 12
-			uint8_t oldBytes[kPageSize];
-		};
-
-		struct UndoDelta
-		{
-			std::vector<UndoPage> pages;
-		};
 
 		struct FrameSnapshot
 		{
 			uint64_t simFrame = 0;
+			uint64_t cowSnapId = 0;
 			int32_t coreIndex = 0;
 			uint64_t virtualCycles = 0;
 			uint64_t nextVsyncCycle = 0;
@@ -95,9 +71,6 @@ namespace Rollback
 			uint64_t decStart = 0;
 			uint64_t decValue = 0;
 			uint64_t cyclesSince2000Timer = 0;
-
-			// Pages modified DURING frame `simFrame` (to undo back to `simFrame - 1`).
-			UndoDelta undoFromPrev;
 
 			std::vector<uint8_t> threadsBlob;
 			std::vector<uint8_t> alarmsBlob;
@@ -112,488 +85,24 @@ namespace Rollback
 			std::shared_ptr<H264::RollbackSnapshot> h264Snap;
 		};
 
-		constexpr size_t kChunkShift = 16;
-		constexpr size_t kChunkSize = 1u << kChunkShift; // 64 KiB write-unlock granule
-		constexpr size_t kNumChunks = 1u << (32 - kChunkShift); // 65536 chunks cover 4 GiB
-
-		struct WritableSpan
+		std::vector<WritableSpan> CollectWritableSpans()
 		{
-			uint32_t base;
-			uint32_t size;
-		};
-
-#if defined(__linux__)
-		// Async-signal-safe tracking state for 64 KiB mprotect + SIGSEGV write barrier.
-		struct SigTrackState
-		{
-			std::atomic<bool> active{false};
-			uintptr_t baseAddr = 0;
-			uint16_t chunkPageMask[kNumChunks]{}; // bit p set iff 4KiB page (chunk*16+p) is tracked writable guest RAM
-			std::atomic<uint64_t> dirtyBits[kNumChunks / 64]{};
-			uint32_t dirtyList[kNumChunks]{};
-			std::atomic<uint32_t> dirtyCount{0};
-			std::atomic<uint32_t> totalFaults{0};
-			struct sigaction prevAction{};
-			bool installed = false;
-		};
-		SigTrackState g_sigTrack;
-
-		void RollbackSigsegvHandler(int sig, siginfo_t* si, void* uctx)
-		{
-			if (g_sigTrack.active.load(std::memory_order_relaxed) && si)
+			std::vector<WritableSpan> spans;
+			for (MMURange* r : memory_getMMURanges())
 			{
-				const uintptr_t addr = reinterpret_cast<uintptr_t>(si->si_addr);
-				const uintptr_t base = g_sigTrack.baseAddr;
-				if (addr >= base && addr < base + 0x100000000ULL)
-				{
-					const uint32_t pageIdx = static_cast<uint32_t>((addr - base) >> 12);
-					const uint32_t chunkIdx = pageIdx >> 4;
-					const uint16_t mask = g_sigTrack.chunkPageMask[chunkIdx];
-					if (mask & (1u << (pageIdx & 15)))
-					{
-						if (mask == 0xFFFFu)
-						{
-							::mprotect(reinterpret_cast<void*>(base + (static_cast<size_t>(chunkIdx) << kChunkShift)),
-								kChunkSize, PROT_READ | PROT_WRITE);
-						}
-						else
-						{
-							::mprotect(reinterpret_cast<void*>(base + (static_cast<size_t>(pageIdx) << 12)),
-								kPageSize, PROT_READ | PROT_WRITE);
-						}
-						const uint64_t bit = 1ULL << (chunkIdx & 63);
-						const uint64_t prev = g_sigTrack.dirtyBits[chunkIdx >> 6].fetch_or(bit, std::memory_order_relaxed);
-						if ((prev & bit) == 0)
-						{
-							const uint32_t pos = g_sigTrack.dirtyCount.fetch_add(1, std::memory_order_relaxed);
-							if (pos < kNumChunks)
-								g_sigTrack.dirtyList[pos] = chunkIdx;
-						}
-						g_sigTrack.totalFaults.fetch_add(1, std::memory_order_relaxed);
-						return;
-					}
-				}
+				if (!r || !r->isMapped())
+					continue;
+				const auto id = r->areaId;
+				if (id == MMU_MEM_AREA_ID::CODE_MAIN ||
+					id == MMU_MEM_AREA_ID::CODE_TRAMPOLINE ||
+					id == MMU_MEM_AREA_ID::CODE_LOW0 ||
+					id == MMU_MEM_AREA_ID::CODE_CAVE ||
+					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
+					continue;
+				spans.push_back({r->getBase(), r->getSize()});
 			}
-			if (g_sigTrack.installed)
-			{
-				if ((g_sigTrack.prevAction.sa_flags & SA_SIGINFO) && g_sigTrack.prevAction.sa_sigaction)
-				{
-					g_sigTrack.prevAction.sa_sigaction(sig, si, uctx);
-					return;
-				}
-				if (g_sigTrack.prevAction.sa_handler != SIG_DFL && g_sigTrack.prevAction.sa_handler != SIG_IGN && g_sigTrack.prevAction.sa_handler != nullptr)
-				{
-					g_sigTrack.prevAction.sa_handler(sig);
-					return;
-				}
-			}
-			::signal(sig, SIG_DFL);
-			::raise(sig);
+			return spans;
 		}
-#endif
-
-		inline bool IsZeroPage(const uint8_t* p) noexcept
-		{
-			const uint64_t* p64 = reinterpret_cast<const uint64_t*>(p);
-			uint64_t acc = 0;
-			for (size_t i = 0; i < kPageSize / 8; i += 4)
-				acc |= p64[i] | p64[i + 1] | p64[i + 2] | p64[i + 3];
-			return acc == 0;
-		}
-
-		inline uint64_t HashPageContribution(uint32_t pageIdx, const uint8_t* p) noexcept
-		{
-			if (IsZeroPage(p))
-				return 0;
-			uint64_t h = Mix64(0x9E3779B97F4A7C15ULL, pageIdx);
-			return HashBytes(h, p, kPageSize);
-		}
-
-		inline uint32_t FoldHash64(uint64_t h) noexcept
-		{
-			return static_cast<uint32_t>(h ^ (h >> 32));
-		}
-
-		class RollbackMemory
-		{
-		public:
-			bool Init()
-			{
-#if defined(__linux__)
-				if (m_mirror)
-					return true;
-				void* p = ::mmap(nullptr, 0x100000000ULL, PROT_READ | PROT_WRITE,
-					MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-				if (p == MAP_FAILED)
-				{
-					cemuLog_log(LogType::Force, "[Rollback] Failed to reserve 4 GiB mirror");
-					return false;
-				}
-				m_mirror = static_cast<uint8_t*>(p);
-				::madvise(m_mirror, 0x100000000ULL, MADV_NOHUGEPAGE);
-				m_pagemapFd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-				if (m_pagemapFd < 0)
-				{
-					cemuLog_log(LogType::Force, "[Rollback] Failed to open /proc/self/pagemap");
-					return false;
-				}
-				RefreshWritableSpans();
-
-				const uint64_t t0 = NowNs();
-				size_t copiedPages = 0;
-				m_ramXorHash = 0;
-				std::vector<page_region> regions(8192);
-				for (const auto& sp : m_spans)
-				{
-					uint64_t cur = reinterpret_cast<uintptr_t>(memory_base) + sp.base;
-					const uint64_t end = cur + sp.size;
-					while (cur < end)
-					{
-						pm_scan_arg arg{};
-						arg.size = sizeof(arg);
-						arg.flags = 0;
-						arg.start = cur;
-						arg.end = end;
-						arg.vec = reinterpret_cast<uint64_t>(regions.data());
-						arg.vec_len = regions.size();
-						arg.category_mask = PAGE_IS_PRESENT;
-						arg.return_mask = PAGE_IS_PRESENT;
-						long n = ::ioctl(m_pagemapFd, PAGEMAP_SCAN, &arg);
-						if (n < 0)
-							break;
-						for (long i = 0; i < n; ++i)
-						{
-							const uint64_t off = regions[i].start - reinterpret_cast<uintptr_t>(memory_base);
-							const size_t len = static_cast<size_t>(regions[i].end - regions[i].start);
-							std::memcpy(m_mirror + off, memory_base + off, len);
-							for (size_t po = 0; po < len; po += kPageSize)
-								m_ramXorHash ^= HashPageContribution(static_cast<uint32_t>((off + po) >> 12), m_mirror + off + po);
-							copiedPages += len / kPageSize;
-						}
-						if (arg.walk_end <= cur)
-							break;
-						cur = arg.walk_end;
-					}
-				}
-
-				// Populate chunk page masks and install 64 KiB mprotect + SIGSEGV write barrier.
-				std::memset(g_sigTrack.chunkPageMask, 0, sizeof(g_sigTrack.chunkPageMask));
-				for (size_t i = 0; i < kNumChunks / 64; ++i)
-					g_sigTrack.dirtyBits[i].store(0, std::memory_order_relaxed);
-				g_sigTrack.dirtyCount.store(0, std::memory_order_relaxed);
-				g_sigTrack.totalFaults.store(0, std::memory_order_relaxed);
-				g_sigTrack.baseAddr = reinterpret_cast<uintptr_t>(memory_base);
-
-				for (const auto& sp : m_spans)
-				{
-					const uint32_t firstPage = sp.base >> 12;
-					const uint32_t numPages = sp.size >> 12;
-					for (uint32_t pg = firstPage; pg < firstPage + numPages; ++pg)
-						g_sigTrack.chunkPageMask[pg >> 4] |= static_cast<uint16_t>(1u << (pg & 15));
-				}
-
-				if (!g_sigTrack.installed)
-				{
-					struct sigaction sa{};
-					sa.sa_sigaction = RollbackSigsegvHandler;
-					sigemptyset(&sa.sa_mask);
-					sa.sa_flags = SA_SIGINFO;
-					if (::sigaction(SIGSEGV, &sa, &g_sigTrack.prevAction) == 0)
-						g_sigTrack.installed = true;
-				}
-				g_sigTrack.active.store(true, std::memory_order_release);
-				for (const auto& sp : m_spans)
-					::mprotect(memory_base + sp.base, sp.size, PROT_READ);
-
-				const double ms = (double)(NowNs() - t0) / 1e6;
-				cemuLog_log(LogType::Force, "[Rollback] Initialized 4 GiB sparse mirror + 64KiB mprotect barrier ({} resident pages = {:.1f} MiB copied in {:.2f} ms)",
-					copiedPages, (double)copiedPages * 4.0 / 1024.0, ms);
-				return true;
-#else
-				return false;
-#endif
-			}
-
-			void EnsureWritableRange(void* ptr, size_t size)
-			{
-#if defined(__linux__)
-				if (!g_sigTrack.active.load(std::memory_order_relaxed) || size == 0)
-					return;
-				const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-				const uintptr_t base = g_sigTrack.baseAddr;
-				if (addr < base || addr >= base + 0x100000000ULL)
-					return;
-				const uintptr_t end = std::min<uintptr_t>(addr + size, base + 0x100000000ULL);
-				uint32_t firstPage = static_cast<uint32_t>((addr - base) >> 12);
-				uint32_t lastPage = static_cast<uint32_t>(((end - 1) - base) >> 12);
-				for (uint32_t pg = firstPage; pg <= lastPage; ++pg)
-				{
-					const uint32_t chunkIdx = pg >> 4;
-					const uint16_t mask = g_sigTrack.chunkPageMask[chunkIdx];
-					if (!(mask & (1u << (pg & 15))))
-						continue;
-					const uint64_t bit = 1ULL << (chunkIdx & 63);
-					if ((g_sigTrack.dirtyBits[chunkIdx >> 6].load(std::memory_order_relaxed) & bit) == 0)
-					{
-						if (mask == 0xFFFFu)
-							::mprotect(memory_base + (static_cast<size_t>(chunkIdx) << kChunkShift), kChunkSize, PROT_READ | PROT_WRITE);
-						else
-							::mprotect(memory_base + (static_cast<size_t>(pg) << 12), kPageSize, PROT_READ | PROT_WRITE);
-						const uint64_t prev = g_sigTrack.dirtyBits[chunkIdx >> 6].fetch_or(bit, std::memory_order_relaxed);
-						if ((prev & bit) == 0)
-						{
-							const uint32_t pos = g_sigTrack.dirtyCount.fetch_add(1, std::memory_order_relaxed);
-							if (pos < kNumChunks)
-								g_sigTrack.dirtyList[pos] = chunkIdx;
-						}
-					}
-				}
-#endif
-			}
-
-			void ProtectChunks(std::vector<uint32_t>& chunks)
-			{
-#if defined(__linux__)
-				if (chunks.empty())
-					return;
-				std::sort(chunks.begin(), chunks.end());
-				chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
-				size_t i = 0;
-				while (i < chunks.size())
-				{
-					const uint32_t c0 = chunks[i];
-					const uint16_t mask0 = g_sigTrack.chunkPageMask[c0];
-					if (mask0 == 0xFFFFu)
-					{
-						size_t j = i + 1;
-						while (j < chunks.size() && chunks[j] == chunks[j - 1] + 1 && g_sigTrack.chunkPageMask[chunks[j]] == 0xFFFFu)
-							++j;
-						::mprotect(memory_base + (static_cast<size_t>(c0) << kChunkShift),
-							(j - i) * kChunkSize, PROT_READ);
-						i = j;
-					}
-					else
-					{
-						for (uint32_t p = 0; p < 16; ++p)
-						{
-							if (mask0 & (1u << p))
-								::mprotect(memory_base + (static_cast<size_t>(c0) << kChunkShift) + (static_cast<size_t>(p) << 12),
-									kPageSize, PROT_READ);
-						}
-						++i;
-					}
-				}
-#endif
-			}
-
-			void ClearSoftDirty()
-			{
-#if defined(__linux__)
-				// Re-protect any chunks that became writable (e.g. after ApplyUndo).
-				const uint32_t n = std::min<uint32_t>(g_sigTrack.dirtyCount.exchange(0, std::memory_order_acq_rel), kNumChunks);
-				if (n > 0)
-				{
-					std::vector<uint32_t> chunks(n);
-					for (uint32_t i = 0; i < n; ++i)
-					{
-						const uint32_t c = g_sigTrack.dirtyList[i];
-						chunks[i] = c;
-						g_sigTrack.dirtyBits[c >> 6].fetch_and(~(1ULL << (c & 63)), std::memory_order_relaxed);
-					}
-					ProtectChunks(chunks);
-				}
-#endif
-			}
-
-			void CaptureDelta(UndoDelta& out, bool logBreakdown = false)
-			{
-				out.pages.clear();
-#if defined(__linux__)
-				const uint64_t t0 = NowNs();
-				const uint32_t faults = g_sigTrack.totalFaults.exchange(0, std::memory_order_relaxed);
-				const uint32_t n = std::min<uint32_t>(g_sigTrack.dirtyCount.exchange(0, std::memory_order_acq_rel), kNumChunks);
-				static thread_local std::vector<uint32_t> chunks;
-				chunks.resize(n);
-				for (uint32_t i = 0; i < n; ++i)
-				{
-					const uint32_t c = g_sigTrack.dirtyList[i];
-					chunks[i] = c;
-					g_sigTrack.dirtyBits[c >> 6].fetch_and(~(1ULL << (c & 63)), std::memory_order_relaxed);
-				}
-
-				const uint64_t tc0 = NowNs();
-				out.pages.reserve(n * 8);
-				for (uint32_t i = 0; i < n; ++i)
-				{
-					const uint32_t c = chunks[i];
-					const uint16_t mask = g_sigTrack.chunkPageMask[c];
-					const size_t chunkOff = static_cast<size_t>(c) << kChunkShift;
-					for (uint32_t p = 0; p < 16; ++p)
-					{
-						if (!(mask & (1u << p)))
-							continue;
-						const size_t off = chunkOff + (static_cast<size_t>(p) << 12);
-						if (std::memcmp(memory_base + off, m_mirror + off, kPageSize) != 0)
-						{
-							out.pages.emplace_back();
-							UndoPage& up = out.pages.back();
-							up.pageIdx = static_cast<uint32_t>(off >> 12);
-							m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
-							std::memcpy(up.oldBytes, m_mirror + off, kPageSize);
-							std::memcpy(m_mirror + off, memory_base + off, kPageSize);
-							m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
-						}
-					}
-				}
-				const uint64_t copyNs = NowNs() - tc0;
-
-				const uint64_t tp0 = NowNs();
-				ProtectChunks(chunks);
-				const uint64_t protNs = NowNs() - tp0;
-
-				if (logBreakdown)
-				{
-					cemuLog_log(LogType::Force,
-						"[RollbackProf] chunks={} faults={} dirty={} ({:.1f} MiB) total={:.2f}ms (diff+copy={:.2f} reprot={:.2f})",
-						n, faults, out.pages.size(), (double)out.pages.size() * 4.0 / 1024.0,
-						(double)(NowNs() - t0) / 1e6, (double)copyNs / 1e6, (double)protNs / 1e6);
-				}
-#endif
-			}
-
-			void ApplyUndo(const UndoDelta& d)
-			{
-				for (const auto& up : d.pages)
-				{
-					const size_t off = static_cast<size_t>(up.pageIdx) << 12;
-					EnsureWritableRange(memory_base + off, kPageSize);
-					m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
-					std::memcpy(memory_base + off, up.oldBytes, kPageSize);
-					std::memcpy(m_mirror + off, up.oldBytes, kPageSize);
-					m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
-				}
-			}
-
-			uint64_t GetRamXorHash() const noexcept { return m_ramXorHash; }
-
-			uint64_t HashResidentRam()
-			{
-				uint64_t h = 0xCBF29CE484222325ULL;
-#if defined(__linux__)
-				RefreshWritableSpans();
-				std::vector<page_region> regions(8192);
-				const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(memory_base);
-				for (const auto& sp : m_spans)
-				{
-					uint64_t cur = baseAddr + sp.base;
-					const uint64_t end = cur + sp.size;
-					while (cur < end)
-					{
-						pm_scan_arg arg{};
-						arg.size = sizeof(arg);
-						arg.flags = 0;
-						arg.start = cur;
-						arg.end = end;
-						arg.vec = reinterpret_cast<uint64_t>(regions.data());
-						arg.vec_len = regions.size();
-						arg.category_mask = PAGE_IS_PRESENT;
-						arg.return_mask = PAGE_IS_PRESENT;
-						long n = ::ioctl(m_pagemapFd, PAGEMAP_SCAN, &arg);
-						if (n < 0)
-							break;
-						for (long i = 0; i < n; ++i)
-						{
-							for (uint64_t addr = regions[i].start; addr < regions[i].end; addr += kPageSize)
-							{
-								const uint64_t off = addr - baseAddr;
-								const uint8_t* ptr = memory_base + off;
-								if (IsZeroPage(ptr))
-									continue;
-								h = Mix64(h, off);
-								h = HashBytes(h, ptr, kPageSize);
-							}
-						}
-						if (arg.walk_end <= cur)
-							break;
-						cur = arg.walk_end;
-					}
-				}
-#endif
-				return h;
-			}
-
-			void CaptureReferencePages(const std::deque<FrameSnapshot>& history, size_t fromIdx,
-				std::unordered_map<uint32_t, std::vector<uint8_t>>& outPages)
-			{
-				outPages.clear();
-				for (size_t i = fromIdx; i < history.size(); ++i)
-				{
-					for (const auto& up : history[i].undoFromPrev.pages)
-					{
-						if (outPages.find(up.pageIdx) == outPages.end())
-						{
-							std::vector<uint8_t> buf(kPageSize);
-							std::memcpy(buf.data(), memory_base + (static_cast<size_t>(up.pageIdx) << 12), kPageSize);
-							outPages.emplace(up.pageIdx, std::move(buf));
-						}
-					}
-				}
-			}
-
-			void LogRamDiff(const std::unordered_map<uint32_t, std::vector<uint8_t>>& refPages)
-			{
-				size_t diffPages = 0;
-				for (const auto& [pg, refBuf] : refPages)
-				{
-					const uint8_t* cur = memory_base + (static_cast<size_t>(pg) << 12);
-					if (std::memcmp(cur, refBuf.data(), kPageSize) != 0)
-					{
-						if (diffPages < 12)
-						{
-							for (size_t off = 0; off < kPageSize; off += 4)
-							{
-								uint32_t a, b;
-								std::memcpy(&a, refBuf.data() + off, 4);
-								std::memcpy(&b, cur + off, 4);
-								if (a != b)
-								{
-									cemuLog_log(LogType::Force, "[RollbackDiff] guest 0x{:08x}: runA=0x{:08x} runB=0x{:08x}",
-										(pg << 12) + (uint32_t)off, a, b);
-									break;
-								}
-							}
-						}
-						diffPages++;
-					}
-				}
-				cemuLog_log(LogType::Force, "[RollbackDiff] total differing pages in touched set: {} / {}", diffPages, refPages.size());
-			}
-
-		private:
-			void RefreshWritableSpans()
-			{
-				m_spans.clear();
-				for (MMURange* r : memory_getMMURanges())
-				{
-					if (!r || !r->isMapped())
-						continue;
-					const auto id = r->areaId;
-					// Skip read-only code areas (TEXT_AREA, TRAMPOLINE_AREA, CODE_LOW0, CODE_CAVE)
-					if (id == MMU_MEM_AREA_ID::CODE_MAIN ||
-						id == MMU_MEM_AREA_ID::CODE_TRAMPOLINE ||
-						id == MMU_MEM_AREA_ID::CODE_LOW0 ||
-						id == MMU_MEM_AREA_ID::CODE_CAVE ||
-						id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
-						continue;
-					m_spans.push_back({r->getBase(), r->getSize()});
-				}
-			}
-
-			uint8_t* m_mirror = nullptr;
-			int m_pagemapFd = -1;
-			uint64_t m_ramXorHash = 0;
-			std::vector<WritableSpan> m_spans;
-		};
 
 		// Global rollback state (only mutated on OSSched[core=0] thread)
 		std::atomic<bool> g_active{false};
@@ -606,8 +115,35 @@ namespace Rollback
 		uint64_t g_simFrame = 0;
 		uint64_t g_bootSwapCount = 0;
 
-		RollbackMemory g_mem;
+		CowTracker g_cow;
 		std::deque<FrameSnapshot> g_history;
+		std::vector<FrameSnapshot> g_freeSnapshots;
+
+		FrameSnapshot TakeSnapshotSlot()
+		{
+			if (!g_freeSnapshots.empty())
+			{
+				FrameSnapshot s = std::move(g_freeSnapshots.back());
+				g_freeSnapshots.pop_back();
+				return s;
+			}
+			return FrameSnapshot{};
+		}
+
+		void RecycleSnapshotSlot(FrameSnapshot&& s)
+		{
+			s.h264Snap.reset();
+			g_freeSnapshots.push_back(std::move(s));
+		}
+
+		void ClearHistory()
+		{
+			while (!g_history.empty())
+			{
+				RecycleSnapshotSlot(std::move(g_history.back()));
+				g_history.pop_back();
+			}
+		}
 
 		// BrawlOnline / GekkoNet networked rollback state
 		RollbackNet g_net;
@@ -647,9 +183,15 @@ namespace Rollback
 			bool divergeInput = false;
 
 			std::vector<double> saveMs;
+			std::vector<double> saveCowMs;
+			std::vector<double> saveHleMs;
 			std::vector<double> restoreMs;
+			std::vector<double> restoreCowMs;
+			std::vector<double> restoreHleMs;
 			std::vector<double> resim4Ms;
 			std::vector<size_t> dirtyPages;
+			std::vector<size_t> bytesLogged;
+			std::vector<uint32_t> faults;
 			uint64_t resimStartNs = 0;
 		};
 
@@ -701,6 +243,45 @@ namespace Rollback
 			return out;
 		}
 
+		void CaptureHleBlobs(FrameSnapshot& snap)
+		{
+			coreinit::Rollback_CaptureThreads(snap.threadsBlob);
+			coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
+			GX2::Rollback_CaptureState(snap.gx2Blob);
+			TCL::Rollback_CaptureState(snap.tclBlob);
+			snd_core::Rollback_CaptureState(snap.audioBlob);
+			vpad::Rollback_CaptureState(snap.vpadBlob);
+			padscore::Rollback_CaptureState(snap.padscoreBlob);
+			nsyshid::Rollback_CaptureState(snap.hidBlob);
+			nn::hpad::Rollback_CaptureState(snap.hpadBlob);
+			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
+			snap.h264Snap = H264::Rollback_CaptureState();
+		}
+
+		void RestoreHleBlobs(const FrameSnapshot& snap)
+		{
+			coreinit::Rollback_RestoreThreads(snap.threadsBlob);
+			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob);
+			GX2::Rollback_RestoreState(snap.gx2Blob);
+			TCL::Rollback_RestoreState(snap.tclBlob);
+			snd_core::Rollback_RestoreState(snap.audioBlob);
+			vpad::Rollback_RestoreState(snap.vpadBlob);
+			padscore::Rollback_RestoreState(snap.padscoreBlob);
+			nsyshid::Rollback_RestoreState(snap.hidBlob);
+			nn::hpad::Rollback_RestoreState(snap.hpadBlob);
+			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
+			H264::Rollback_RestoreState(snap.h264Snap);
+		}
+
+		bool OverlapHleEnabled()
+		{
+			static const bool enabled = [] {
+				const char* v = std::getenv("CEMU_COW_OVERLAP_HLE");
+				return !(v && v[0] == '0');
+			}();
+			return enabled;
+		}
+
 		void CaptureSnapshot(FrameSnapshot& snap, int32_t coreIndex, bool captureMemoryDelta)
 		{
 			const uint64_t t0 = NowNs();
@@ -714,31 +295,55 @@ namespace Rollback
 			snap.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
 
 			const bool logProf = (g_test.phase == TestPhase::RunA || g_test.phase == TestPhase::RunBVerify) && g_simFrame <= 3;
-			if (captureMemoryDelta)
-				g_mem.CaptureDelta(snap.undoFromPrev, logProf);
-			else
-				snap.undoFromPrev.pages.clear();
+			CowSnapshotProfile cowProf{};
+			double hleMs = 0.0;
 
-			coreinit::Rollback_CaptureThreads(snap.threadsBlob);
-			coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
-			GX2::Rollback_CaptureState(snap.gx2Blob);
-			TCL::Rollback_CaptureState(snap.tclBlob);
-			snd_core::Rollback_CaptureState(snap.audioBlob);
-			vpad::Rollback_CaptureState(snap.vpadBlob);
-			padscore::Rollback_CaptureState(snap.padscoreBlob);
-			nsyshid::Rollback_CaptureState(snap.hidBlob);
-			nn::hpad::Rollback_CaptureState(snap.hpadBlob);
-			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
-			snap.h264Snap = H264::Rollback_CaptureState();
+			if (captureMemoryDelta)
+			{
+				if (OverlapHleEnabled())
+				{
+					snap.cowSnapId = g_cow.Snapshot(&cowProf, [&]() {
+						const uint64_t th0 = NowNs();
+						CaptureHleBlobs(snap);
+						hleMs = static_cast<double>(NowNs() - th0) / 1e6;
+					});
+				}
+				else
+				{
+					snap.cowSnapId = g_cow.Snapshot(&cowProf);
+					const uint64_t th0 = NowNs();
+					CaptureHleBlobs(snap);
+					hleMs = static_cast<double>(NowNs() - th0) / 1e6;
+				}
+				if (logProf)
+				{
+					cemuLog_log(LogType::Force,
+						"[RollbackProf] hot={} unsh={} faults={} dirtyPg={} gran={} ({:.1f} KiB) cow={:.3f}ms (fin={:.3f} unshH={:.3f} set={:.3f} prom={:.3f}) hle={:.3f}ms",
+						cowProf.hotPages, cowProf.openUnshadowed, cowProf.faultsSincePrev,
+						cowProf.dirtyPages, cowProf.dirtyGranules, static_cast<double>(cowProf.bytesLogged) / 1024.0,
+						cowProf.totalMs, cowProf.finalizeMs, cowProf.unshadowedHashMs, cowProf.settleMs, cowProf.promoteMs, hleMs);
+				}
+			}
+			else
+			{
+				snap.cowSnapId = g_cow.CurrentSnapId();
+				const uint64_t th0 = NowNs();
+				CaptureHleBlobs(snap);
+				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
+			}
 
 			if (captureMemoryDelta && g_test.phase == TestPhase::StressLoop && !g_resimulating.load(std::memory_order_relaxed))
 			{
-				g_test.saveMs.push_back((double)(NowNs() - t0) / 1e6);
-				g_test.dirtyPages.push_back(snap.undoFromPrev.pages.size());
+				g_test.saveMs.push_back(static_cast<double>(NowNs() - t0) / 1e6);
+				g_test.saveCowMs.push_back(cowProf.totalMs);
+				g_test.saveHleMs.push_back(hleMs);
+				g_test.dirtyPages.push_back(cowProf.dirtyPages);
+				g_test.bytesLogged.push_back(cowProf.bytesLogged);
+				g_test.faults.push_back(cowProf.faultsSincePrev);
 			}
 		}
 
-		bool RestoreToFrame(uint64_t targetSimFrame, int32_t& coreIndexOut)
+		bool RestoreToFrame(uint64_t targetSimFrame, int32_t& coreIndexOut, bool liveCleanHint = true)
 		{
 			if (g_history.empty())
 				return false;
@@ -755,22 +360,15 @@ namespace Rollback
 				return false;
 
 			const uint64_t t0 = NowNs();
-			// First, capture any pages modified since the latest snapshot so we don't miss tail writes.
-			UndoDelta tailDelta;
-			g_mem.CaptureDelta(tailDelta);
-			g_mem.ApplyUndo(tailDelta);
-
-			// Walk undo deltas backwards from newest down to targetIdx + 1.
-			for (size_t i = g_history.size(); i-- > targetIdx + 1;)
-				g_mem.ApplyUndo(g_history[i].undoFromPrev);
-
-			g_mem.ClearSoftDirty();
-
-			// Trim history after targetIdx (keep targetIdx itself so we can restore to it again if needed).
-			while (g_history.size() > targetIdx + 1)
-				g_history.pop_back();
-
 			const FrameSnapshot& snap = g_history[targetIdx];
+			CowRestoreProfile cowProf{};
+			double hleMs = 0.0;
+
+			// Restore guest RAM first (coreinit::Rollback_RestoreThreads walks guest g_coreRunQueue linked lists!).
+			if (!g_cow.Restore(snap.cowSnapId, liveCleanHint, &cowProf))
+				return false;
+
+			const uint64_t th0 = NowNs();
 			g_simFrame = snap.simFrame;
 			coreIndexOut = snap.coreIndex;
 			g_virtualCycles.store(snap.virtualCycles, std::memory_order_relaxed);
@@ -779,22 +377,23 @@ namespace Rollback
 			ppcMainThreadDECCycleStart = snap.decStart;
 			ppcMainThreadDECCycleValue = snap.decValue;
 			ppcCyclesSince2000TimerClock = snap.cyclesSince2000Timer;
+			RestoreHleBlobs(snap);
+			hleMs = static_cast<double>(NowNs() - th0) / 1e6;
 
-			coreinit::Rollback_RestoreThreads(snap.threadsBlob);
-			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob);
-			GX2::Rollback_RestoreState(snap.gx2Blob);
-			TCL::Rollback_RestoreState(snap.tclBlob);
-			snd_core::Rollback_RestoreState(snap.audioBlob);
-			vpad::Rollback_RestoreState(snap.vpadBlob);
-			padscore::Rollback_RestoreState(snap.padscoreBlob);
-			nsyshid::Rollback_RestoreState(snap.hidBlob);
-			nn::hpad::Rollback_RestoreState(snap.hpadBlob);
-			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
-			H264::Rollback_RestoreState(snap.h264Snap);
+			// Recycle snapshots after targetIdx (keep targetIdx so it can be restored again).
+			while (g_history.size() > targetIdx + 1)
+			{
+				RecycleSnapshotSlot(std::move(g_history.back()));
+				g_history.pop_back();
+			}
 
-			const double ms = (double)(NowNs() - t0) / 1e6;
+			const double ms = static_cast<double>(NowNs() - t0) / 1e6;
 			if (g_test.phase == TestPhase::StressLoop)
+			{
 				g_test.restoreMs.push_back(ms);
+				g_test.restoreCowMs.push_back(cowProf.totalMs);
+				g_test.restoreHleMs.push_back(hleMs);
+			}
 			return true;
 		}
 
@@ -859,7 +458,7 @@ namespace Rollback
 
 	void EnsureWritable(void* ptr, size_t size)
 	{
-		g_mem.EnsureWritableRange(ptr, size);
+		g_cow.EnsureWritableRange(ptr, size);
 	}
 
 	uint64_t GetVirtualCycles()
@@ -979,6 +578,57 @@ namespace Rollback
 			out = g_activeNetOp.gcInputs[port];
 			return true;
 		}
+		if (!g_net.IsConnected() && g_sessionRunning.load(std::memory_order_relaxed) && (port == 0 || port == 1))
+		{
+			// Deterministic native GameCube inputs for CEMU_ROLLBACK_TEST=1 (indexed purely by simFrame!)
+			out = GameCube::PadStatus::Neutral();
+			const uint64_t rel = g_simFrame - g_test.baseSimFrame;
+			if (g_test.phase == TestPhase::RunA || g_test.phase == TestPhase::RunBVerify)
+			{
+				if (port == 0 && rel >= 1 && rel <= 5)
+				{
+					out.stickX = 40;
+					out.buttons = GameCube::BTN_A;
+				}
+				else if (port == 1 && rel >= 2 && rel <= 6)
+				{
+					out.stickX = 215;
+					out.buttons = GameCube::BTN_B;
+				}
+				return true;
+			}
+			if (g_test.phase == TestPhase::RunCDiverge || g_test.divergeInput)
+			{
+				if (port == 0 && rel >= 1 && rel <= 5)
+				{
+					out.stickX = 220;
+					out.stickY = 210;
+					out.buttons = GameCube::BTN_B | GameCube::BTN_X;
+				}
+				else if (port == 1 && rel >= 1 && rel <= 5)
+				{
+					out.stickX = 40;
+					out.buttons = GameCube::BTN_X | GameCube::BTN_A;
+				}
+				return true;
+			}
+			if (g_test.phase == TestPhase::StressLoop)
+			{
+				const uint64_t phase = g_simFrame % 40;
+				if (port == 0)
+				{
+					if (phase < 15) { out.stickX = 40; }
+					else if (phase < 23) { out.stickX = 60; out.stickY = 210; out.buttons = GameCube::BTN_X; }
+					else if (phase < 31) { out.stickX = 210; out.buttons = GameCube::BTN_B; }
+				}
+				else
+				{
+					if (phase >= 5 && phase < 20) { out.stickX = 215; }
+					else if (phase >= 20 && phase < 29) { out.stickX = 200; out.buttons = GameCube::BTN_A; }
+				}
+				return true;
+			}
+		}
 		return false;
 	}
 
@@ -994,15 +644,15 @@ namespace Rollback
 			{
 				if (g_bootSwapCount < g_net.StartBootFrame())
 					return;
-				// Freeze GPU & precompile, initialize 64KiB mprotect mirror, and run BrawlOnline/GekkoNet handshake!
+				// Freeze GPU & precompile, arm 4KiB hot-shadow CoW, and run BrawlOnline/GekkoNet handshake!
 				TCL::Rollback_WaitGpuIdle();
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();
-				if (!g_mem.Init())
+				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 					return;
 				g_simFrame = 0;
-				g_history.clear();
-				const uint64_t ramHash0 = g_mem.GetRamXorHash();
+				ClearHistory();
+				const uint64_t ramHash0 = g_cow.GetRamXorHash();
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
@@ -1014,17 +664,21 @@ namespace Rollback
 					g_simFrame = fKey;
 					if (g_history.empty() || g_history.back().simFrame != fKey)
 					{
-						FrameSnapshot snap;
+						FrameSnapshot snap = TakeSnapshotSlot();
 						CaptureSnapshot(snap, coreIndex, !g_history.empty());
 						g_history.push_back(std::move(snap));
 						while (g_history.size() > kMaxHistoryFrames)
+						{
+							RecycleSnapshotSlot(std::move(g_history.front()));
 							g_history.pop_front();
+							g_cow.DropOldest();
+						}
 					}
 					if (checksumOut)
-						*checksumOut = FoldHash64(g_mem.GetRamXorHash() ^ coreinit::Rollback_HashThreads());
+						*checksumOut = FoldHash64(g_cow.GetRamXorHash() ^ coreinit::Rollback_HashThreads());
 				};
 				auto onLoad = [&](int32_t frame) -> bool {
-					return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex);
+					return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 				};
 				PadInput in0 = SampleLocalNetInput(0, 0.0);
 				if (g_net.StepSession(in0, onSave, onLoad, g_netOps))
@@ -1051,7 +705,7 @@ namespace Rollback
 				TCL::Rollback_WaitGpuIdle();
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();
-				if (!g_mem.Init())
+				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 				{
 					g_active.store(false, std::memory_order_release);
 					g_test.phase = TestPhase::Done;
@@ -1059,10 +713,10 @@ namespace Rollback
 				}
 				g_sessionRunning.store(true, std::memory_order_release);
 				g_simFrame = 0;
-				g_history.clear();
+				ClearHistory();
 
 				// Capture baseline snapshot S0 (before any delta).
-				FrameSnapshot s0;
+				FrameSnapshot s0 = TakeSnapshotSlot();
 				CaptureSnapshot(s0, coreIndex, false);
 				g_history.push_back(std::move(s0));
 
@@ -1089,15 +743,19 @@ namespace Rollback
 				g_simFrame = fKey;
 				if (g_history.empty() || g_history.back().simFrame != fKey)
 				{
-					FrameSnapshot snap;
+					FrameSnapshot snap = TakeSnapshotSlot();
 					CaptureSnapshot(snap, coreIndex, true);
 					g_history.push_back(std::move(snap));
 					while (g_history.size() > kMaxHistoryFrames)
+					{
+						RecycleSnapshotSlot(std::move(g_history.front()));
 						g_history.pop_front();
+						g_cow.DropOldest();
+					}
 				}
 				if (checksumOut)
 				{
-					const uint64_t rh = g_mem.GetRamXorHash();
+					const uint64_t rh = g_cow.GetRamXorHash();
 					const uint64_t th = coreinit::Rollback_HashThreads();
 					*checksumOut = FoldHash64(rh ^ th);
 				}
@@ -1145,7 +803,7 @@ namespace Rollback
 			});
 
 			auto onLoad = [&](int32_t frame) -> bool {
-				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex);
+				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 			};
 
 			const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0);
@@ -1162,11 +820,15 @@ namespace Rollback
 
 		// Advance simulation frame counter & capture frame delta snapshot.
 		g_simFrame++;
-		FrameSnapshot snap;
+		FrameSnapshot snap = TakeSnapshotSlot();
 		CaptureSnapshot(snap, coreIndex, true);
 		g_history.push_back(std::move(snap));
 		while (g_history.size() > kMaxHistoryFrames)
+		{
+			RecycleSnapshotSlot(std::move(g_history.front()));
 			g_history.pop_front();
+			g_cow.DropOldest();
+		}
 
 		// Drive automated self-rollback verification & stress test if enabled.
 		switch (g_test.phase)
@@ -1174,24 +836,25 @@ namespace Rollback
 		case TestPhase::RunA:
 			if (g_simFrame == g_test.baseSimFrame + 1)
 			{
-				g_test.hashRamA1 = g_mem.HashResidentRam();
+				g_test.hashRamA1 = g_cow.HashResidentRam();
+				const uint64_t incA1 = g_cow.GetRamXorHash();
 				g_test.hashThrA1 = coreinit::Rollback_HashThreads();
 				g_test.vcycA1 = g_virtualCycles.load(std::memory_order_relaxed);
-				g_mem.CaptureReferencePages(g_history, 1, g_test.refPagesA1);
-				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunA frame 1: ramHash=0x{:016x} thrHash=0x{:016x} vcyc={} coreIdx={} dirty={} flipReq={} flipReqBE={} flipExecBE={}",
-					g_test.hashRamA1, g_test.hashThrA1, g_test.vcycA1, coreIndex, g_history.back().undoFromPrev.pages.size(),
-					LatteGPUState.flipRequestCount.load(),
-					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) : 0u,
-					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) : 0u);
+				g_cow.CaptureTouchedPages(g_history.front().cowSnapId, g_test.refPagesA1);
+				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunA frame 1: ramHash=0x{:016x} incHash=0x{:016x} ({}) thrHash=0x{:016x} vcyc={} coreIdx={} hot={}",
+					g_test.hashRamA1, incA1, incA1 == g_test.hashRamA1 ? "EXACT" : "DIFF",
+					g_test.hashThrA1, g_test.vcycA1, coreIndex, g_cow.HotPageCount());
 			}
 			if (g_simFrame >= g_test.baseSimFrame + 8)
 			{
-				g_test.hashRamA = g_mem.HashResidentRam();
+				g_test.hashRamA = g_cow.HashResidentRam();
+				const uint64_t incA = g_cow.GetRamXorHash();
 				g_test.hashThrA = coreinit::Rollback_HashThreads();
-				g_mem.CaptureReferencePages(g_history, 1, g_test.refPagesA);
-				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunA finished frame {}: ramHash=0x{:016x} thrHash=0x{:016x} touchedPages={}",
-					g_simFrame, g_test.hashRamA, g_test.hashThrA, g_test.refPagesA.size());
-				if (!RestoreToFrame(g_test.baseSimFrame, coreIndex))
+				g_cow.CaptureTouchedPages(g_history.front().cowSnapId, g_test.refPagesA);
+				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunA finished frame {}: ramHash=0x{:016x} incHash=0x{:016x} ({}) thrHash=0x{:016x} touchedPages={}",
+					g_simFrame, g_test.hashRamA, incA, incA == g_test.hashRamA ? "EXACT" : "DIFF",
+					g_test.hashThrA, g_test.refPagesA.size());
+				if (!RestoreToFrame(g_test.baseSimFrame, coreIndex, true))
 				{
 					cemuLog_log(LogType::Force, "[RollbackTest] ERROR: RestoreToFrame(S0) failed!");
 					g_test.phase = TestPhase::Done;
@@ -1205,18 +868,17 @@ namespace Rollback
 		case TestPhase::RunBVerify:
 			if (g_simFrame == g_test.baseSimFrame + 1)
 			{
-				const uint64_t hr1 = g_mem.HashResidentRam();
+				const uint64_t hr1 = g_cow.HashResidentRam();
+				const uint64_t incB1 = g_cow.GetRamXorHash();
 				const uint64_t ht1 = coreinit::Rollback_HashThreads();
 				const uint64_t vc1 = g_virtualCycles.load(std::memory_order_relaxed);
-				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunB frame 1: ramHash=0x{:016x} ({}) thrHash=0x{:016x} ({}) vcyc={} (d={}) coreIdx={} dirty={} flipReq={} flipReqBE={} flipExecBE={}",
+				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunB frame 1: ramHash=0x{:016x} ({}) incHash=0x{:016x} ({}) thrHash=0x{:016x} ({}) vcyc={} (d={}) hot={}",
 					hr1, hr1 == g_test.hashRamA1 ? "MATCH" : "DIFF",
+					incB1, incB1 == hr1 ? "EXACT" : "DIFF",
 					ht1, ht1 == g_test.hashThrA1 ? "MATCH" : "DIFF",
-					vc1, (int64_t)(vc1 - g_test.vcycA1), coreIndex, g_history.back().undoFromPrev.pages.size(),
-					LatteGPUState.flipRequestCount.load(),
-					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) : 0u,
-					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) : 0u);
+					vc1, (int64_t)(vc1 - g_test.vcycA1), g_cow.HotPageCount());
 				if (hr1 != g_test.hashRamA1)
-					g_mem.LogRamDiff(g_test.refPagesA1);
+					g_cow.LogRamDiff(g_test.refPagesA1);
 			}
 			if (g_simFrame == g_test.baseSimFrame + 7)
 			{
@@ -1226,17 +888,21 @@ namespace Rollback
 			else if (g_simFrame >= g_test.baseSimFrame + 8)
 			{
 				g_resimulating.store(false, std::memory_order_relaxed);
-				const uint64_t hashRamB = g_mem.HashResidentRam();
+				const uint64_t hashRamB = g_cow.HashResidentRam();
+				const uint64_t incB = g_cow.GetRamXorHash();
 				const uint64_t hashThrB = coreinit::Rollback_HashThreads();
 				const bool ramOk = (hashRamB == g_test.hashRamA);
+				const bool incOk = (incB == hashRamB);
 				const bool thrOk = (hashThrB == g_test.hashThrA);
-				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunBVerify frame {}: ramHash=0x{:016x} ({}) thrHash=0x{:016x} ({})",
-					g_simFrame, hashRamB, ramOk ? "EXACT MATCH" : "MISMATCH", hashThrB, thrOk ? "EXACT MATCH" : "MISMATCH");
+				cemuLog_log(LogType::Force, "[RollbackTest] Phase 1 RunBVerify frame {}: ramHash=0x{:016x} ({}) incHash=0x{:016x} ({}) thrHash=0x{:016x} ({})",
+					g_simFrame, hashRamB, ramOk ? "EXACT MATCH" : "MISMATCH",
+					incB, incOk ? "EXACT" : "DIFF",
+					hashThrB, thrOk ? "EXACT MATCH" : "MISMATCH");
 				if (!ramOk)
-					g_mem.LogRamDiff(g_test.refPagesA);
+					g_cow.LogRamDiff(g_test.refPagesA);
 
 				// Proceed to Phase 2: divergent-input rollback from S0.
-				if (RestoreToFrame(g_test.baseSimFrame, coreIndex))
+				if (RestoreToFrame(g_test.baseSimFrame, coreIndex, true))
 				{
 					g_test.phase = TestPhase::RunCDiverge;
 					g_resimulating.store(true, std::memory_order_relaxed);
@@ -1256,7 +922,7 @@ namespace Rollback
 			else if (g_simFrame >= g_test.baseSimFrame + 8)
 			{
 				g_resimulating.store(false, std::memory_order_relaxed);
-				const uint64_t hashRamC = g_mem.HashResidentRam();
+				const uint64_t hashRamC = g_cow.HashResidentRam();
 				const uint64_t hashThrC = coreinit::Rollback_HashThreads();
 				cemuLog_log(LogType::Force, "[RollbackTest] Phase 2 RunCDiverge frame {}: ramHash=0x{:016x} (diverged={}) thrHash=0x{:016x}",
 					g_simFrame, hashRamC, hashRamC != g_test.hashRamA ? "YES" : "NO", hashThrC);
@@ -1289,20 +955,31 @@ namespace Rollback
 				g_test.stressRollbacksDone++;
 				if (g_test.stressRollbacksDone >= 30)
 				{
-					double meanDirty = 0;
-					for (size_t p : g_test.dirtyPages) meanDirty += (double)p;
+					double meanDirty = 0, meanBytes = 0, meanFaults = 0;
+					for (size_t p : g_test.dirtyPages) meanDirty += static_cast<double>(p);
+					for (size_t b : g_test.bytesLogged) meanBytes += static_cast<double>(b);
+					for (uint32_t f : g_test.faults) meanFaults += static_cast<double>(f);
 					if (!g_test.dirtyPages.empty()) meanDirty /= g_test.dirtyPages.size();
+					if (!g_test.bytesLogged.empty()) meanBytes /= g_test.bytesLogged.size();
+					if (!g_test.faults.empty()) meanFaults /= g_test.faults.size();
+					const auto& cc = g_cow.GetCounters();
 					cemuLog_log(LogType::Force,
-						"[RollbackTest] Phase 3 StressLoop COMPLETE ({} x 4-frame rollbacks): "
-						"save_ms mean={:.2f} p50={:.2f} p95={:.2f} | dirtyPages mean={:.0f} ({:.2f} MiB) | "
-						"restore_ms mean={:.2f} p50={:.2f} p95={:.2f} | "
+						"[RollbackTest] Phase 3 StressLoop COMPLETE ({} x 4-frame rollbacks | {} {}T): "
+						"save_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f}) | "
+						"dirtyPg={:.0f} logged={:.1f} KiB/f faults/f={:.2f} hot={} | "
+						"restore_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f} clean={}/{}) | "
 						"4f_resim_ms mean={:.2f} p50={:.2f} p95={:.2f}",
-						g_test.stressRollbacksDone,
+						g_test.stressRollbacksDone, g_cow.ActiveSimdName(), g_cow.ActiveWorkerCount(),
 						Mean(g_test.saveMs), Pct(g_test.saveMs, 0.5), Pct(g_test.saveMs, 0.95),
-						meanDirty, meanDirty * 4.0 / 1024.0,
+						Pct(g_test.saveCowMs, 0.5), Pct(g_test.saveHleMs, 0.5),
+						meanDirty, meanBytes / 1024.0, meanFaults, g_cow.HotPageCount(),
 						Mean(g_test.restoreMs), Pct(g_test.restoreMs, 0.5), Pct(g_test.restoreMs, 0.95),
+						Pct(g_test.restoreCowMs, 0.5), Pct(g_test.restoreHleMs, 0.5),
+						cc.cleanRestores, cc.restores,
 						Mean(g_test.resim4Ms), Pct(g_test.resim4Ms, 0.5), Pct(g_test.resim4Ms, 0.95));
 					g_test.phase = TestPhase::Done;
+					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
+						std::_Exit(0);
 					return;
 				}
 			}
@@ -1314,7 +991,7 @@ namespace Rollback
 				g_test.baseSimFrame = target;
 				g_test.divergeInput = true;
 				g_test.resimStartNs = NowNs();
-				if (RestoreToFrame(target, coreIndex))
+				if (RestoreToFrame(target, coreIndex, true))
 				{
 					g_resimulating.store(true, std::memory_order_relaxed);
 				}

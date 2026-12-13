@@ -118,6 +118,8 @@ add_library(CemuCafe
   HW/Latte/Core/FrameTelemetry.h
   Rollback/Rollback.cpp
   Rollback/Rollback.h
+  Rollback/RollbackCow.cpp
+  Rollback/RollbackCow.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
