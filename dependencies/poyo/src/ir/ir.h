@@ -47,6 +47,8 @@ enum class Reg : uint16_t {
     Fpscr,
     Gqr0,                 // .. Gqr7 = Gqr0 + 7
     Msr = Gqr0 + 8,
+    Reserve,              // lwarx/stwcx. reservation valid flag (1 byte)
+    ReserveAddr,          // lwarx/stwcx. reservation address (4 bytes)
     Count
 };
 constexpr Reg GprReg(uint32_t n) { return static_cast<Reg>(n); }

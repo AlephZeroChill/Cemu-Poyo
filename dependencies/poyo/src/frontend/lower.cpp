@@ -544,6 +544,34 @@ void Lower::Memory() {
             Update(ea);
             return;
         }
+        case Opcode::Lwarx: {
+            const ValueId ea = Ea();
+            SG(rd, b.Load32(ea));
+            b.Set(Reg::Reserve, K(1));
+            b.Set(Reg::ReserveAddr, ea);
+            return;
+        }
+        case Opcode::Stwcx: {
+            const ValueId ea = Ea();
+            const ValueId val = G(rd);
+            const ValueId res = NonZero(b.Get(Reg::Reserve));
+            const ValueId addrEq = b.CrBit(b.CmpU(ea, b.Get(Reg::ReserveAddr)), isa::kCrBitEq);
+            const ValueId ok = b.And(res, addrEq);
+            const ValueId soBit = b.And(b.ShrI(b.Get(Reg::XerSoOv), 1), K(1));
+            const ValueId nib = b.Or(b.ShlI(ok, 1), soBit);
+            b.Set(CrReg(0), b.CrFromNibble(nib));
+            const BlockId doStore = b.NewBlock(pc);
+            const BlockId done = b.NewBlock(pc + 4);
+            b.Branch(ok, doStore, done);
+            b.Seal(doStore);
+            b.SetInsertBlock(doStore);
+            b.Store32(ea, val);
+            b.Set(Reg::Reserve, K(0));
+            b.Jump(done);
+            b.Seal(done);
+            b.SetInsertBlock(done);
+            return;
+        }
         case Opcode::Lmw: {  // EA computed once; an rA inside rD..r31 is loaded like the others
             const ValueId ea = Ea();
             for (uint32_t i = rd; i <= 31; ++i) SG(i, b.Load32(AddImm(ea, (i - rd) * 4u)));
@@ -849,8 +877,6 @@ bool NeedsInterp(Opcode op, uint32_t word) noexcept {
     const uint64_t flags = isa::Flags(op);
     switch (op) {
         case Opcode::Rfi:
-        case Opcode::Lwarx:
-        case Opcode::Stwcx:   // copies XER[SO] and tests the reservation (State::reserve*, not IR registers)
         case Opcode::Lswx:
         case Opcode::Stswx:   // byte count from XER at run time
         case Opcode::Stswi:   // aligned read-merge-write words (interp StoreString)

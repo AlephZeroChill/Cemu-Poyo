@@ -309,6 +309,163 @@ namespace PoyoBridge
 			return poyo::HookResult::Return;
 		}
 
+		// Direct leaf fast path for uncontended coreinit.OSFastMutex_Lock (single-core deterministic mode).
+		poyo::HookResult HleLockFastMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			if (fm->owner == nullptr) [[likely]]
+			{
+				fm->owner = currentThread;
+				fm->lockCount = 1;
+				return poyo::HookResult::Return;
+			}
+			if (fm->owner == currentThread)
+			{
+				fm->lockCount = fm->lockCount + 1;
+				return poyo::HookResult::Return;
+			}
+			t_deferredHleFuncId = hleFuncId;
+			return poyo::HookResult::Exit;
+		}
+
+		// Direct leaf fast path for uncontended coreinit.OSFastMutex_Unlock (single-core deterministic mode).
+		poyo::HookResult HleUnlockFastMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			if (fm->owner != currentThread) [[unlikely]]
+				return poyo::HookResult::Return;
+			const sint32 nextCount = static_cast<sint32>(fm->lockCount) - 1;
+			if (nextCount == 0) [[likely]]
+			{
+				if (!fm->threadQueueSmall.isEmpty()) [[unlikely]]
+				{
+					t_deferredHleFuncId = hleFuncId;
+					return poyo::HookResult::Exit;
+				}
+				fm->lockCount = 0;
+				fm->owner = nullptr;
+				return poyo::HookResult::Return;
+			}
+			fm->lockCount = nextCount;
+			return poyo::HookResult::Return;
+		}
+
+		// Direct leaf fast path for coreinit.OSFastMutex_TryLock (single-core deterministic mode).
+		poyo::HookResult HleTryLockFastMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			if (fm->owner == nullptr) [[likely]]
+			{
+				fm->owner = currentThread;
+				fm->lockCount = 1;
+				state.gpr[3] = 1;
+			}
+			else if (fm->owner == currentThread)
+			{
+				fm->lockCount = fm->lockCount + 1;
+				state.gpr[3] = 1;
+			}
+			else
+			{
+				state.gpr[3] = 0;
+			}
+			return poyo::HookResult::Return;
+		}
+
+		// Direct leaf fast path for uncontended coreinit.OSWaitSemaphore.
+		poyo::HookResult HleWaitSemaphoreLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t semMptr = state.gpr[3];
+			if (semMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
+			__OSLockScheduler();
+			const sint32 prevCount = sem->count;
+			if (prevCount > 0) [[likely]]
+			{
+				sem->count = prevCount - 1;
+				__OSUnlockScheduler();
+				state.gpr[3] = static_cast<uint32_t>(prevCount);
+				return poyo::HookResult::Return;
+			}
+			__OSUnlockScheduler();
+			t_deferredHleFuncId = hleFuncId;
+			return poyo::HookResult::Exit;
+		}
+
+		// Direct leaf fast path for uncontended coreinit.OSSignalSemaphore.
+		poyo::HookResult HleSignalSemaphoreLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t semMptr = state.gpr[3];
+			if (semMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
+			__OSLockScheduler();
+			if (!sem->threadQueue.isEmpty()) [[unlikely]]
+			{
+				__OSUnlockScheduler();
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			const sint32 prevCount = sem->count;
+			sem->count = prevCount + 1;
+			__OSUnlockScheduler();
+			state.gpr[3] = static_cast<uint32_t>(prevCount);
+			return poyo::HookResult::Return;
+		}
+
+		// Direct leaf fast path for coreinit.OSTryWaitSemaphore.
+		poyo::HookResult HleTryWaitSemaphoreLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t semMptr = state.gpr[3];
+			if (semMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
+			__OSLockScheduler();
+			const sint32 prevCount = sem->count;
+			if (prevCount > 0)
+				sem->count = prevCount - 1;
+			__OSUnlockScheduler();
+			state.gpr[3] = static_cast<uint32_t>(prevCount);
+			return poyo::HookResult::Return;
+		}
+
 		// Direct zero-copy leaf fast path for coreinit.OSGetCoreId.
 		poyo::HookResult HleGetCoreIdLeafThunk(poyo::State& state, void*) noexcept
 		{
@@ -398,6 +555,34 @@ namespace PoyoBridge
 			return poyo::HookResult::ContinueAt;
 		}
 
+		// Direct zero-copy leaf fast path for gx2.GX2Invalidate during rollback resimulation.
+		poyo::HookResult HleGX2InvalidateLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			if (Rollback::IsResimulating())
+			{
+				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
+				auto& cb = GX2::s_perCoreCBState[coreIndex];
+				if (!cb.isDisplayList) [[likely]]
+				{
+					const uint32_t flags = state.gpr[3];
+					if (flags & 0x40u) // GX2InvalidationFlag::CPU
+						LatteBufferCache_notifyDCFlush(state.gpr[4], state.gpr[5]);
+					if (flags & 0x1BFu) // Any GPU invalidation flag -> 5-word IT_SURFACE_SYNC
+					{
+						if (cb.currentWritePtr != nullptr) [[likely]]
+						{
+							const uint32_t writeDistance = static_cast<uint32_t>(cb.currentWritePtr - cb.bufferPtr);
+							if (writeDistance + 5u > cb.bufferSizeInU32s) [[unlikely]]
+								GX2::GX2Command_Flush(5u, true);
+							cb.currentWritePtr += 5u;
+						}
+					}
+					return poyo::HookResult::Return;
+				}
+			}
+			return HleGx2LeafHookThunk<false>(state, user);
+		}
+
 		void InstallTrampolineOnEngine(const TrampolineEntry& t) noexcept
 		{
 			if (!g_engine)
@@ -417,11 +602,33 @@ namespace PoyoBridge
 			case HleHookKind::TryLockMutex:
 				g_engine->SetLeafHook(t.addr, &HleTryLockMutexLeafThunk, idPtr);
 				break;
+			case HleHookKind::LockFastMutex:
+				g_engine->SetLeafHook(t.addr, &HleLockFastMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::UnlockFastMutex:
+				g_engine->SetLeafHook(t.addr, &HleUnlockFastMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::TryLockFastMutex:
+				g_engine->SetLeafHook(t.addr, &HleTryLockFastMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::WaitSemaphore:
+				g_engine->SetLeafHook(t.addr, &HleWaitSemaphoreLeafThunk, idPtr);
+				break;
+			case HleHookKind::SignalSemaphore:
+				g_engine->SetLeafHook(t.addr, &HleSignalSemaphoreLeafThunk, idPtr);
+				break;
+			case HleHookKind::TryWaitSemaphore:
+				g_engine->SetLeafHook(t.addr, &HleTryWaitSemaphoreLeafThunk, idPtr);
+				break;
 			case HleHookKind::GetCoreId:
 				g_engine->SetLeafHook(t.addr, &HleGetCoreIdLeafThunk, nullptr);
 				break;
 			case HleHookKind::DCZeroRange:
 				g_engine->SetLeafHook(t.addr, &HleDCZeroRangeLeafThunk, nullptr);
+				break;
+			case HleHookKind::GX2Invalidate:
+				g_engine->SetLeafHook(t.addr, &HleGX2InvalidateLeafThunk,
+					reinterpret_cast<void*>(PackGx2User(t.id, 0, 0, false)));
 				break;
 			case HleHookKind::Gx2Leaf:
 				g_engine->SetLeafHook(t.addr, &HleGx2LeafHookThunk<false>,

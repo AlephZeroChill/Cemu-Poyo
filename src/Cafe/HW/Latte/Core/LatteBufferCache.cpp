@@ -1741,26 +1741,46 @@ public:
 		if (firstWord == lastWord)
 		{
 			const uint64 mask = (~uint64{0} << firstBit) & (~uint64{0} >> (63u - lastBit));
-			m_bits[firstWord] |= mask;
+			const uint64 cur = m_bits[firstWord];
+			if ((cur & mask) == mask)
+				return;
+			m_bits[firstWord] = cur | mask;
 			m_summary[firstWord >> 6] |= (uint64{1} << (firstWord & 63u));
 			m_nonEmpty = true;
 			return;
 		}
 
 		// Leading partial word
-		m_bits[firstWord] |= (~uint64{0} << firstBit);
-		m_summary[firstWord >> 6] |= (uint64{1} << (firstWord & 63u));
+		{
+			const uint64 mask = (~uint64{0} << firstBit);
+			const uint64 cur = m_bits[firstWord];
+			if ((cur & mask) != mask)
+			{
+				m_bits[firstWord] = cur | mask;
+				m_summary[firstWord >> 6] |= (uint64{1} << (firstWord & 63u));
+			}
+		}
 
 		// Full interior words
 		for (uint32 w = firstWord + 1; w < lastWord; ++w)
 		{
-			m_bits[w] = ~uint64{0};
-			m_summary[w >> 6] |= (uint64{1} << (w & 63u));
+			if (m_bits[w] != ~uint64{0})
+			{
+				m_bits[w] = ~uint64{0};
+				m_summary[w >> 6] |= (uint64{1} << (w & 63u));
+			}
 		}
 
 		// Trailing partial word
-		m_bits[lastWord] |= (~uint64{0} >> (63u - lastBit));
-		m_summary[lastWord >> 6] |= (uint64{1} << (lastWord & 63u));
+		{
+			const uint64 mask = (~uint64{0} >> (63u - lastBit));
+			const uint64 cur = m_bits[lastWord];
+			if ((cur & mask) != mask)
+			{
+				m_bits[lastWord] = cur | mask;
+				m_summary[lastWord >> 6] |= (uint64{1} << (lastWord & 63u));
+			}
+		}
 		m_nonEmpty = true;
 	}
 
@@ -1836,6 +1856,12 @@ void LatteBufferCache_notifyDCFlush(MPTR address, uint32 size)
 	if (endAddr > 0xFFFFFFFFULL)
 		endAddr = 0xFFFFFFFFULL;
 	const uint32 lastPage = static_cast<uint32>(endAddr / CACHE_PAGE_SIZE);
+	if (Rollback::IsResimulating())
+	{
+		// GPU thread is idle throughout rollback resimulation; avoid atomic spinlock traffic.
+		s_DCFlushQueue->SetRange(firstPage, lastPage);
+		return;
+	}
 	g_spinlockDCFlushQueue.lock();
 	s_DCFlushQueue->SetRange(firstPage, lastPage);
 	g_spinlockDCFlushQueue.unlock();

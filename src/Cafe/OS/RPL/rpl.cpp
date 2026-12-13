@@ -791,6 +791,18 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				hookKind = PoyoBridge::HleHookKind::UnlockMutex;
 			else if (std::strcmp(funcName, "OSTryLockMutex") == 0)
 				hookKind = PoyoBridge::HleHookKind::TryLockMutex;
+			else if (std::strcmp(funcName, "OSFastMutex_Lock") == 0)
+				hookKind = PoyoBridge::HleHookKind::LockFastMutex;
+			else if (std::strcmp(funcName, "OSFastMutex_Unlock") == 0)
+				hookKind = PoyoBridge::HleHookKind::UnlockFastMutex;
+			else if (std::strcmp(funcName, "OSFastMutex_TryLock") == 0)
+				hookKind = PoyoBridge::HleHookKind::TryLockFastMutex;
+			else if (std::strcmp(funcName, "OSWaitSemaphore") == 0)
+				hookKind = PoyoBridge::HleHookKind::WaitSemaphore;
+			else if (std::strcmp(funcName, "OSSignalSemaphore") == 0)
+				hookKind = PoyoBridge::HleHookKind::SignalSemaphore;
+			else if (std::strcmp(funcName, "OSTryWaitSemaphore") == 0)
+				hookKind = PoyoBridge::HleHookKind::TryWaitSemaphore;
 			else if (std::strcmp(funcName, "OSGetCoreId") == 0)
 				hookKind = PoyoBridge::HleHookKind::GetCoreId;
 			else if (std::strcmp(funcName, "DCZeroRange") == 0)
@@ -802,7 +814,10 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 					"DCStoreRange", "DCStoreRangeNoSync",
 					"LCStoreDMABlocks", "LCLoadDMABlocks", "LCWaitDMAQueue", "LCGetDMAQueueLength",
 					"LCAlloc", "LCDealloc", "LCGetAllocatableSize", "LCGetMaxSize",
+					"LCEnableDMA", "LCDisableDMA",
 					"OSGetTime", "OSGetSystemTime", "OSGetTick", "OSGetSystemTick",
+					"OSGetSystemInfo", "OSGetAtomic64", "OSResetEvent", "OSGetSemaphoreCount",
+					"__tls_get_addr", "__gh_set_errno", "__gh_get_errno", "__gh_errno_ptr",
 					"OSDisableInterrupts", "OSEnableInterrupts", "OSRestoreInterrupts",
 					"OSGetCurrentThread", "OSGetCoreCount", "OSGetMainCoreId",
 					"OSGetThreadAffinity", "OSGetThreadPriority", "OSGetThreadSpecific", "OSSetThreadSpecific",
@@ -879,6 +894,9 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				{"GX2SetPolygonOffsetReg", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
 				{"GX2SetPointSizeReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
 				{"GX2SetPointLimitsReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetStreamOutBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
+				{"GX2SetStreamOutEnable", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetStreamOutContext", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
 				// Fixed-size state setters (float args)
 				{"GX2SetViewport", PoyoBridge::HleHookKind::Gx2FloatLeaf, 8, 8, false},
 				{"GX2SetAlphaTest", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
@@ -894,8 +912,15 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 				{"GX2SetPixelShader", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetVertexUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
 				{"GX2SetPixelUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
-				{"GX2Invalidate", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2Invalidate", PoyoBridge::HleHookKind::GX2Invalidate, 0, 0, false},
 				{"GX2Flush", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetSpecialState", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetShaderModeEx", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetContextState", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2CallDisplayList", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2RCallDisplayList", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2DirectCallDisplayList", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2InitDepthBufferRegs", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2RUnlockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2RLockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
 				{"GX2RInvalidateBuffer", PoyoBridge::HleHookKind::Leaf, 0, 0, false},

@@ -683,6 +683,8 @@ namespace GX2
 		}
 		else
 		{
+			if (GX2TrySkipCmdWrite(3, 3))
+				return;
 			// legacy style
 			GX2ReserveCmdSpace(3);
 			gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_SPECIAL_STATE, 2));

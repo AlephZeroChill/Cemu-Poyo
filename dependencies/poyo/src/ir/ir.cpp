@@ -31,6 +31,8 @@ uint32_t RegStateOffset(Reg r) {
         case Reg::XerByteCount: return offsetof(State, xerByteCount);
         case Reg::Fpscr: return offsetof(State, fpscr);
         case Reg::Msr: return offsetof(State, msr);
+        case Reg::Reserve: return offsetof(State, reserve);
+        case Reg::ReserveAddr: return offsetof(State, reserveAddress);
         default: break;
     }
     return 0;
@@ -68,7 +70,7 @@ uint32_t RegStateSize(Reg r) {
     if (n < 32) return 4;
     if (n < 40) return 8;
     if (n < 72) return 16;
-    if (r == Reg::XerCa || r == Reg::XerSoOv || r == Reg::XerByteCount) return 1;
+    if (r == Reg::XerCa || r == Reg::XerSoOv || r == Reg::XerByteCount || r == Reg::Reserve) return 1;
     return 4;
 }
 
@@ -95,6 +97,8 @@ const char* RegName(Reg r) {
         case Reg::XerByteCount: return "xer.bc";
         case Reg::Fpscr: return "fpscr";
         case Reg::Msr: return "msr";
+        case Reg::Reserve: return "reserve";
+        case Reg::ReserveAddr: return "reserve_addr";
         default: break;
     }
     return "?";
