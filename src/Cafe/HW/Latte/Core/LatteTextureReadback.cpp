@@ -2,6 +2,7 @@
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
+#include "Cafe/Rollback/Rollback.h"
 
 #define LOG_READBACK_TIME
 
@@ -17,6 +18,8 @@ std::queue<LatteTextureReadbackInfo*> sTextureActiveReadbackQueue; // readbacks 
 
 void LatteTextureReadback_StartTransfer(LatteTextureView* textureView)
 {
+	if (Rollback::IsActive())
+		return;
 	cemuLog_log(LogType::TextureReadback, "[TextureReadback-Start] PhysAddr {:08x} Res {}x{} Fmt {} Slice {} Mip {}", textureView->baseTexture->physAddress, textureView->baseTexture->width, textureView->baseTexture->height, textureView->baseTexture->format, textureView->firstSlice, textureView->firstMip);
 	HRTick currentTick = HighResolutionTimer().now().getTick();
 	// create info entry and store in ordered linked list
@@ -75,6 +78,9 @@ void LatteTextureReadback_NotifyTextureDeletion(LatteTexture* texture)
 
 void LatteTextureReadback_Initate(LatteTextureView* textureView)
 {
+	// Never read back non-deterministic host GPU pixel buffers into guest RAM during rollback.
+	if (Rollback::IsActive())
+		return;
 	// currently we don't support readback for resized textures
 	if (textureView->baseTexture->overwriteInfo.hasResolutionOverwrite)
 	{
@@ -101,6 +107,25 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView)
 
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 {
+	if (Rollback::IsActive())
+	{
+		sTextureScheduledReadbacks.clear();
+		while (!sTextureActiveReadbackQueue.empty())
+		{
+			LatteTextureReadbackInfo* readbackInfo = sTextureActiveReadbackQueue.front();
+			if (!readbackInfo->IsFinished())
+			{
+				if (!forceFinish)
+					break;
+				readbackInfo->forceFinish = true;
+				readbackInfo->ForceFinish();
+				continue;
+			}
+			delete readbackInfo;
+			sTextureActiveReadbackQueue.pop();
+		}
+		return;
+	}
 	if (forceFinish)
 	{
 		// start any delayed transfers
@@ -162,6 +187,8 @@ void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 
 bool LatteTextureReadback_ReadbackToLinearBlocking(LatteTextureView* sourceView, uint8* dstPtr, uint32 dstWidth, uint32 dstHeight, uint32 dstPitch)
 {
+	if (Rollback::IsActive())
+		return false;
 	LatteTextureReadbackInfo* info = g_renderer->texture_createReadback(sourceView);
 	if (!info)
 		return false;
