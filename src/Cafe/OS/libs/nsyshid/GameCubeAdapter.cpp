@@ -46,6 +46,7 @@ namespace nsyshid
 					"CEMU_GC_P1_SCRIPT",
 					"CEMU_NET_SCRIPT",
 					"CEMU_ROLLBACK_TEST",
+					"CEMU_ROLLBACK_FUZZ",
 				};
 				for (const char* name : envs)
 				{

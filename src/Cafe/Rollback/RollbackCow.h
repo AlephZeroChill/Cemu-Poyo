@@ -96,7 +96,7 @@ namespace Rollback
 		// and promotes newly-faulted pages into the shadow set.
 		// Optional `alongside` callback (must NOT touch tracked guest RAM!) runs concurrently on
 		// a worker thread during the parallel hot-page SIMD scan.
-		uint64_t Snapshot(CowSnapshotProfile* profOut = nullptr, const std::function<void()>& alongside = {});
+		uint64_t Snapshot(CowSnapshotProfile* profOut = nullptr, const std::function<void()>& alongside = {}, bool isResim = false);
 
 		// Restores guest RAM, shadows, and incremental RAM hash back to `targetSnapId` (keeping
 		// `targetSnapId` open so it can be restored again).
@@ -114,10 +114,11 @@ namespace Rollback
 		// Full scan of resident tracked RAM using the exact same 64-byte granule hash (for S0 / verification).
 		uint64_t HashResidentRam() const;
 
-		// Debug/verification helpers (for RunA/RunB diff diagnostics).
+		// Debug/verification helpers (for RunA/RunB diff diagnostics and dirty-region profiling).
 		void CaptureTouchedPages(uint64_t sinceSnapId, std::unordered_map<uint32_t, std::vector<uint8_t>>& outPages) const;
 		void LogRamDiff(const std::unordered_map<uint32_t, std::vector<uint8_t>>& refPages) const;
 		bool VerifyLiveMatchesShadow(size_t* outDiffPages = nullptr) const;
+		void DumpDirtyHeatmap(const char* path) const;
 
 		uint64_t CurrentSnapId() const noexcept;
 		size_t HotPageCount() const noexcept;

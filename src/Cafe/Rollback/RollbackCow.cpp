@@ -1163,6 +1163,15 @@ namespace Rollback
 		bool dirtySinceSnapshot = true;
 		CowCounters counters{};
 
+		// Optional per-4KiB-page dirty-region heatmap (allocated only when CEMU_COW_HEATMAP_OUT is set)
+		bool heatmapEnabled = false;
+		uint64_t heatmapNormalSnaps = 0;
+		uint64_t heatmapResimSnaps = 0;
+		std::vector<uint32_t> hmNormalFrames;
+		std::vector<uint64_t> hmNormalBytes;
+		std::vector<uint32_t> hmResimFrames;
+		std::vector<uint64_t> hmResimBytes;
+
 #if defined(__linux__) || defined(__APPLE__)
 		struct sigaction prevSegvAction{};
 		bool segvInstalled = false;
@@ -1664,6 +1673,25 @@ namespace Rollback
 		t.faultRecordedIn.assign(kTotalPages, 0);
 		t.faultRecordedPtr.assign(kTotalPages, nullptr);
 
+		const char* hmOut = std::getenv("CEMU_COW_HEATMAP_OUT");
+		t.heatmapEnabled = (hmOut && hmOut[0] != '\0');
+		t.heatmapNormalSnaps = 0;
+		t.heatmapResimSnaps = 0;
+		if (t.heatmapEnabled)
+		{
+			t.hmNormalFrames.assign(kTotalPages, 0);
+			t.hmNormalBytes.assign(kTotalPages, 0);
+			t.hmResimFrames.assign(kTotalPages, 0);
+			t.hmResimBytes.assign(kTotalPages, 0);
+		}
+		else
+		{
+			t.hmNormalFrames.clear();
+			t.hmNormalBytes.clear();
+			t.hmResimFrames.clear();
+			t.hmResimBytes.clear();
+		}
+
 		t.hotPages.clear();
 		t.hotPages.reserve(4096);
 		t.openUnshadowed.clear();
@@ -1838,7 +1866,7 @@ namespace Rollback
 		}
 	}
 
-	uint64_t CowTracker::Snapshot(CowSnapshotProfile* profOut, const std::function<void()>& alongside)
+	uint64_t CowTracker::Snapshot(CowSnapshotProfile* profOut, const std::function<void()>& alongside, bool isResim)
 	{
 		Impl& t = *m_impl;
 		const uint64_t tStart = NowNs();
@@ -1988,6 +2016,30 @@ namespace Rollback
 			t.counters.bytesLogged += un * kPageSize;
 		}
 		prof.unshadowedHashMs = static_cast<double>(NowNs() - tUnsh0) / 1e6;
+
+		if (t.heatmapEnabled && !t.logs.empty())
+		{
+			if (isResim)
+				++t.heatmapResimSnaps;
+			else
+				++t.heatmapNormalSnaps;
+			auto& framesVec = isResim ? t.hmResimFrames : t.hmNormalFrames;
+			auto& bytesVec = isResim ? t.hmResimBytes : t.hmNormalBytes;
+			const EpochDelta& newest = *t.logs.back();
+			for (uint32_t p = 0; p < newest.activeParts; ++p)
+			{
+				for (const LineDelta& h : newest.parts[p].headers)
+				{
+					framesVec[h.pageIdx] += 1;
+					bytesVec[h.pageIdx] += static_cast<uint64_t>(std::popcount(h.mask)) * kGranuleSize;
+				}
+			}
+			for (uint32_t pg : t.openUnshadowed)
+			{
+				framesVec[pg] += 1;
+				bytesVec[pg] += kPageSize;
+			}
+		}
 
 		// 3. Compact cooled hot pages in place and batch-reprotect them (zero heap allocations).
 		const uint64_t tSettle0 = NowNs();
@@ -2628,6 +2680,40 @@ namespace Rollback
 		if (outDiffPages)
 			*outDiffPages = diffs;
 		return diffs == 0;
+	}
+
+	void CowTracker::DumpDirtyHeatmap(const char* path) const
+	{
+		const Impl& t = *m_impl;
+		if (!t.heatmapEnabled || !path || !path[0])
+			return;
+		FILE* f = std::fopen(path, "w");
+		if (!f)
+		{
+			cemuLog_log(LogType::Force, "[RollbackCow] Failed to open heatmap output: {}", path);
+			return;
+		}
+		std::fprintf(f, "# normal_snaps=%llu resim_snaps=%llu total_snaps=%llu\n",
+			static_cast<unsigned long long>(t.heatmapNormalSnaps),
+			static_cast<unsigned long long>(t.heatmapResimSnaps),
+			static_cast<unsigned long long>(t.heatmapNormalSnaps + t.heatmapResimSnaps));
+		std::fprintf(f, "page_addr\tnorm_frames\tnorm_bytes\tresim_frames\tresim_bytes\n");
+		size_t uniquePages = 0;
+		for (uint32_t pg = 0; pg < kTotalPages; ++pg)
+		{
+			const uint32_t nf = t.hmNormalFrames[pg];
+			const uint32_t rf = t.hmResimFrames[pg];
+			if (nf == 0 && rf == 0)
+				continue;
+			++uniquePages;
+			std::fprintf(f, "0x%08x\t%u\t%llu\t%u\t%llu\n",
+				pg << 12,
+				nf, static_cast<unsigned long long>(t.hmNormalBytes[pg]),
+				rf, static_cast<unsigned long long>(t.hmResimBytes[pg]));
+		}
+		std::fclose(f);
+		cemuLog_log(LogType::Force, "[RollbackCow] Wrote dirty-page heatmap ({} unique 4KiB pages, norm={} resim={}) to {}",
+			uniquePages, t.heatmapNormalSnaps, t.heatmapResimSnaps, path);
 	}
 
 	uint64_t CowTracker::CurrentSnapId() const noexcept

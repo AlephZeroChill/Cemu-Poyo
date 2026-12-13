@@ -81,8 +81,7 @@ namespace Rollback
 
 		std::vector<WritableSpan> CollectWritableSpans()
 		{
-			uint32_t exclBegin = 0;
-			uint32_t exclEnd = 0;
+			std::vector<std::pair<uint32_t, uint32_t>> exclusions;
 			uint32_t poolBase = 0;
 			uint32_t poolSize = 0;
 			if (GX2::GetCommandBufferPoolRange(poolBase, poolSize))
@@ -92,13 +91,52 @@ namespace Rollback
 				const uint32_t alignedEnd = (poolBase + poolSize) & ~4095u;
 				if (alignedEnd > alignedBegin)
 				{
-					exclBegin = alignedBegin;
-					exclEnd = alignedEnd;
+					exclusions.emplace_back(alignedBegin, alignedEnd);
 					cemuLog_log(LogType::Force, "[RollbackCow] Excluding GX2 command pool [0x{:08x}, 0x{:08x}) ({} KiB) from RAM tracking",
-						exclBegin, exclEnd, (exclEnd - exclBegin) / 1024u);
+						alignedBegin, alignedEnd, (alignedEnd - alignedBegin) / 1024u);
 				}
 			}
 
+			// Optional extra excluded ranges: CEMU_ROLLBACK_EXCLUDE_RANGES=0xSTART-0xEND,0xSTART2-0xEND2
+			if (const char* exEnv = std::getenv("CEMU_ROLLBACK_EXCLUDE_RANGES"); exEnv && exEnv[0])
+			{
+				const char* p = exEnv;
+				while (*p)
+				{
+					while (*p == ' ' || *p == ',')
+						++p;
+					if (!*p)
+						break;
+					char* end1 = nullptr;
+					const unsigned long long rStart = std::strtoull(p, &end1, 0);
+					if (!end1 || *end1 != '-')
+						break;
+					char* end2 = nullptr;
+					const unsigned long long rEnd = std::strtoull(end1 + 1, &end2, 0);
+					p = end2 ? end2 : (end1 + 1);
+					const uint32_t a = (static_cast<uint32_t>(rStart) + 4095u) & ~4095u;
+					const uint32_t b = static_cast<uint32_t>(rEnd) & ~4095u;
+					if (b > a)
+					{
+						exclusions.emplace_back(a, b);
+						cemuLog_log(LogType::Force, "[RollbackCow] Excluding custom range [0x{:08x}, 0x{:08x}) ({} KiB)",
+							a, b, (b - a) / 1024u);
+					}
+				}
+			}
+
+			// Sort & merge overlapping exclusions
+			std::sort(exclusions.begin(), exclusions.end());
+			std::vector<std::pair<uint32_t, uint32_t>> mergedExcl;
+			for (const auto& ex : exclusions)
+			{
+				if (!mergedExcl.empty() && ex.first <= mergedExcl.back().second)
+					mergedExcl.back().second = std::max(mergedExcl.back().second, ex.second);
+				else
+					mergedExcl.push_back(ex);
+			}
+
+			const bool logMmu = (std::getenv("CEMU_COW_HEATMAP_OUT") && std::getenv("CEMU_COW_HEATMAP_OUT")[0]);
 			std::vector<WritableSpan> spans;
 			for (MMURange* r : memory_getMMURanges())
 			{
@@ -111,19 +149,25 @@ namespace Rollback
 					id == MMU_MEM_AREA_ID::CODE_CAVE ||
 					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 					continue;
-				const uint32_t base = r->getBase();
-				const uint32_t end = base + r->getSize();
-				if (exclEnd > exclBegin && exclBegin < end && exclEnd > base)
+				uint32_t cur = r->getBase();
+				const uint32_t end = cur + r->getSize();
+				if (logMmu)
 				{
-					if (exclBegin > base)
-						spans.push_back({base, exclBegin - base});
-					if (end > exclEnd)
-						spans.push_back({exclEnd, end - exclEnd});
+					cemuLog_log(LogType::Force, "[RollbackMMU] area={} [0x{:08x}, 0x{:08x}) ({} KiB)",
+						static_cast<int>(id), cur, end, r->getSize() / 1024u);
 				}
-				else
+				for (const auto& ex : mergedExcl)
 				{
-					spans.push_back({base, r->getSize()});
+					if (ex.second <= cur)
+						continue;
+					if (ex.first >= end)
+						break;
+					if (ex.first > cur)
+						spans.push_back({cur, ex.first - cur});
+					cur = std::max(cur, ex.second);
 				}
+				if (cur < end)
+					spans.push_back({cur, end - cur});
 			}
 			return spans;
 		}
@@ -179,7 +223,7 @@ namespace Rollback
 		bool g_hasActiveNetOp = false;
 		bool g_netFinishedLogged = false;
 
-		// Self-test state machine (CEMU_ROLLBACK_TEST=1)
+		// Self-test / fuzzer state machine (CEMU_ROLLBACK_TEST=1 or CEMU_ROLLBACK_FUZZ=1)
 		enum class TestPhase : uint8_t
 		{
 			Off,
@@ -187,8 +231,55 @@ namespace Rollback
 			RunA,          // 8 frames baseline -> capture hashes + ref pages
 			RunBVerify,    // Restore S0, re-run 8 frames identical inputs -> assert bit-exact
 			RunCDiverge,   // Restore S0, re-run 8 frames divergent inputs -> assert different & stable
-			StressLoop,    // Continuous 4-frame rollback every 12 frames for 400 frames
+			StressLoop,    // Continuous 4-frame rollback every 12 frames for 30 rollbacks
+			FuzzLoop,      // Randomized multi-depth + chained rollback soak & bit-exactness fuzzer
 			Done,
+		};
+
+		struct FuzzState
+		{
+			bool enabled = false;
+			bool noRollback = false;
+			bool verify = true;
+			uint64_t targetFrames = 1200;
+			uint64_t rngState = 0x534D41534834ULL;
+			uint32_t maxDepth = 8;
+			uint32_t chainPct = 25;
+			uint64_t nextRollbackFrame = 24;
+
+			// Active rollback tracking
+			bool inRollback = false;
+			uint64_t rbOriginFrame = 0;
+			uint64_t rbStartNs = 0;
+			uint32_t rbDepth = 0;
+			bool rbWillChain = false;
+			uint64_t rbChainTriggerFrame = 0;
+			uint32_t rbChainTargetDepth = 0;
+			uint64_t refRamHash = 0;
+			uint64_t refIncHash = 0;
+			uint64_t refThrHash = 0;
+			uint64_t refVcyc = 0;
+			std::unordered_map<uint32_t, std::vector<uint8_t>> refPages;
+
+			// Stats
+			uint64_t totalRollbacks = 0;
+			uint64_t chainedRollbacks = 0;
+			uint64_t verifyPassed = 0;
+			uint64_t verifyFailed = 0;
+			uint64_t incHashMismatches = 0;
+			uint64_t depthCounts[16]{};
+			std::vector<double> depthResimMs[16];
+			std::vector<uint64_t> checkpoints;
+
+			uint64_t NextRng() noexcept
+			{
+				uint64_t x = rngState;
+				x ^= x >> 12;
+				x ^= x << 25;
+				x ^= x >> 27;
+				rngState = x;
+				return x * 2685821657736338717ULL;
+			}
 		};
 
 		struct TestState
@@ -229,6 +320,7 @@ namespace Rollback
 		};
 
 		TestState g_test;
+		FuzzState g_fuzz;
 
 		void InitConfigOnce()
 		{
@@ -238,6 +330,45 @@ namespace Rollback
 			inited = true;
 			if (g_net.InitFromEnv())
 				return;
+			const char* fuzzEnv = std::getenv("CEMU_ROLLBACK_FUZZ");
+			if (fuzzEnv && fuzzEnv[0] != '\0' && fuzzEnv[0] != '0')
+			{
+				g_fuzz.enabled = true;
+				g_test.phase = TestPhase::WaitingStart;
+				if (const char* sf = std::getenv("CEMU_ROLLBACK_START_FRAME"); sf && *sf)
+					g_test.startBootFrame = std::strtoull(sf, nullptr, 10);
+				if (const char* ff = std::getenv("CEMU_ROLLBACK_FUZZ_FRAMES"); ff && *ff)
+					g_fuzz.targetFrames = std::strtoull(ff, nullptr, 10);
+				if (const char* sd = std::getenv("CEMU_ROLLBACK_FUZZ_SEED"); sd && *sd)
+				{
+					const uint64_t s = std::strtoull(sd, nullptr, 0);
+					if (s != 0)
+						g_fuzz.rngState = s;
+				}
+				if (const char* md = std::getenv("CEMU_ROLLBACK_FUZZ_MAX_DEPTH"); md && *md)
+					g_fuzz.maxDepth = static_cast<uint32_t>(std::clamp(std::atoi(md), 1, 15));
+				if (const char* cp = std::getenv("CEMU_ROLLBACK_FUZZ_CHAIN_PCT"); cp && *cp)
+					g_fuzz.chainPct = static_cast<uint32_t>(std::clamp(std::atoi(cp), 0, 100));
+				if (const char* vf = std::getenv("CEMU_ROLLBACK_FUZZ_VERIFY"); vf && vf[0] == '0')
+					g_fuzz.verify = false;
+				if (const char* nr = std::getenv("CEMU_ROLLBACK_FUZZ_NO_ROLLBACK"); nr && nr[0] && nr[0] != '0')
+					g_fuzz.noRollback = true;
+				if (const char* ck = std::getenv("CEMU_ROLLBACK_CHECKPOINT_FRAMES"); ck && *ck)
+				{
+					const char* p = ck;
+					while (*p)
+					{
+						char* end = nullptr;
+						const unsigned long long f = std::strtoull(p, &end, 10);
+						if (end != p)
+							g_fuzz.checkpoints.push_back(static_cast<uint64_t>(f));
+						if (!end || *end == '\0')
+							break;
+						p = end + 1;
+					}
+				}
+				return;
+			}
 			const char* testEnv = std::getenv("CEMU_ROLLBACK_TEST");
 			if (testEnv && testEnv[0] != '\0' && testEnv[0] != '0')
 			{
@@ -333,17 +464,18 @@ namespace Rollback
 
 			if (captureMemoryDelta)
 			{
+				const bool isResim = g_resimulating.load(std::memory_order_relaxed);
 				if (OverlapHleEnabled())
 				{
 					snap.cowSnapId = g_cow.Snapshot(&cowProf, [&]() {
 						const uint64_t th0 = NowNs();
 						CaptureHleBlobs(snap);
 						hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-					});
+					}, isResim);
 				}
 				else
 				{
-					snap.cowSnapId = g_cow.Snapshot(&cowProf);
+					snap.cowSnapId = g_cow.Snapshot(&cowProf, {}, isResim);
 					const uint64_t th0 = NowNs();
 					CaptureHleBlobs(snap);
 					hleMs = static_cast<double>(NowNs() - th0) / 1e6;
@@ -365,7 +497,7 @@ namespace Rollback
 				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
 			}
 
-			if (captureMemoryDelta && g_test.phase == TestPhase::StressLoop && !g_resimulating.load(std::memory_order_relaxed))
+			if (captureMemoryDelta && (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop) && !g_resimulating.load(std::memory_order_relaxed))
 			{
 				g_test.saveMs.push_back(static_cast<double>(NowNs() - t0) / 1e6);
 				g_test.saveCowMs.push_back(cowProf.totalMs);
@@ -427,7 +559,7 @@ namespace Rollback
 			}
 
 			const double ms = static_cast<double>(NowNs() - t0) / 1e6;
-			if (g_test.phase == TestPhase::StressLoop)
+			if (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop)
 			{
 				g_test.restoreMs.push_back(ms);
 				g_test.restoreCowMs.push_back(cowProf.totalMs);
@@ -458,7 +590,8 @@ namespace Rollback
 			const char* a = std::getenv("CEMU_ROLLBACK");
 			const char* b = std::getenv("CEMU_ROLLBACK_TEST");
 			const char* c = std::getenv("CEMU_NET_PEER");
-			return (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]);
+			const char* d = std::getenv("CEMU_ROLLBACK_FUZZ");
+			return (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) || (d && d[0] && d[0] != '0');
 		}();
 		return enabled;
 	}
@@ -474,7 +607,9 @@ namespace Rollback
 
 	void InitDeterministicBootClock()
 	{
-		if (!IsNetEnabled())
+		const char* db = std::getenv("CEMU_ROLLBACK_DETERMINISTIC_BOOT");
+		const bool detBoot = (db && db[0] && db[0] != '0');
+		if (!IsNetEnabled() && !detBoot)
 			return;
 		InitConfigOnce();
 		constexpr uint64_t kBootStartCycles = 1'000'000'000ULL;
@@ -669,7 +804,7 @@ namespace Rollback
 				}
 				return true;
 			}
-			if (g_test.phase == TestPhase::StressLoop)
+			if (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop)
 			{
 				const uint64_t phase = g_simFrame % 40;
 				if (port == 0)
@@ -780,9 +915,11 @@ namespace Rollback
 				g_history.push_back(std::move(s0));
 
 				g_test.baseSimFrame = 0;
-				g_test.phase = TestPhase::RunA;
-				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at bootFrame={}, captured S0 (threadsBlob={} B, vcyc={}, flipReq={}, flipReqBE={}, flipExecBE={})",
-					g_bootSwapCount, coreinit::Rollback_GetThreadsSnapshotBytes(g_history.back().threadsSnap), g_virtualCycles.load(std::memory_order_relaxed),
+				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
+				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
+				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at bootFrame={}, mode={}, captured S0 (threadsBlob={} B, vcyc={}, flipReq={}, flipReqBE={}, flipExecBE={})",
+					g_bootSwapCount, g_fuzz.enabled ? (g_fuzz.noRollback ? "FUZZ_REF" : "FUZZ") : "TEST",
+					coreinit::Rollback_GetThreadsSnapshotBytes(g_history.back().threadsSnap), g_virtualCycles.load(std::memory_order_relaxed),
 					LatteGPUState.flipRequestCount.load(),
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) : 0u,
 					LatteGPUState.sharedArea ? _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE) : 0u);
@@ -1069,6 +1206,8 @@ namespace Rollback
 						Pct(g_test.resimFrameMs[2], 0.5), Pct(g_test.resimFrameMs[3], 0.5),
 						Pct(g_test.render1GpuWaitMs, 0.5),
 						PoyoBridge::GetCompiledCount() - g_test.compiledAtStressStart);
+					if (const char* hmPath = std::getenv("CEMU_COW_HEATMAP_OUT"); hmPath && hmPath[0])
+						g_cow.DumpDirtyHeatmap(hmPath);
 					g_test.phase = TestPhase::Done;
 					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 						std::_Exit(0);
@@ -1091,6 +1230,173 @@ namespace Rollback
 				}
 			}
 			break;
+
+		case TestPhase::FuzzLoop:
+		{
+			if (g_fuzz.inRollback)
+			{
+				// Optional mid-resim chained rollback (tests nested rollbacks before reaching origin!)
+				if (g_fuzz.rbWillChain && g_simFrame == g_fuzz.rbChainTriggerFrame)
+				{
+					g_fuzz.rbWillChain = false;
+					const uint64_t target2 = (g_fuzz.rbOriginFrame > g_fuzz.rbChainTargetDepth)
+						? (g_fuzz.rbOriginFrame - g_fuzz.rbChainTargetDepth)
+						: 0;
+					if (target2 >= g_history.front().simFrame && RestoreToFrame(target2, coreIndex, true))
+					{
+						g_fuzz.chainedRollbacks++;
+						g_resimulating.store(g_simFrame + 1 < g_fuzz.rbOriginFrame, std::memory_order_relaxed);
+						return;
+					}
+				}
+				if (g_simFrame < g_fuzz.rbOriginFrame)
+				{
+					if (g_simFrame + 1 >= g_fuzz.rbOriginFrame)
+						g_resimulating.store(false, std::memory_order_relaxed);
+					return;
+				}
+				// Reached rbOriginFrame (rendered normally): finish rollback & verify bit-exactness!
+				const double ms = static_cast<double>(NowNs() - g_fuzz.rbStartNs) / 1e6;
+				if (g_fuzz.rbDepth < 16)
+					g_fuzz.depthResimMs[g_fuzz.rbDepth].push_back(ms);
+				g_resimulating.store(false, std::memory_order_relaxed);
+				g_fuzz.inRollback = false;
+				g_fuzz.totalRollbacks++;
+				if (g_fuzz.rbDepth < 16)
+					g_fuzz.depthCounts[g_fuzz.rbDepth]++;
+
+				if (g_fuzz.verify)
+				{
+					const uint64_t newRam = g_cow.HashResidentRam();
+					const uint64_t newInc = g_cow.GetRamXorHash();
+					const uint64_t newThr = coreinit::Rollback_HashThreads();
+					const uint64_t newVcyc = g_virtualCycles.load(std::memory_order_relaxed);
+					const bool incOk = (newInc == newRam);
+					const bool allOk = (newRam == g_fuzz.refRamHash) && (newThr == g_fuzz.refThrHash) &&
+					                   (newVcyc == g_fuzz.refVcyc) && incOk;
+					if (!incOk)
+						g_fuzz.incHashMismatches++;
+					if (allOk)
+					{
+						g_fuzz.verifyPassed++;
+					}
+					else
+					{
+						g_fuzz.verifyFailed++;
+						cemuLog_log(LogType::Force,
+							"[RollbackFuzz] MISMATCH at frame={} depth={}: ram=0x{:016x} (ref=0x{:016x}) inc=0x{:016x} thr=0x{:016x} (ref=0x{:016x}) vcyc={} (ref={})",
+							g_simFrame, g_fuzz.rbDepth, newRam, g_fuzz.refRamHash, newInc, newThr, g_fuzz.refThrHash, newVcyc, g_fuzz.refVcyc);
+						if (newRam != g_fuzz.refRamHash && !g_fuzz.refPages.empty())
+							g_cow.LogRamDiff(g_fuzz.refPages);
+					}
+					g_fuzz.refPages.clear();
+				}
+			}
+
+			// Optional deterministic checkpoints (for comparing baseline vs excluded-range runs)
+			for (uint64_t ck : g_fuzz.checkpoints)
+			{
+				if (g_simFrame == ck)
+				{
+					const uint64_t rh = g_cow.HashResidentRam();
+					const uint64_t ih = g_cow.GetRamXorHash();
+					const uint64_t th = coreinit::Rollback_HashThreads();
+					cemuLog_log(LogType::Force,
+						"[RollbackCheckpoint] frame={} ramHash=0x{:016x} incHash=0x{:016x} ({}) thrHash=0x{:016x} vcyc={} hot={}",
+						g_simFrame, rh, ih, rh == ih ? "EXACT" : "DIFF", th,
+						g_virtualCycles.load(std::memory_order_relaxed), g_cow.HotPageCount());
+				}
+			}
+
+			if (g_simFrame >= g_fuzz.targetFrames)
+			{
+				double meanDirty = 0, meanBytes = 0, meanFaults = 0;
+				for (size_t p : g_test.dirtyPages) meanDirty += static_cast<double>(p);
+				for (size_t b : g_test.bytesLogged) meanBytes += static_cast<double>(b);
+				for (uint32_t f : g_test.faults) meanFaults += static_cast<double>(f);
+				if (!g_test.dirtyPages.empty()) meanDirty /= g_test.dirtyPages.size();
+				if (!g_test.bytesLogged.empty()) meanBytes /= g_test.bytesLogged.size();
+				if (!g_test.faults.empty()) meanFaults /= g_test.faults.size();
+				const auto& cc = g_cow.GetCounters();
+				cemuLog_log(LogType::Force,
+					"[RollbackFuzz] COMPLETE ({} frames, {} rollbacks [{} chained], verify={}/{}, incErr={} | {} {}T): "
+					"save_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f}) | "
+					"dirtyPg={:.0f} logged={:.1f} KiB/f faults/f={:.2f} hot={} cooled={} | "
+					"restore_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f} clean={}/{}) +jit={}",
+					g_simFrame, g_fuzz.totalRollbacks, g_fuzz.chainedRollbacks,
+					g_fuzz.verifyPassed, g_fuzz.verifyPassed + g_fuzz.verifyFailed, g_fuzz.incHashMismatches,
+					g_cow.ActiveSimdName(), g_cow.ActiveWorkerCount(),
+					Mean(g_test.saveMs), Pct(g_test.saveMs, 0.5), Pct(g_test.saveMs, 0.95),
+					Pct(g_test.saveCowMs, 0.5), Pct(g_test.saveHleMs, 0.5),
+					meanDirty, meanBytes / 1024.0, meanFaults, g_cow.HotPageCount(), cc.pagesCooled,
+					Mean(g_test.restoreMs), Pct(g_test.restoreMs, 0.5), Pct(g_test.restoreMs, 0.95),
+					Pct(g_test.restoreCowMs, 0.5), Pct(g_test.restoreHleMs, 0.5),
+					cc.cleanRestores, cc.restores,
+					PoyoBridge::GetCompiledCount() - g_test.compiledAtStressStart);
+				for (uint32_t d = 1; d <= g_fuzz.maxDepth && d < 16; ++d)
+				{
+					if (g_fuzz.depthCounts[d] > 0)
+					{
+						cemuLog_log(LogType::Force,
+							"[RollbackFuzz]   depth={}f: count={} resim_ms mean={:.2f} p50={:.2f} p95={:.2f} max={:.2f}",
+							d, g_fuzz.depthCounts[d],
+							Mean(g_fuzz.depthResimMs[d]), Pct(g_fuzz.depthResimMs[d], 0.5),
+							Pct(g_fuzz.depthResimMs[d], 0.95), Pct(g_fuzz.depthResimMs[d], 1.0));
+					}
+				}
+				if (const char* hmPath = std::getenv("CEMU_COW_HEATMAP_OUT"); hmPath && hmPath[0])
+					g_cow.DumpDirtyHeatmap(hmPath);
+				g_test.phase = TestPhase::Done;
+				if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
+				{
+					TCL::Rollback_WaitGpuIdle();
+					std::_Exit(g_fuzz.verifyFailed == 0 ? 0 : 2);
+				}
+				return;
+			}
+
+			if (!g_fuzz.noRollback && g_simFrame >= g_fuzz.nextRollbackFrame && g_history.size() > g_fuzz.maxDepth + 1)
+			{
+				const uint32_t depth = 1u + static_cast<uint32_t>(g_fuzz.NextRng() % g_fuzz.maxDepth);
+				const uint64_t target = g_simFrame - depth;
+				const uint64_t stride = 4u + (g_fuzz.NextRng() % 13u); // next rollback in 4..16 frames
+				g_fuzz.nextRollbackFrame = g_simFrame + stride;
+
+				if (g_fuzz.verify)
+				{
+					g_fuzz.refRamHash = g_cow.HashResidentRam();
+					g_fuzz.refIncHash = g_cow.GetRamXorHash();
+					if (g_fuzz.refIncHash != g_fuzz.refRamHash)
+					{
+						g_fuzz.incHashMismatches++;
+						cemuLog_log(LogType::Force, "[RollbackFuzz] PRE-RB INC HASH DIFF at frame={}: ram=0x{:016x} inc=0x{:016x}",
+							g_simFrame, g_fuzz.refRamHash, g_fuzz.refIncHash);
+					}
+					g_fuzz.refThrHash = coreinit::Rollback_HashThreads();
+					g_fuzz.refVcyc = g_virtualCycles.load(std::memory_order_relaxed);
+					// Capture touched pages only on first few or if we ever see a mismatch (kept lightweight)
+					if (g_fuzz.verifyFailed > 0 || g_fuzz.totalRollbacks < 3)
+						g_cow.CaptureTouchedPages(g_history.front().cowSnapId, g_fuzz.refPages);
+				}
+
+				g_fuzz.rbOriginFrame = g_simFrame;
+				g_fuzz.rbDepth = depth;
+				g_fuzz.rbWillChain = (depth >= 3) && ((g_fuzz.NextRng() % 100u) < g_fuzz.chainPct);
+				if (g_fuzz.rbWillChain)
+				{
+					const uint32_t adv = 1u + static_cast<uint32_t>(g_fuzz.NextRng() % (depth - 1u));
+					g_fuzz.rbChainTriggerFrame = target + adv;
+					g_fuzz.rbChainTargetDepth = 1u + static_cast<uint32_t>(g_fuzz.NextRng() % g_fuzz.maxDepth);
+				}
+				g_fuzz.rbStartNs = NowNs();
+				if (RestoreToFrame(target, coreIndex, true))
+				{
+					g_fuzz.inRollback = true;
+					g_resimulating.store(g_simFrame + 1 < g_fuzz.rbOriginFrame, std::memory_order_relaxed);
+				}
+			}
+			break;
+		}
 
 		default:
 			break;
