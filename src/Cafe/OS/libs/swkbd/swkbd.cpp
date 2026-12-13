@@ -220,6 +220,15 @@ uint32 SwkbdAppearInputForm(const swkbdAppearArg_t* appearArg)
 		swkbdInternalState->formStringBuffer[0] = '\0';
 		swkbdInternalState->formStringLength = 0;
 	}
+	if (const char* autoText = std::getenv("CEMU_SWKBD_AUTO_TEXT"); autoText && autoText[0])
+	{
+		sint32 len = 0;
+		for (; autoText[len] != '\0' && len < swkbdInternalState->maxTextLength; ++len)
+			swkbdInternalState->formStringBuffer[len] = static_cast<wchar_t>(static_cast<unsigned char>(autoText[len]));
+		swkbdInternalState->formStringBuffer[len] = '\0';
+		swkbdInternalState->formStringLength = len;
+		swkbdInternalState->decideButtonWasPressed = true;
+	}
 	return 1;
 }
 

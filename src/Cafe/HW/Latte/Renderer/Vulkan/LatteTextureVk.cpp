@@ -23,9 +23,10 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	}
 	effectiveBaseDepth = std::max(1, effectiveBaseDepth);
 
+	const uint32 clampedMipLevels = std::clamp<uint32>(mipLevels, 1u, static_cast<uint32>(std::max<sint32>(1, maxPossibleMipLevels)));
 	imageInfo.extent.width = effectiveBaseWidth;
 	imageInfo.extent.height = effectiveBaseHeight;
-	imageInfo.mipLevels = mipLevels;
+	imageInfo.mipLevels = clampedMipLevels;
 	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -110,7 +111,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	vkObjTex->m_format = imageInfo.format;
 
 	// init layout array
-	m_layoutsMips = std::max(mipLevels, 1u); // todo - use effective mip count
+	m_layoutsMips = clampedMipLevels;
 	m_layoutsDepth = std::max(depth, 1u);
 	if (Is3DTexture())
 		m_layouts.resize(m_layoutsMips, VK_IMAGE_LAYOUT_UNDEFINED); // one per mip

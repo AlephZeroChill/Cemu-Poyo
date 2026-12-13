@@ -104,8 +104,11 @@ VKRObjectTextureView* LatteTextureViewVk::CreateView(VkComponentSwizzle r, VkCom
 	viewInfo.subresourceRange.aspectMask = GetBaseImage()->GetImageAspect();
 	if (viewInfo.subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)
 		viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT; // make sure stencil is never set, we only support sampling depth for now
-	viewInfo.subresourceRange.baseMipLevel = firstMip;
-	viewInfo.subresourceRange.levelCount = this->numMip;
+	const uint32 maxVkMips = static_cast<uint32>(std::max<sint32>(1, std::min<sint32>(baseTexture->mipLevels, baseTexture->maxPossibleMipLevels)));
+	const uint32 clampedFirstMip = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, firstMip)), maxVkMips - 1u);
+	const uint32 clampedNumMip = std::clamp<uint32>(static_cast<uint32>(std::max<sint32>(1, this->numMip)), 1u, maxVkMips - clampedFirstMip);
+	viewInfo.subresourceRange.baseMipLevel = clampedFirstMip;
+	viewInfo.subresourceRange.levelCount = clampedNumMip;
 	if (viewInfo.viewType == VK_IMAGE_VIEW_TYPE_3D && baseTexture->Is3DTexture())
 	{
 		cemu_assert_debug(firstMip == 0);

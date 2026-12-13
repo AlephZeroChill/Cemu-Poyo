@@ -1,6 +1,7 @@
 #pragma once
 #include <IOSU/iosu_ipc_common.h>
 #include "fsa_types.h"
+#include <memory>
 
 namespace iosu
 {
@@ -210,6 +211,10 @@ namespace iosu
 			uint32 ukn0934;
 		};
 		static_assert(sizeof(FSAShimBuffer) == 0x938); // exact size of this is not known
+
+		struct RollbackSnapshot;
+		std::shared_ptr<RollbackSnapshot> Rollback_CaptureState();
+		void Rollback_RestoreState(const std::shared_ptr<RollbackSnapshot>& snap);
 
 		void Initialize();
 		void Shutdown();

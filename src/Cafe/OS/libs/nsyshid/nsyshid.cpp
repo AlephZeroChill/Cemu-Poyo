@@ -379,18 +379,35 @@ namespace nsyshid
 			       device->m_productId == GameCubeAdapterDevice::kProductId &&
 			       dynamic_cast<GameCubeAdapterDevice*>(device.get()) != nullptr;
 		}
+		uint32 GetDescriptorActualLength(uint8 descType, const uint8* output, uint32 outputMaxLength)
+		{
+			if (!output || outputMaxLength == 0)
+				return 0;
+			if (descType == 0x02 && outputMaxLength >= 4)
+			{
+				const uint32 totalLen = static_cast<uint32>(*reinterpret_cast<const uint16be*>(output + 2));
+				if (totalLen > 0 && totalLen < outputMaxLength)
+					return totalLen;
+			}
+			else if (descType == 0x01 && output[0] > 0 && output[0] < outputMaxLength)
+			{
+				return output[0];
+			}
+			return outputMaxLength;
+		}
 	} // namespace
 
 	void _hidGetDescriptorAsync(std::shared_ptr<Device> device, uint8 descType, uint8 descIndex, uint16 lang, uint8* output, uint32 outputMaxLength, MPTR callbackFuncMPTR, MPTR callbackParamMPTR)
 	{
 		if (device->GetDescriptor(descType, descIndex, lang, output, outputMaxLength))
 		{
+			const uint32 actualLen = GetDescriptorActualLength(descType, output, outputMaxLength);
 			DoHIDTransferCallback(callbackFuncMPTR,
 								  callbackParamMPTR,
 								  device->m_hid->handle,
 								  0,
-								  0,
-								  0);
+								  memory_getVirtualOffsetFromPointer(output),
+								  static_cast<sint32>(actualLen));
 		}
 		else
 		{
@@ -429,11 +446,13 @@ namespace nsyshid
 		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
 		{
 			const bool ok = device->GetDescriptor(descType, descIndex, lang, output, outputMaxLength);
+			const uint32 actualLen = ok ? GetDescriptorActualLength(descType, output, outputMaxLength) : 0;
 			if (cbFuncMPTR == MPTR_NULL)
-				returnCode = ok ? static_cast<sint32>(outputMaxLength) : -1;
+				returnCode = ok ? static_cast<sint32>(actualLen) : -1;
 			else
 			{
-				DoHIDTransferCallback(cbFuncMPTR, cbParamMPTR, device->m_hid->handle, ok ? 0u : static_cast<uint32>(-1), 0, 0);
+				DoHIDTransferCallback(cbFuncMPTR, cbParamMPTR, device->m_hid->handle, ok ? 0u : static_cast<uint32>(-1),
+					ok ? memory_getVirtualOffsetFromPointer(output) : 0, static_cast<sint32>(actualLen));
 				returnCode = 0;
 			}
 			osLib_returnFromFunction(hCPU, returnCode);
@@ -445,7 +464,7 @@ namespace nsyshid
 			returnCode = -1;
 			if (device->GetDescriptor(descType, descIndex, lang, output, outputMaxLength))
 			{
-				returnCode = outputMaxLength;
+				returnCode = static_cast<sint32>(GetDescriptorActualLength(descType, output, outputMaxLength));
 			}
 		}
 		else

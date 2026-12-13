@@ -2461,16 +2461,26 @@ namespace Rollback
 				long n = ::ioctl(t.pagemapFd, PAGEMAP_SCAN, &arg);
 				if (n < 0)
 					break;
+				// Note: Linux PAGEMAP_SCAN can report walk_end < regions[n-1].end on a partial
+				// trailing PMD boundary; advance cur by max(walk_end, regions[n-1].end) and clamp
+				// each region to [cur, end) so no page is ever hashed twice (which cancels in XOR!).
+				uint64_t nextCur = arg.walk_end;
 				for (long i = 0; i < n; ++i)
 				{
-					const uint32_t firstPg = static_cast<uint32_t>((regions[i].start - baseAddr) >> 12);
-					const uint32_t numPg = static_cast<uint32_t>((regions[i].end - regions[i].start) >> 12);
+					const uint64_t rStart = std::max<uint64_t>(regions[i].start, cur);
+					const uint64_t rEnd = std::min<uint64_t>(regions[i].end, end);
+					if (rEnd <= rStart)
+						continue;
+					const uint32_t firstPg = static_cast<uint32_t>((rStart - baseAddr) >> 12);
+					const uint32_t numPg = static_cast<uint32_t>((rEnd - rStart) >> 12);
 					present.push_back(PresentSpan{firstPg, numPg});
 					totalPages += numPg;
+					if (rEnd > nextCur)
+						nextCur = rEnd;
 				}
-				if (arg.walk_end <= cur)
+				if (nextCur <= cur)
 					break;
-				cur = arg.walk_end;
+				cur = nextCur;
 			}
 		}
 #elif defined(__APPLE__)

@@ -536,14 +536,50 @@ namespace nsyshid
 		return WriteResult::Success;
 	}
 
-	bool GameCubeAdapterDevice::GetDescriptor(uint8 /*descType*/,
+	bool GameCubeAdapterDevice::GetDescriptor(uint8 descType,
 	                                          uint8 /*descIndex*/,
 	                                          uint16 /*lang*/,
 	                                          uint8* output,
 	                                          uint32 outputMaxLength)
 	{
-		if (output && outputMaxLength > 0)
+		if (!output || outputMaxLength == 0)
+			return false;
+		if (descType != 0x02)
+		{
 			std::memset(output, 0, outputMaxLength);
+			return false;
+		}
+		// Standard WUP-028 0x29-byte USB Configuration Descriptor (bLength > 0 so HID scanners never loop).
+		uint8 desc[0x29]{};
+		uint8* p = desc;
+		// Configuration descriptor (9 bytes)
+		p[0] = 9; p[1] = 0x02;
+		*reinterpret_cast<uint16be*>(p + 2) = 0x0029;
+		p[4] = 1; p[5] = 1; p[6] = 0; p[7] = 0x80; p[8] = 0xFA;
+		p += 9;
+		// Interface descriptor (9 bytes)
+		p[0] = 9; p[1] = 0x04; p[2] = 0; p[3] = 0; p[4] = 2; p[5] = 3; p[6] = 0; p[7] = 0; p[8] = 0;
+		p += 9;
+		// HID descriptor (9 bytes)
+		p[0] = 9; p[1] = 0x21;
+		*reinterpret_cast<uint16be*>(p + 2) = 0x0111;
+		p[4] = 0x00; p[5] = 0x01; p[6] = 0x22;
+		*reinterpret_cast<uint16be*>(p + 7) = 0x0025;
+		p += 9;
+		// Endpoint 0x81 IN (7 bytes, 37-byte interrupt)
+		p[0] = 7; p[1] = 0x05; p[2] = 0x81; p[3] = 0x03;
+		*reinterpret_cast<uint16be*>(p + 4) = static_cast<uint16>(GameCube::kAdapterInputPayloadSize);
+		p[6] = 0x01;
+		p += 7;
+		// Endpoint 0x02 OUT (7 bytes, 5-byte interrupt)
+		p[0] = 7; p[1] = 0x05; p[2] = 0x02; p[3] = 0x03;
+		*reinterpret_cast<uint16be*>(p + 4) = static_cast<uint16>(GameCube::kAdapterRumblePayloadSize);
+		p[6] = 0x01;
+
+		const uint32 copyLen = std::min<uint32>(outputMaxLength, sizeof(desc));
+		std::memcpy(output, desc, copyLen);
+		if (outputMaxLength > copyLen)
+			std::memset(output + copyLen, 0, outputMaxLength - copyLen);
 		return true;
 	}
 

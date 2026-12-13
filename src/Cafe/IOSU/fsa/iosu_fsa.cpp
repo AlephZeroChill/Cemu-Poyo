@@ -7,6 +7,9 @@
 
 #include "Cafe/OS/libs/coreinit/coreinit_FS.h"	 // get rid of this dependency, requires reworking some of the IPC stuff. See locations where we use coreinit::FSCmdBlockBody_t
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h" // also remove this dependency
+#include "Cafe/Rollback/Rollback.h"
+#include <mutex>
+#include <vector>
 
 using namespace iosu::kernel;
 
@@ -37,6 +40,7 @@ namespace iosu
 		};
 
 		std::array<FSAClient, 624> sFSAClientArray;
+		std::mutex s_fsaRollbackMutex;
 
 		IOS_ERROR FSAAllocateClient(sint32& indexOut)
 		{
@@ -169,15 +173,17 @@ namespace iosu
 		}
 
 		class _FSAHandleTable {
+		public:
 			struct _FSAHandleResource
 			{
 				bool isAllocated{false};
-				FSCVirtualFile* fscFile;
-				uint16 handleCheckValue;
+				FSCVirtualFile* fscFile{nullptr};
+				uint16 handleCheckValue{0};
+				std::string translatedPath;
+				FSC_ACCESS_FLAG accessFlags{FSC_ACCESS_FLAG::NONE};
 			};
 
-		public:
-			FSA_RESULT AllocateHandle(FSResHandle& handleOut, FSCVirtualFile* fscFile)
+			FSA_RESULT AllocateHandle(FSResHandle& handleOut, FSCVirtualFile* fscFile, std::string translatedPath = {}, FSC_ACCESS_FLAG accessFlags = FSC_ACCESS_FLAG::NONE)
 			{
 				for (size_t i = 0; i < m_handleTable.size(); i++)
 				{
@@ -188,6 +194,8 @@ namespace iosu
 					m_currentCounter++;
 					it.handleCheckValue = checkValue;
 					it.fscFile = fscFile;
+					it.translatedPath = std::move(translatedPath);
+					it.accessFlags = accessFlags;
 					it.isAllocated = true;
 					uint32 handleVal = ((uint32)i << 16) | (uint32)checkValue;
 					handleOut = (FSResHandle)handleVal;
@@ -209,6 +217,8 @@ namespace iosu
 				if (it.handleCheckValue != checkValue)
 					return FSA_RESULT::INVALID_FILE_HANDLE;
 				it.fscFile = nullptr;
+				it.translatedPath.clear();
+				it.accessFlags = FSC_ACCESS_FLAG::NONE;
 				it.isAllocated = false;
 				return FSA_RESULT::OK;
 			}
@@ -227,7 +237,6 @@ namespace iosu
 				return it.fscFile;
 			}
 
-		private:
 			uint32 m_currentCounter = 1;
 			std::array<_FSAHandleResource, 0x3C0> m_handleTable;
 		};
@@ -280,7 +289,8 @@ namespace iosu
 
 			accessModifier |= FSC_ACCESS_FLAG::OPEN_DIR | FSC_ACCESS_FLAG::OPEN_FILE;
 			sint32 fscStatus;
-			FSCVirtualFile* fscFile = __FSAOpenNode(client, path, accessModifier, fscStatus);
+			std::string translatedPath = __FSATranslatePath(client, path);
+			FSCVirtualFile* fscFile = fsc_open(translatedPath.c_str(), accessModifier, &fscStatus);
 			if (!fscFile)
 				return FSA_RESULT::NOT_FOUND;
 			if (fscFile->fscGetType() != FSC_TYPE_FILE)
@@ -291,7 +301,7 @@ namespace iosu
 			if (isAppend)
 				fsc_setFileSeek(fscFile, fsc_getFileSize(fscFile));
 			FSResHandle fsFileHandle;
-			FSA_RESULT r = sFileHandleTable.AllocateHandle(fsFileHandle, fscFile);
+			FSA_RESULT r = sFileHandleTable.AllocateHandle(fsFileHandle, fscFile, std::move(translatedPath), accessModifier);
 			if (r != FSA_RESULT::OK)
 			{
 				cemuLog_log(LogType::Force, "Exceeded maximum number of FSA file handles");
@@ -307,7 +317,9 @@ namespace iosu
 		{
 			*dirHandle = FS_INVALID_HANDLE_VALUE;
 			sint32 fscStatus;
-			FSCVirtualFile* fscFile = __FSAOpenNode(client, path, FSC_ACCESS_FLAG::OPEN_DIR | FSC_ACCESS_FLAG::OPEN_FILE, fscStatus);
+			const FSC_ACCESS_FLAG accessFlags = FSC_ACCESS_FLAG::OPEN_DIR | FSC_ACCESS_FLAG::OPEN_FILE;
+			std::string translatedPath = __FSATranslatePath(client, path);
+			FSCVirtualFile* fscFile = fsc_open(translatedPath.c_str(), accessFlags, &fscStatus);
 			if (!fscFile)
 				return FSA_RESULT::NOT_FOUND;
 			if (fscFile->fscGetType() != FSC_TYPE_DIRECTORY)
@@ -316,7 +328,7 @@ namespace iosu
 				return FSA_RESULT::NOT_DIR;
 			}
 			FSResHandle fsDirHandle;
-			FSA_RESULT r = sDirHandleTable.AllocateHandle(fsDirHandle, fscFile);
+			FSA_RESULT r = sDirHandleTable.AllocateHandle(fsDirHandle, fscFile, std::move(translatedPath), accessFlags);
 			if (r != FSA_RESULT::OK)
 			{
 				delete fscFile;
@@ -468,6 +480,8 @@ namespace iosu
 			// update file position if flag is set
 			if ((flags & FSA_CMD_FLAG_SET_POS) != 0)
 				fsc_setFileSeek(fscFile, filePos);
+			// Ensure guest destination pages are writable before host file read syscalls (avoids EFAULT under CoW).
+			Rollback::EnsureWritable(destPtr.GetPtr(), bytesToRead);
 			// todo: File permissions
 			uint32 bytesSuccessfullyRead = fsc_readFile(fscFile, destPtr, bytesToRead);
 			if (transferElementSize == 0)
@@ -842,6 +856,7 @@ namespace iosu
 					return; // shutdown signaled
 				IPCCommandBody* cmd = MEMPTR<IPCCommandBody>(msg).GetPtr();
 				uint32 clientHandle = (uint32)cmd->devHandle;
+				std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
 				if (cmd->cmdId == IPCCommandId::IOS_OPEN)
 				{
 					sint32 clientIndex = 0;
@@ -882,6 +897,142 @@ namespace iosu
 					cemuLog_log(LogType::Force, "/dev/fsa: Unsupported IPC cmdId");
 					cemu_assert_suspicious();
 					IOS_ResourceReply(cmd, IOS_ERROR_INVALID);
+				}
+			}
+		}
+
+		struct RollbackSnapshot
+		{
+			struct SavedHandle
+			{
+				uint16 index{0};
+				uint16 checkValue{0};
+				std::string translatedPath;
+				FSC_ACCESS_FLAG accessFlags{FSC_ACCESS_FLAG::NONE};
+				uint64 seekPos{0};
+			};
+			struct SavedClient
+			{
+				uint16 index{0};
+				std::string workingDirectory;
+			};
+
+			uint32 fileCounter{1};
+			uint32 dirCounter{1};
+			std::vector<SavedHandle> openFiles;
+			std::vector<SavedHandle> openDirs;
+			std::vector<SavedClient> clients;
+		};
+
+		std::shared_ptr<RollbackSnapshot> Rollback_CaptureState()
+		{
+			std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
+			auto snap = std::make_shared<RollbackSnapshot>();
+			snap->fileCounter = sFileHandleTable.m_currentCounter;
+			snap->dirCounter = sDirHandleTable.m_currentCounter;
+			for (size_t i = 0; i < sFileHandleTable.m_handleTable.size(); ++i)
+			{
+				const auto& it = sFileHandleTable.m_handleTable[i];
+				if (!it.isAllocated || !it.fscFile)
+					continue;
+				snap->openFiles.push_back(RollbackSnapshot::SavedHandle{
+					static_cast<uint16>(i), it.handleCheckValue, it.translatedPath, it.accessFlags, it.fscFile->fscGetSeek()});
+			}
+			for (size_t i = 0; i < sDirHandleTable.m_handleTable.size(); ++i)
+			{
+				const auto& it = sDirHandleTable.m_handleTable[i];
+				if (!it.isAllocated || !it.fscFile)
+					continue;
+				snap->openDirs.push_back(RollbackSnapshot::SavedHandle{
+					static_cast<uint16>(i), it.handleCheckValue, it.translatedPath, it.accessFlags, 0});
+			}
+			for (size_t i = 0; i < sFSAClientArray.size(); ++i)
+			{
+				if (sFSAClientArray[i].isAllocated)
+					snap->clients.push_back(RollbackSnapshot::SavedClient{static_cast<uint16>(i), sFSAClientArray[i].workingDirectory});
+			}
+			return snap;
+		}
+
+		void Rollback_RestoreState(const std::shared_ptr<RollbackSnapshot>& snap)
+		{
+			if (!snap)
+				return;
+			std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
+			auto restoreTable = [](_FSAHandleTable& table, uint32 savedCounter, const std::vector<RollbackSnapshot::SavedHandle>& savedHandles, bool isFile) {
+				table.m_currentCounter = savedCounter;
+				std::array<const RollbackSnapshot::SavedHandle*, 0x3C0> desired{};
+				for (const auto& sh : savedHandles)
+				{
+					if (sh.index < desired.size())
+						desired[sh.index] = &sh;
+				}
+				for (size_t i = 0; i < table.m_handleTable.size(); ++i)
+				{
+					auto& it = table.m_handleTable[i];
+					const auto* sh = desired[i];
+					if (!sh)
+					{
+						if (it.isAllocated)
+						{
+							if (it.fscFile)
+								fsc_close(it.fscFile);
+							it.fscFile = nullptr;
+							it.translatedPath.clear();
+							it.accessFlags = FSC_ACCESS_FLAG::NONE;
+							it.isAllocated = false;
+						}
+						continue;
+					}
+					if (it.isAllocated && it.fscFile &&
+						it.handleCheckValue == sh->checkValue &&
+						it.translatedPath == sh->translatedPath &&
+						it.accessFlags == sh->accessFlags)
+					{
+						if (isFile)
+							it.fscFile->fscSetSeek(sh->seekPos);
+						continue;
+					}
+					if (it.isAllocated && it.fscFile)
+						fsc_close(it.fscFile);
+					it.fscFile = nullptr;
+					it.isAllocated = false;
+					if (!sh->translatedPath.empty())
+					{
+						sint32 fscStatus = 0;
+						FSCVirtualFile* reopened = fsc_open(sh->translatedPath.c_str(), sh->accessFlags, &fscStatus);
+						if (reopened)
+						{
+							if (isFile)
+								reopened->fscSetSeek(sh->seekPos);
+							it.fscFile = reopened;
+							it.handleCheckValue = sh->checkValue;
+							it.translatedPath = sh->translatedPath;
+							it.accessFlags = sh->accessFlags;
+							it.isAllocated = true;
+						}
+					}
+				}
+			};
+			restoreTable(sFileHandleTable, snap->fileCounter, snap->openFiles, true);
+			restoreTable(sDirHandleTable, snap->dirCounter, snap->openDirs, false);
+
+			std::array<const RollbackSnapshot::SavedClient*, 624> desiredClients{};
+			for (const auto& sc : snap->clients)
+			{
+				if (sc.index < desiredClients.size())
+					desiredClients[sc.index] = &sc;
+			}
+			for (size_t i = 0; i < sFSAClientArray.size(); ++i)
+			{
+				if (desiredClients[i])
+				{
+					sFSAClientArray[i].isAllocated = true;
+					sFSAClientArray[i].workingDirectory = desiredClients[i]->workingDirectory;
+				}
+				else
+				{
+					sFSAClientArray[i].ReleaseAndCleanup();
 				}
 			}
 		}

@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/IOSU/fsa/iosu_fsa.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
@@ -77,6 +78,7 @@ namespace Rollback
 			std::vector<uint8_t> hpadBlob;
 			std::vector<uint8_t> latteTimingBlob;
 			std::shared_ptr<H264::RollbackSnapshot> h264Snap;
+			std::shared_ptr<iosu::fsa::RollbackSnapshot> fsaSnap;
 		};
 
 		std::vector<WritableSpan> CollectWritableSpans()
@@ -149,25 +151,25 @@ namespace Rollback
 					id == MMU_MEM_AREA_ID::CODE_CAVE ||
 					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 					continue;
-				uint32_t cur = r->getBase();
-				const uint32_t end = cur + r->getSize();
+				uint64_t cur = r->getBase();
+				const uint64_t end = cur + static_cast<uint64_t>(r->getSize());
 				if (logMmu)
 				{
-					cemuLog_log(LogType::Force, "[RollbackMMU] area={} [0x{:08x}, 0x{:08x}) ({} KiB)",
-						static_cast<int>(id), cur, end, r->getSize() / 1024u);
+					cemuLog_log(LogType::Force, "[RollbackMMU] area={} [0x{:08x}, 0x{:09x}) ({} KiB)",
+						static_cast<int>(id), static_cast<uint32_t>(cur), end, r->getSize() / 1024u);
 				}
 				for (const auto& ex : mergedExcl)
 				{
-					if (ex.second <= cur)
+					if (static_cast<uint64_t>(ex.second) <= cur)
 						continue;
-					if (ex.first >= end)
+					if (static_cast<uint64_t>(ex.first) >= end)
 						break;
-					if (ex.first > cur)
-						spans.push_back({cur, ex.first - cur});
-					cur = std::max(cur, ex.second);
+					if (static_cast<uint64_t>(ex.first) > cur)
+						spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(static_cast<uint64_t>(ex.first) - cur)});
+					cur = std::max<uint64_t>(cur, ex.second);
 				}
 				if (cur < end)
-					spans.push_back({cur, end - cur});
+					spans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(end - cur)});
 			}
 			return spans;
 		}
@@ -203,6 +205,7 @@ namespace Rollback
 		{
 			s.threadsSnap.reset();
 			s.h264Snap.reset();
+			s.fsaSnap.reset();
 			g_freeSnapshots.push_back(std::move(s));
 		}
 
@@ -420,6 +423,7 @@ namespace Rollback
 			nn::hpad::Rollback_CaptureState(snap.hpadBlob);
 			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
 			snap.h264Snap = H264::Rollback_CaptureState();
+			snap.fsaSnap = iosu::fsa::Rollback_CaptureState();
 		}
 
 		void RestoreHleBlobs(const FrameSnapshot& snap)
@@ -435,6 +439,7 @@ namespace Rollback
 			nn::hpad::Rollback_RestoreState(snap.hpadBlob);
 			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
 			H264::Rollback_RestoreState(snap.h264Snap);
+			iosu::fsa::Rollback_RestoreState(snap.fsaSnap);
 		}
 
 		bool OverlapHleEnabled()
@@ -759,6 +764,51 @@ namespace Rollback
 				out.buttons = 0x4000u | 0x2000u; // B + X
 			}
 			return true;
+		}
+		if (g_test.phase == TestPhase::StressLoop || g_test.phase == TestPhase::FuzzLoop)
+		{
+			static const bool fuzzVpad = [] {
+				const char* v = std::getenv("CEMU_ROLLBACK_FUZZ_VPAD");
+				return v && v[0] && v[0] != '0';
+			}();
+			if (fuzzVpad)
+			{
+				// Deterministic g_simFrame-indexed fighting inputs (movement, attacks, jump, block, burst).
+				out = PadInput{};
+				const uint64_t f = g_simFrame;
+				const uint64_t cycle = f % 90;
+				const uint64_t macro = (f / 90) % 4;
+				const bool goRight = (macro == 0 || macro == 2);
+				const uint32_t dirBtn = goRight ? 0x0400u : 0x0800u; // RIGHT / LEFT
+				out.lx = goRight ? 0.9f : -0.9f;
+				if (cycle < 18)
+				{
+					out.buttons = dirBtn | ((cycle % 6 < 3) ? 0x1000u : 0u); // walk + Y
+				}
+				else if (cycle < 34)
+				{
+					out.buttons = dirBtn | ((cycle < 22) ? 0x2000u : 0x8000u); // X -> A special
+				}
+				else if (cycle < 46)
+				{
+					out.buttons = (cycle < 40) ? 0x4000u : 0x2000u; // B jump -> X aerial
+					out.ly = 0.8f;
+				}
+				else if (cycle < 60)
+				{
+					out.buttons = 0x0010u; // R block
+					out.lx = 0.0f;
+				}
+				else if (cycle < 74)
+				{
+					out.buttons = (macro == 3 && cycle < 66) ? 0x0030u : ((cycle % 8 < 4) ? 0xA000u : 0x5000u); // L+R burst / X+A counter / Y+B grab
+				}
+				else
+				{
+					out.buttons = (cycle < 80) ? 0x0020u : (dirBtn | 0x8000u); // L support -> A
+				}
+				return true;
+			}
 		}
 		return false;
 	}
