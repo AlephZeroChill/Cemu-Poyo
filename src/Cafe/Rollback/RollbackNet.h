@@ -23,6 +23,7 @@ namespace Rollback
 		int32_t saveFrame = 0;
 		uint32_t* checksumOut = nullptr;
 		PadInput inputs[2]{};
+		GameCube::PadStatus gcInputs[2]{};
 	};
 
 	struct NetStats
@@ -48,6 +49,7 @@ namespace Rollback
 		bool IsConfigured() const { return m_configured; }
 		bool IsConnected() const { return m_connected; }
 		bool SubframeEnabled() const { return m_subframeEnabled; }
+		bool IsGCMode() const { return m_gcMode; }
 		int LocalPlayer() const { return m_localPlayer; }
 		int InputDelay() const { return m_inputDelay; }
 		int MaxRollback() const { return m_maxRollback; }
@@ -92,21 +94,28 @@ namespace Rollback
 			int16_t ly = 0;
 			int16_t rx = 0;
 			int16_t ry = 0;
+			uint8_t tl = 0;
+			uint8_t tr = 0;
 			bool operator==(const WireInput& o) const
 			{
-				return buttons == o.buttons && lx == o.lx && ly == o.ly && rx == o.rx && ry == o.ry;
+				return buttons == o.buttons && lx == o.lx && ly == o.ly &&
+				       rx == o.rx && ry == o.ry && tl == o.tl && tr == o.tr;
 			}
 			bool operator!=(const WireInput& o) const { return !(*this == o); }
 		};
 #pragma pack(pop)
-		static_assert(sizeof(WireInput) == 12);
+		static_assert(sizeof(WireInput) == 14);
 
-		static WireInput PackInput(const PadInput& p);
-		static PadInput UnpackInput(const WireInput& w);
-		static bool MeaningfulChange(const WireInput& prev, const WireInput& next);
+		WireInput PackInput(const PadInput& p) const;
+		PadInput UnpackInput(const WireInput& w) const;
+		static GameCube::PadStatus WireToGCPad(const WireInput& w);
+		static WireInput GCPadToWire(const GameCube::PadStatus& gc);
+		static bool MeaningfulChange(const WireInput& prev, const WireInput& next, bool gcMode);
 		static unsigned int SuggestionWorseCost(const unsigned char* prevBytes,
 		                                        const unsigned char* suggBytes,
 		                                        const unsigned char* realBytes);
+		static void OnHardwareGCReport(uint32_t adapterIdx, uint32_t port,
+		                               const GameCube::PadStatus& status, GameCube::Clock::time_point t);
 
 		void SendRawPacket(const void* data, size_t len);
 		void SendSubframeSuggestion(int32_t frame, const WireInput& input);
@@ -124,6 +133,10 @@ namespace Rollback
 		bool m_configured = false;
 		bool m_connected = false;
 		bool m_subframeEnabled = true;
+		bool m_gcMode = false;
+		uint32_t m_gcLocalPort = 0;
+		uint64_t m_lastHwSuggestNs = 0;
+		int32_t m_hwCrossFrame = -1;
 		int m_sock = -1;
 		int m_localPlayer = 0;
 		int m_localPort = 7000;

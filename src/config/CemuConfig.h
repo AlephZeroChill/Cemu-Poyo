@@ -534,6 +534,9 @@ struct CemuConfig
 		ConfigValue<bool> emulate_skylander_portal{false};
 		ConfigValue<bool> emulate_infinity_base{false};
 		ConfigValue<bool> emulate_dimensions_toypad{false};
+		ConfigValue<bool> emulate_gamecube_adapter{false};
+		ConfigValue<bool> gamecube_adapter_map_controllers{false};
+		std::array<ConfigValue<bool>, 4> gamecube_adapter_rumble{true, true, true, true};
 	}emulated_usb_devices{};
 
 	static int AudioChannelsToNChannels(AudioChannels kStereo)

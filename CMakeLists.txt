@@ -137,7 +137,7 @@ option(ENABLE_SDL "Enables the SDLController backend" ON)
 option(ENABLE_LIBUSB "Build with libusb support" ON)
 
 if (ENABLE_LIBUSB)
-	add_compile_definitions(HAS_LIBUSB)
+	add_compile_definitions(HAS_LIBUSB HAS_GAMECUBE=1)
 endif()
 
 # audio backends

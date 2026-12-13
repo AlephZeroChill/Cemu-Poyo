@@ -7,6 +7,10 @@
 
 #include "Cafe/OS/libs/nsyshid/nsyshid.h"
 #include "Cafe/OS/libs/nsyshid/Dimensions.h"
+#include "input/InputManager.h"
+#include "input/api/GameCube/GameCubeControllerProvider.h"
+
+#include <wx/timer.h>
 
 #include <wx/arrstr.h>
 #include <wx/button.h>
@@ -43,6 +47,7 @@ EmulatedUSBDeviceFrame::EmulatedUSBDeviceFrame(wxWindow* parent)
 	notebook->AddPage(AddSkylanderPage(notebook), _("Skylanders Portal"));
 	notebook->AddPage(AddInfinityPage(notebook), _("Infinity Base"));
 	notebook->AddPage(AddDimensionsPage(notebook), _("Dimensions Toypad"));
+	notebook->AddPage(AddGameCubeAdapterPage(notebook), _("GameCube Adapter"));
 
 	sizer->Add(notebook, 1, wxEXPAND | wxALL, 2);
 
@@ -51,7 +56,116 @@ EmulatedUSBDeviceFrame::EmulatedUSBDeviceFrame(wxWindow* parent)
 	Centre(wxBOTH);
 }
 
-EmulatedUSBDeviceFrame::~EmulatedUSBDeviceFrame() {}
+EmulatedUSBDeviceFrame::~EmulatedUSBDeviceFrame()
+{
+	if (m_gcStatusTimer)
+		m_gcStatusTimer->Stop();
+}
+
+wxPanel* EmulatedUSBDeviceFrame::AddGameCubeAdapterPage(wxNotebook* notebook)
+{
+	auto* panel = new wxPanel(notebook);
+	auto* panelSizer = new wxBoxSizer(wxVERTICAL);
+	auto* box = new wxStaticBox(panel, wxID_ANY, _("Wii U GameCube Controller Adapter (WUP-028)"));
+	auto* boxSizer = new wxStaticBoxSizer(box, wxVERTICAL);
+
+	m_emulateGCAdapter = new wxCheckBox(box, wxID_ANY, _("Emulate GameCube Controller Adapter (Native Smash 4 GC support)"));
+	m_emulateGCAdapter->SetValue(GetConfig().emulated_usb_devices.emulate_gamecube_adapter);
+	m_emulateGCAdapter->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+		GetConfig().emulated_usb_devices.emulate_gamecube_adapter = m_emulateGCAdapter->IsChecked();
+		GetConfigHandle().Save();
+	});
+	boxSizer->Add(m_emulateGCAdapter, 0, wxEXPAND | wxALL, 4);
+
+	m_gcMapControllers = new wxCheckBox(box, wxID_ANY, _("Map configured Cemu controllers onto empty GameCube ports"));
+	m_gcMapControllers->SetValue(GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers);
+	m_gcMapControllers->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+		GetConfig().emulated_usb_devices.gamecube_adapter_map_controllers = m_gcMapControllers->IsChecked();
+		GetConfigHandle().Save();
+	});
+	boxSizer->Add(m_gcMapControllers, 0, wxEXPAND | wxALL, 4);
+
+	m_gcStatusLabel = new wxStaticText(box, wxID_ANY, _("USB Adapter: Checking..."));
+	boxSizer->Add(m_gcStatusLabel, 0, wxEXPAND | wxALL, 6);
+
+	for (size_t i = 0; i < 4; ++i)
+	{
+		auto* row = new wxBoxSizer(wxHORIZONTAL);
+		m_gcPortLabels[i] = new wxStaticText(box, wxID_ANY, wxString::Format(_("Port %zu: Not connected"), i + 1));
+		m_gcRumbleBoxes[i] = new wxCheckBox(box, wxID_ANY, _("Enable Rumble"));
+		m_gcRumbleBoxes[i]->SetValue(GetConfig().emulated_usb_devices.gamecube_adapter_rumble[i]);
+		m_gcRumbleBoxes[i]->Bind(wxEVT_CHECKBOX, [this, i](wxCommandEvent&) {
+			const bool en = m_gcRumbleBoxes[i]->IsChecked();
+			GetConfig().emulated_usb_devices.gamecube_adapter_rumble[i] = en;
+			GetConfigHandle().Save();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				prov->set_rumble_enabled(0, static_cast<uint32>(i), en);
+			}
+#endif
+		});
+		row->Add(m_gcPortLabels[i], 1, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+		row->Add(m_gcRumbleBoxes[i], 0, wxALIGN_CENTER_VERTICAL | wxALL, 4);
+		boxSizer->Add(row, 0, wxEXPAND | wxLEFT | wxRIGHT, 4);
+	}
+
+	panelSizer->Add(boxSizer, 1, wxEXPAND | wxALL, 4);
+	panel->SetSizerAndFit(panelSizer);
+
+	UpdateGameCubeAdapterStatus();
+	m_gcStatusTimer = new wxTimer(this);
+	Bind(wxEVT_TIMER, [this](wxTimerEvent&) { UpdateGameCubeAdapterStatus(); }, m_gcStatusTimer->GetId());
+	m_gcStatusTimer->Start(500);
+	return panel;
+}
+
+void EmulatedUSBDeviceFrame::UpdateGameCubeAdapterStatus()
+{
+	if (!m_gcStatusLabel)
+		return;
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+	if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+	{
+		auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+		const auto status = prov->get_adapter_status(0);
+		if (status == GameCubeControllerProvider::AdapterStatus::Detected)
+		{
+			const double hz = prov->get_poll_rate(0);
+			const bool slow = prov->is_reading_at_reduced_rate(0);
+			wxString msg = wxString::Format(_("USB Adapter: Detected (%.0f Hz%s%s)"),
+				hz,
+				prov->has_rumble_connected(0) ? ", Rumble Power" : "",
+				slow ? ", REDUCED POLL RATE" : "");
+			m_gcStatusLabel->SetLabel(msg);
+		}
+		else if (status == GameCubeControllerProvider::AdapterStatus::Error)
+		{
+			m_gcStatusLabel->SetLabel(wxString::Format(_("USB Adapter: Error (%s)"), prov->get_adapter_error(0)));
+		}
+		else
+		{
+			m_gcStatusLabel->SetLabel(_("USB Adapter: Not Detected (emulated/mapped ports still available)"));
+		}
+
+		for (size_t i = 0; i < 4; ++i)
+		{
+			if (!m_gcPortLabels[i])
+				continue;
+			const auto pad = prov->peek(0, static_cast<uint32>(i));
+			if (pad.type == GameCube::ControllerType::Wired)
+				m_gcPortLabels[i]->SetLabel(wxString::Format(_("Port %zu: Wired GameCube Controller"), i + 1));
+			else if (pad.type == GameCube::ControllerType::Wireless)
+				m_gcPortLabels[i]->SetLabel(wxString::Format(_("Port %zu: WaveBird (Wireless)"), i + 1));
+			else
+				m_gcPortLabels[i]->SetLabel(wxString::Format(_("Port %zu: Not connected"), i + 1));
+		}
+		return;
+	}
+#endif
+	m_gcStatusLabel->SetLabel(_("USB Adapter: libusb unavailable"));
+}
 
 wxPanel* EmulatedUSBDeviceFrame::AddSkylanderPage(wxNotebook* notebook)
 {

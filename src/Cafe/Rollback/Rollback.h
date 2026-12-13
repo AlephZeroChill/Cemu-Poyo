@@ -1,5 +1,6 @@
 #pragma once
 
+#include "input/api/GameCube/GCPadStatus.h"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -65,8 +66,13 @@ namespace Rollback
 		float ly = 0.0f;
 		float rx = 0.0f;
 		float ry = 0.0f;
+		float triggerL = 0.0f;
+		float triggerR = 0.0f;
+		bool hasRawGC = false;
+		GameCube::PadStatus rawGC{};
 	};
 	bool TryGetRollbackInput(int32_t channel, PadInput& out);
+	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out);
 
 	// ---- Subsystem snapshot hooks (implemented by each subsystem, invoked by Rollback) ----
 	struct ThreadSubsystemSnapshot
@@ -131,6 +137,14 @@ namespace vpad
 
 namespace padscore
 {
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+}
+
+namespace nsyshid
+{
+	uint64_t Rollback_GetSoonestEventCycle();
+	void Rollback_TickDeterministic(uint64_t virtualCycles);
 	void Rollback_CaptureState(std::vector<uint8_t>& out);
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
 }

@@ -7,6 +7,8 @@
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
+#include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
@@ -104,6 +106,8 @@ namespace Rollback
 			std::vector<uint8_t> audioBlob;
 			std::vector<uint8_t> vpadBlob;
 			std::vector<uint8_t> padscoreBlob;
+			std::vector<uint8_t> hidBlob;
+			std::vector<uint8_t> hpadBlob;
 			std::vector<uint8_t> latteTimingBlob;
 			std::shared_ptr<H264::RollbackSnapshot> h264Snap;
 		};
@@ -673,6 +677,16 @@ namespace Rollback
 			PadInput out{};
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
+			if (g_net.IsGCMode())
+			{
+				GameCube::PadStatus gc{};
+				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(0, gc, true))
+				{
+					out.hasRawGC = true;
+					out.rawGC = gc;
+					return out;
+				}
+			}
 			if (const auto controller = InputManager::instance().get_vpad_controller(0))
 			{
 				VPADStatus_t st{};
@@ -712,6 +726,8 @@ namespace Rollback
 			snd_core::Rollback_CaptureState(snap.audioBlob);
 			vpad::Rollback_CaptureState(snap.vpadBlob);
 			padscore::Rollback_CaptureState(snap.padscoreBlob);
+			nsyshid::Rollback_CaptureState(snap.hidBlob);
+			nn::hpad::Rollback_CaptureState(snap.hpadBlob);
 			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
 			snap.h264Snap = H264::Rollback_CaptureState();
 
@@ -771,6 +787,8 @@ namespace Rollback
 			snd_core::Rollback_RestoreState(snap.audioBlob);
 			vpad::Rollback_RestoreState(snap.vpadBlob);
 			padscore::Rollback_RestoreState(snap.padscoreBlob);
+			nsyshid::Rollback_RestoreState(snap.hidBlob);
+			nn::hpad::Rollback_RestoreState(snap.hpadBlob);
 			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
 			H264::Rollback_RestoreState(snap.h264Snap);
 
@@ -862,6 +880,9 @@ namespace Rollback
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
 		uint64_t target = std::min(g_nextVsyncCycle, g_nextAxCycle);
+		const uint64_t hidCycle = nsyshid::Rollback_GetSoonestEventCycle();
+		if (hidCycle < target)
+			target = hidCycle;
 		if (soonestAlarmTimerTick != std::numeric_limits<uint64_t>::max() &&
 			soonestAlarmTimerTick >= ppcCyclesSince2000TimerClock)
 		{
@@ -893,6 +914,7 @@ namespace Rollback
 			g_nextVsyncCycle += kVsyncPeriodCycles;
 			LatteTiming_signalVsync();
 		}
+		nsyshid::Rollback_TickDeterministic(cur);
 		coreinit::alarm_update();
 	}
 
@@ -915,6 +937,8 @@ namespace Rollback
 	{
 		if (g_net.IsConnected() && g_hasActiveNetOp && (channel == 0 || channel == 1))
 		{
+			if (g_net.IsGCMode())
+				return false;
 			out = g_activeNetOp.inputs[channel];
 			return true;
 		}
@@ -943,6 +967,16 @@ namespace Rollback
 				out.ly = 0.9f;
 				out.buttons = 0x4000u | 0x2000u; // B + X
 			}
+			return true;
+		}
+		return false;
+	}
+
+	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out)
+	{
+		if (g_net.IsConnected() && g_net.IsGCMode() && g_hasActiveNetOp && (port == 0 || port == 1))
+		{
+			out = g_activeNetOp.gcInputs[port];
 			return true;
 		}
 		return false;

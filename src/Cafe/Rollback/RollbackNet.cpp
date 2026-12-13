@@ -1,5 +1,7 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "input/InputManager.h"
+#include "input/api/GameCube/GameCubeControllerProvider.h"
 #include <gekkonet.h>
 
 #include <algorithm>
@@ -65,6 +67,46 @@ namespace Rollback
 			return 0;
 		}
 
+		// BrawlOnline/Dolphin GameCube raw 8-bit stick buckets around center 128
+		// (walk/tilt 28, dash 65, smash 80) and trigger light/hard shield lines (45, 140).
+		inline int StickBucketGC(int16_t raw) noexcept
+		{
+			const int d = static_cast<int>(raw) - static_cast<int>(GameCube::kMainStickCenter);
+			if (d <= -80) return -3;
+			if (d <= -65) return -2;
+			if (d <= -28) return -1;
+			if (d >= 80) return 3;
+			if (d >= 65) return 2;
+			if (d >= 28) return 1;
+			return 0;
+		}
+
+		inline int TriggerBucketGC(uint8_t v) noexcept
+		{
+			if (v >= 140) return 2;
+			if (v >= 45) return 1;
+			return 0;
+		}
+
+		// Convert VPAD-style button mask from CEMU_NET_SCRIPT into native WUP-028 GameCube buttons.
+		inline uint16_t VpadMaskToGCButtons(uint32_t vpadMask) noexcept
+		{
+			uint16_t b = 0;
+			if (vpadMask & 0x8000u) b |= GameCube::BTN_A;
+			if (vpadMask & 0x4000u) b |= GameCube::BTN_B;
+			if (vpadMask & 0x2000u) b |= GameCube::BTN_X;
+			if (vpadMask & 0x1000u) b |= GameCube::BTN_Y;
+			if (vpadMask & 0x0800u) b |= GameCube::BTN_LEFT;
+			if (vpadMask & 0x0400u) b |= GameCube::BTN_RIGHT;
+			if (vpadMask & 0x0100u) b |= GameCube::BTN_DOWN;
+			if (vpadMask & 0x0200u) b |= GameCube::BTN_UP;
+			if (vpadMask & 0x0008u) b |= GameCube::BTN_START;
+			if (vpadMask & 0x0010u || vpadMask & 0x0004u) b |= GameCube::BTN_Z; // R or MINUS -> Z
+			if (vpadMask & 0x0040u) b |= GameCube::BTN_R;                       // ZR -> R
+			if (vpadMask & 0x0080u || vpadMask & 0x0020u) b |= GameCube::BTN_L; // ZL or L -> L
+			return b;
+		}
+
 		uint32_t ParseButtons(const char* str)
 		{
 			uint32_t mask = 0;
@@ -95,27 +137,104 @@ namespace Rollback
 		}
 	}
 
-	RollbackNet::WireInput RollbackNet::PackInput(const PadInput& p)
+	RollbackNet::WireInput RollbackNet::GCPadToWire(const GameCube::PadStatus& gc)
 	{
+		WireInput w{};
+		w.buttons = static_cast<uint32_t>(gc.buttons & GameCube::BTN_MASK);
+		w.lx = static_cast<int16_t>(gc.stickX);
+		w.ly = static_cast<int16_t>(gc.stickY);
+		w.rx = static_cast<int16_t>(gc.cStickX);
+		w.ry = static_cast<int16_t>(gc.cStickY);
+		w.tl = gc.triggerL;
+		w.tr = gc.triggerR;
+		return w;
+	}
+
+	GameCube::PadStatus RollbackNet::WireToGCPad(const WireInput& w)
+	{
+		GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
+		gc.buttons = static_cast<uint16_t>(w.buttons & GameCube::BTN_MASK);
+		gc.stickX = static_cast<uint8_t>(std::clamp<int>(w.lx, 0, 255));
+		gc.stickY = static_cast<uint8_t>(std::clamp<int>(w.ly, 0, 255));
+		gc.cStickX = static_cast<uint8_t>(std::clamp<int>(w.rx, 0, 255));
+		gc.cStickY = static_cast<uint8_t>(std::clamp<int>(w.ry, 0, 255));
+		gc.triggerL = w.tl;
+		gc.triggerR = w.tr;
+		return gc;
+	}
+
+	RollbackNet::WireInput RollbackNet::PackInput(const PadInput& p) const
+	{
+		if (m_gcMode)
+		{
+			if (p.hasRawGC)
+				return GCPadToWire(p.rawGC);
+			auto toGCStick = [](float v) -> uint8_t {
+				return static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(128.0f + std::clamp(v, -1.0f, 1.0f) * 100.0f)), 0, 255));
+			};
+			GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
+			gc.buttons = VpadMaskToGCButtons(p.buttons);
+			gc.stickX = toGCStick(p.lx);
+			gc.stickY = toGCStick(p.ly);
+			gc.cStickX = toGCStick(p.rx);
+			gc.cStickY = toGCStick(p.ry);
+			gc.triggerL = (gc.buttons & GameCube::BTN_L) ? 220u : static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerL * 220.0f)), 0, 255));
+			gc.triggerR = (gc.buttons & GameCube::BTN_R) ? 220u : static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerR * 220.0f)), 0, 255));
+			return GCPadToWire(gc);
+		}
 		auto q = [](float v) -> int16_t {
 			v = std::clamp(v, -1.0f, 1.0f);
 			return static_cast<int16_t>(std::lrint(v * 32767.0f));
 		};
-		return {p.buttons, q(p.lx), q(p.ly), q(p.rx), q(p.ry)};
+		return {p.buttons, q(p.lx), q(p.ly), q(p.rx), q(p.ry),
+		        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerL * 255.0f)), 0, 255)),
+		        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerR * 255.0f)), 0, 255))};
 	}
 
-	PadInput RollbackNet::UnpackInput(const WireInput& w)
+	PadInput RollbackNet::UnpackInput(const WireInput& w) const
 	{
+		if (m_gcMode)
+		{
+			PadInput out{};
+			out.hasRawGC = true;
+			out.rawGC = WireToGCPad(w);
+			out.buttons = w.buttons;
+			out.lx = std::clamp((static_cast<float>(out.rawGC.stickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+			out.ly = std::clamp((static_cast<float>(out.rawGC.stickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+			out.rx = std::clamp((static_cast<float>(out.rawGC.cStickX) - 128.0f) / 100.0f, -1.0f, 1.0f);
+			out.ry = std::clamp((static_cast<float>(out.rawGC.cStickY) - 128.0f) / 100.0f, -1.0f, 1.0f);
+			out.triggerL = static_cast<float>(out.rawGC.triggerL) / 255.0f;
+			out.triggerR = static_cast<float>(out.rawGC.triggerR) / 255.0f;
+			return out;
+		}
 		auto u = [](int16_t v) -> float {
 			return static_cast<float>(v) / 32767.0f;
 		};
-		return {w.buttons, u(w.lx), u(w.ly), u(w.rx), u(w.ry)};
+		PadInput out{};
+		out.buttons = w.buttons;
+		out.lx = u(w.lx);
+		out.ly = u(w.ly);
+		out.rx = u(w.rx);
+		out.ry = u(w.ry);
+		out.triggerL = static_cast<float>(w.tl) / 255.0f;
+		out.triggerR = static_cast<float>(w.tr) / 255.0f;
+		return out;
 	}
 
-	bool RollbackNet::MeaningfulChange(const WireInput& prev, const WireInput& next)
+	bool RollbackNet::MeaningfulChange(const WireInput& prev, const WireInput& next, bool gcMode)
 	{
 		if (prev.buttons != next.buttons)
 			return true;
+		if (gcMode)
+		{
+			if (StickBucketGC(prev.lx) != StickBucketGC(next.lx)) return true;
+			if (StickBucketGC(prev.ly) != StickBucketGC(next.ly)) return true;
+			if (StickBucketGC(prev.rx) != StickBucketGC(next.rx)) return true;
+			if (StickBucketGC(prev.ry) != StickBucketGC(next.ry)) return true;
+			if (TriggerBucketGC(prev.tl) != TriggerBucketGC(next.tl)) return true;
+			if (TriggerBucketGC(prev.tr) != TriggerBucketGC(next.tr)) return true;
+			return false;
+		}
 		if (StickBucket(prev.lx) != StickBucket(next.lx))
 			return true;
 		if (StickBucket(prev.ly) != StickBucket(next.ly))
@@ -137,18 +256,67 @@ namespace Rollback
 		std::memcpy(&sugg, suggBytes, sizeof(WireInput));
 		std::memcpy(&real, realBytes, sizeof(WireInput));
 
+		const bool gcMode = g_activeNet ? g_activeNet->m_gcMode : false;
 		unsigned int cost = 0;
 		const uint32_t prevWrong = prev.buttons ^ real.buttons;
 		const uint32_t suggWrong = sugg.buttons ^ real.buttons;
 		if (suggWrong & ~prevWrong)
-			cost += 1;
-		auto axisWorse = [](int16_t p, int16_t s, int16_t r) -> bool {
-			const int bp = StickBucket(p), bs = StickBucket(s), br = StickBucket(r);
+			cost += 3; // BrawlOnline Suggest::WorseCost: wrong button = 3 points
+		auto axisWorse = [gcMode](int16_t p, int16_t s, int16_t r) -> bool {
+			const int bp = gcMode ? StickBucketGC(p) : StickBucket(p);
+			const int bs = gcMode ? StickBucketGC(s) : StickBucket(s);
+			const int br = gcMode ? StickBucketGC(r) : StickBucket(r);
 			return (bs != br) && (bp == br || std::abs(bs - br) > std::abs(bp - br));
 		};
 		if (axisWorse(prev.lx, sugg.lx, real.lx) || axisWorse(prev.ly, sugg.ly, real.ly))
 			cost += 1;
+		if (gcMode)
+		{
+			if (axisWorse(prev.rx, sugg.rx, real.rx) || axisWorse(prev.ry, sugg.ry, real.ry))
+				cost += 1;
+			auto trigWorse = [](uint8_t p, uint8_t s, uint8_t r) -> bool {
+				const int bp = TriggerBucketGC(p), bs = TriggerBucketGC(s), br = TriggerBucketGC(r);
+				return (bs != br) && (bp == br);
+			};
+			if (trigWorse(prev.tl, sugg.tl, real.tl) || trigWorse(prev.tr, sugg.tr, real.tr))
+				cost += 1;
+		}
 		return cost;
+	}
+
+	// Fired directly on GameCubeControllerProvider's USB interrupt read thread for zero-delay
+	// BrawlOnline 'S' v1 subframe suggestions from real physical GameCube controllers!
+	void RollbackNet::OnHardwareGCReport(uint32_t adapterIdx, uint32_t port,
+	                                     const GameCube::PadStatus& status, GameCube::Clock::time_point /*t*/)
+	{
+		RollbackNet* self = g_activeNet;
+		if (!self || adapterIdx != 0 || !self->m_connected || !self->m_subframeEnabled || !self->m_gcMode)
+			return;
+		if (port != self->m_gcLocalPort || !self->m_script.empty())
+			return;
+
+		const WireInput cur = GCPadToWire(status);
+		const uint64_t now = NowNs();
+		std::lock_guard _lk(self->m_ioMtx);
+		if (!self->m_subframeActive || cur == self->m_lastKnownByPeer)
+			return;
+
+		const int32_t targetFrame = self->m_subframeTargetGekkoFrame;
+		if (MeaningfulChange(self->m_lastKnownByPeer, cur, true))
+		{
+			self->SendSubframeSuggestion(targetFrame, cur);
+			self->m_lastKnownByPeer = cur;
+			self->m_lastSuggestFrame = targetFrame;
+			self->m_hwCrossFrame = targetFrame;
+			self->m_lastHwSuggestNs = now;
+		}
+		else if (self->m_hwCrossFrame == targetFrame && (now - self->m_lastHwSuggestNs) >= 2'000'000ULL)
+		{
+			// BrawlOnline Rules::Follow: after a crossing for this frame, send analog follow-ups at <= 500 Hz
+			self->SendSubframeSuggestion(targetFrame, cur);
+			self->m_lastKnownByPeer = cur;
+			self->m_lastHwSuggestNs = now;
+		}
 	}
 
 	void RollbackNet::AdapterSend(GekkoNetAddress* /*addr*/, const char* data, int length)
@@ -217,6 +385,10 @@ namespace Rollback
 			m_simLatencyNs = std::strtoull(sl, nullptr, 10) * 1'000'000ULL;
 		if (const char* sub = std::getenv("CEMU_NET_SUBFRAME"); sub && *sub)
 			m_subframeEnabled = (sub[0] != '0');
+		if (const char* gc = std::getenv("CEMU_NET_GC"); gc && *gc)
+			m_gcMode = (gc[0] != '0');
+		if (const char* gp = std::getenv("CEMU_NET_GC_PORT"); gp && *gp)
+			m_gcLocalPort = static_cast<uint32_t>(std::clamp(std::atoi(gp), 0, 3));
 
 		if (const char* sp = std::getenv("CEMU_NET_SCRIPT"); sp && *sp)
 		{
@@ -262,9 +434,9 @@ namespace Rollback
 #endif
 		m_configured = true;
 		cemuLog_log(LogType::Force,
-			"[RollbackNet] BrawlOnline/GekkoNet P{} local=:{} peer={}:{} delay={}f maxRb={}f subframe={} simLat={}ms startFrame={}",
+			"[RollbackNet] BrawlOnline/GekkoNet P{} local=:{} peer={}:{} delay={}f maxRb={}f subframe={} gc={} simLat={}ms startFrame={}",
 			m_localPlayer, m_localPort, m_peerHost, m_peerPort, m_inputDelay, m_maxRollback,
-			m_subframeEnabled ? "ON" : "OFF", m_simLatencyNs / 1'000'000ULL, m_startBootFrame);
+			m_subframeEnabled ? "ON" : "OFF", m_gcMode ? "ON" : "OFF", m_simLatencyNs / 1'000'000ULL, m_startBootFrame);
 		return true;
 	}
 
@@ -375,7 +547,7 @@ namespace Rollback
 						if (TryReadLocalScriptInput(m_subframeScriptIdx, phase, pi))
 						{
 							const WireInput cur = PackInput(pi);
-							if (MeaningfulChange(m_lastKnownByPeer, cur))
+							if (MeaningfulChange(m_lastKnownByPeer, cur, m_gcMode))
 							{
 								SendSubframeSuggestion(m_subframeTargetGekkoFrame, cur);
 								m_lastKnownByPeer = cur;
@@ -653,6 +825,16 @@ namespace Rollback
 		m_connected = true;
 		m_nextFrameWallNs = NowNs();
 		StartIoThread();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (m_gcMode && m_subframeEnabled)
+		{
+			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+			{
+				auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+				prov->set_report_hook(&RollbackNet::OnHardwareGCReport);
+			}
+		}
+#endif
 		return true;
 	}
 
@@ -779,6 +961,11 @@ namespace Rollback
 					std::memcpy(&w1, e.data.adv.inputs + sizeof(WireInput), sizeof(WireInput));
 					op.inputs[0] = UnpackInput(w0);
 					op.inputs[1] = UnpackInput(w1);
+					if (m_gcMode)
+					{
+						op.gcInputs[0] = WireToGCPad(w0);
+						op.gcInputs[1] = WireToGCPad(w1);
+					}
 				}
 				if (op.rollingBack)
 					rollbackCountInBatch++;
@@ -840,7 +1027,7 @@ namespace Rollback
 				{
 					const WireInput cur = PackInput(sampleLocal(phase));
 					std::lock_guard _lk(m_ioMtx);
-					if (MeaningfulChange(m_lastKnownByPeer, cur))
+					if (MeaningfulChange(m_lastKnownByPeer, cur, m_gcMode))
 					{
 						SendSubframeSuggestion(nextGekkoInputFrame, cur);
 						m_lastKnownByPeer = cur;
@@ -880,6 +1067,13 @@ namespace Rollback
 
 	void RollbackNet::Shutdown()
 	{
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		{
+			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+			prov->set_report_hook(nullptr);
+		}
+#endif
 		StopIoThread();
 		if (m_gekko)
 		{

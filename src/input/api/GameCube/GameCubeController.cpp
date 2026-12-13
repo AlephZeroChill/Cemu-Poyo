@@ -2,11 +2,12 @@
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 
+#include <algorithm>
+
 GameCubeController::GameCubeController(uint32 adapter, uint32 index)
 	: base_type(fmt::format("{}_{}", adapter, index), fmt::format("Controller {}", index + 1)), m_adapter(adapter),
 	  m_index(index)
 {
-	// update names if multiple adapters are connected
 	if (adapter > 0)
 		m_display_name = fmt::format("Controller {} ({})", index + 1, adapter);
 
@@ -17,7 +18,7 @@ GameCubeController::GameCubeController(uint32 adapter, uint32 index)
 
 bool GameCubeController::is_connected()
 {
-	return m_provider->is_connected(m_adapter);
+	return m_provider->device_connected(m_adapter, m_index);
 }
 
 bool GameCubeController::has_rumble()
@@ -74,29 +75,29 @@ ControllerState GameCubeController::raw_state()
 		for (auto i = 0; i <= kButton11; ++i)
 		{
 			if (HAS_BIT(state.button, i))
-			{
-				result.buttons.set(i);
-			}
+				result.buttons.SetButtonState(i, true);
 		}
 
-		// printf("(%d, %d) - (%d, %d) - (%d, %d)\n", state.lstick_x, state.lstick_y, state.rstick_x, state.rstick_y, state.lstick, state.rstick);
-		result.axis.x = (float)state.lstick_x / std::numeric_limits<uint8>::max();
-		result.axis.x = (result.axis.x * 2.0f) - 1.0f;
+		// Origin-calibrated normalization relative to the controller's rest position
+		auto normStick = [](uint8_t raw, uint8_t originVal) -> float {
+			const float delta = static_cast<float>(static_cast<int>(raw) - static_cast<int>(originVal));
+			return std::clamp(delta / 100.0f, -1.0f, 1.0f);
+		};
+		auto normTrigger = [](uint8_t raw, uint8_t originVal) -> float {
+			const float delta = static_cast<float>(std::max(0, static_cast<int>(raw) - static_cast<int>(originVal)));
+			return std::clamp(delta / 200.0f, 0.0f, 1.0f);
+		};
 
-		result.axis.y = (float)state.lstick_y / std::numeric_limits<uint8>::max();
-		result.axis.y = (result.axis.y * 2.0f) - 1.0f;
+		result.axis.x = normStick(state.lstick_x, state.origin.stickX);
+		result.axis.y = normStick(state.lstick_y, state.origin.stickY);
 
-		result.rotation.x = (float)state.rstick_x / std::numeric_limits<uint8>::max();
-		result.rotation.x = (result.rotation.x * 2.0f) - 1.0f;
+		result.rotation.x = normStick(state.rstick_x, state.origin.cStickX);
+		result.rotation.y = normStick(state.rstick_y, state.origin.cStickY);
 
-		result.rotation.y = (float)state.rstick_y / std::numeric_limits<uint8>::max();
-		result.rotation.y = (result.rotation.y * 2.0f) - 1.0f;
-
-
-		result.trigger.x = (float)state.lstick / std::numeric_limits<uint8>::max();
-		result.trigger.y = (float)state.rstick / std::numeric_limits<uint8>::max();
+		result.trigger.x = normTrigger(state.lstick, state.origin.triggerL);
+		result.trigger.y = normTrigger(state.rstick, state.origin.triggerR);
 	}
-	
+
 	return result;
 }
 

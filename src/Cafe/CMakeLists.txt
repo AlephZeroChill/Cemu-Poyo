@@ -387,6 +387,8 @@ add_library(CemuCafe
   OS/libs/nn_ec/nn_ec.h
   OS/libs/nn_fp/nn_fp.cpp
   OS/libs/nn_fp/nn_fp.h
+  OS/libs/nn_hpad/nn_hpad.cpp
+  OS/libs/nn_hpad/nn_hpad.h
   OS/libs/nn_idbe/nn_idbe.cpp
   OS/libs/nn_idbe/nn_idbe.h
   OS/libs/nn_ndm/nn_ndm.cpp
@@ -434,6 +436,8 @@ add_library(CemuCafe
   OS/libs/nsyshid/BackendEmulated.h
   OS/libs/nsyshid/Dimensions.cpp
   OS/libs/nsyshid/Dimensions.h
+  OS/libs/nsyshid/GameCubeAdapter.cpp
+  OS/libs/nsyshid/GameCubeAdapter.h
   OS/libs/nsyshid/Infinity.cpp
   OS/libs/nsyshid/Infinity.h
   OS/libs/nsyshid/Skylander.cpp

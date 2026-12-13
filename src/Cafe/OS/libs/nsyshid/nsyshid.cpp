@@ -2,8 +2,13 @@
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "nsyshid.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Backend.h"
+#include "GameCubeAdapter.h"
 #include "Whitelist.h"
+#include <cstring>
+#include <limits>
+#include <vector>
 
 
 namespace nsyshid
@@ -346,6 +351,36 @@ namespace nsyshid
 		coreinitAsyncCallback_add(callbackFuncMPTR, 5, hidHandle, errorCode, buffer, length, callbackParamMPTR);
 	}
 
+	namespace
+	{
+		// Deterministic virtual-time HID polling for emulated GameCubeAdapterDevice when Rollback::IsActive().
+		// Fires at exact 120 Hz (half a 60 Hz frame = 8.333 ms, matching real WUP-028 125 Hz cadence)
+		// with zero detached host threads.
+		constexpr uint64_t kDetHidPollPeriodCycles = 1'243'125'000ULL / 120ULL; // 10,359,375 cycles
+
+		struct PendingDetHidRead
+		{
+			uint32_t handle = 0;
+			uint32_t dataMPTR = 0;
+			uint32_t maxLength = 0;
+			uint32_t cbFuncMPTR = 0;
+			uint32_t cbParamMPTR = 0;
+			uint64_t dueCycle = 0;
+		};
+
+		std::vector<PendingDetHidRead> s_detPendingReads;
+		uint64_t s_detLastFireCycle = 0;
+
+		bool IsEmulatedGCAdapter(const std::shared_ptr<Device>& device)
+		{
+			if (!device)
+				return false;
+			return device->m_vendorId == GameCubeAdapterDevice::kVendorId &&
+			       device->m_productId == GameCubeAdapterDevice::kProductId &&
+			       dynamic_cast<GameCubeAdapterDevice*>(device.get()) != nullptr;
+		}
+	} // namespace
+
 	void _hidGetDescriptorAsync(std::shared_ptr<Device> device, uint8 descType, uint8 descIndex, uint16 lang, uint8* output, uint32 outputMaxLength, MPTR callbackFuncMPTR, MPTR callbackParamMPTR)
 	{
 		if (device->GetDescriptor(descType, descIndex, lang, output, outputMaxLength))
@@ -391,6 +426,19 @@ namespace nsyshid
 
 		// issue request (synchronous or asynchronous)
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			const bool ok = device->GetDescriptor(descType, descIndex, lang, output, outputMaxLength);
+			if (cbFuncMPTR == MPTR_NULL)
+				returnCode = ok ? static_cast<sint32>(outputMaxLength) : -1;
+			else
+			{
+				DoHIDTransferCallback(cbFuncMPTR, cbParamMPTR, device->m_hid->handle, ok ? 0u : static_cast<uint32>(-1), 0, 0);
+				returnCode = 0;
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (cbFuncMPTR == MPTR_NULL)
 		{
 			// synchronous
@@ -453,6 +501,19 @@ namespace nsyshid
 
 		// issue request (synchronous or asynchronous)
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			const bool ok = device->SetIdle(ifIndex, reportId, duration);
+			if (callbackFuncMPTR == MPTR_NULL)
+				returnCode = ok ? 0 : -1;
+			else
+			{
+				DoHIDTransferCallback(callbackFuncMPTR, callbackParamMPTR, device->m_hid->handle, ok ? 0u : static_cast<uint32>(-1), 0, 0);
+				returnCode = 0;
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (callbackFuncMPTR == MPTR_NULL)
 		{
 			// synchronous
@@ -513,6 +574,19 @@ namespace nsyshid
 		}
 		// issue request (synchronous or asynchronous)
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			const bool ok = device->SetProtocol(ifIndex, protocol);
+			if (callbackFuncMPTR == MPTR_NULL)
+				returnCode = ok ? 0 : -1;
+			else
+			{
+				DoHIDTransferCallback(callbackFuncMPTR, callbackParamMPTR, device->m_hid->handle, ok ? 0u : static_cast<uint32>(-1), 0, 0);
+				returnCode = 0;
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (callbackFuncMPTR == MPTR_NULL)
 		{
 			// synchronous
@@ -603,6 +677,21 @@ namespace nsyshid
 
 		// issue request (synchronous or asynchronous)
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			ReportMessage message(reportType, reportId, data, dataLength);
+			const bool ok = device->SetReport(&message);
+			if (callbackFuncMPTR == MPTR_NULL)
+				returnCode = ok ? static_cast<sint32>(dataLength) : 0;
+			else
+			{
+				DoHIDTransferCallback(callbackFuncMPTR, callbackParamMPTR, device->m_hid->handle,
+					ok ? 0u : static_cast<uint32>(-1), memory_getVirtualOffsetFromPointer(data), static_cast<sint32>(dataLength));
+				returnCode = 0;
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (callbackFuncMPTR == MPTR_NULL)
 		{
 			// synchronous
@@ -702,6 +791,31 @@ namespace nsyshid
 			return;
 		}
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			auto* gcDev = static_cast<GameCubeAdapterDevice*>(device.get());
+			if (callbackFuncMPTR != MPTR_NULL)
+			{
+				const uint64_t now = Rollback::GetVirtualCycles();
+				const uint64_t due = std::max(now + kDetHidPollPeriodCycles, s_detLastFireCycle + kDetHidPollPeriodCycles);
+				std::lock_guard<std::recursive_mutex> lock(hidMutex);
+				s_detPendingReads.push_back(PendingDetHidRead{
+					device->m_hid->handle,
+					memory_getVirtualOffsetFromPointer(data),
+					maxLength,
+					callbackFuncMPTR,
+					callbackParamMPTR,
+					due});
+				returnCode = 0;
+			}
+			else
+			{
+				uint32 bytes = 0;
+				returnCode = gcDev->FillReportDeterministic(data, maxLength, bytes) ? static_cast<sint32>(bytes) : -1;
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (callbackFuncMPTR != MPTR_NULL)
 		{
 			// asynchronous transfer
@@ -799,6 +913,23 @@ namespace nsyshid
 			return;
 		}
 		sint32 returnCode = 0;
+		if (Rollback::IsActive() && IsEmulatedGCAdapter(device))
+		{
+			auto* gcDev = static_cast<GameCubeAdapterDevice*>(device.get());
+			gcDev->HandleWriteDeterministic(data, maxLength);
+			if (callbackFuncMPTR != MPTR_NULL)
+			{
+				DoHIDTransferCallback(callbackFuncMPTR, callbackParamMPTR, device->m_hid->handle, 0,
+					memory_getVirtualOffsetFromPointer(data), static_cast<sint32>(maxLength));
+				returnCode = 0;
+			}
+			else
+			{
+				returnCode = static_cast<sint32>(maxLength);
+			}
+			osLib_returnFromFunction(hCPU, returnCode);
+			return;
+		}
 		if (callbackFuncMPTR != MPTR_NULL)
 		{
 			// asynchronous transfer
@@ -1002,6 +1133,111 @@ namespace nsyshid
 			}
 		}
 	}s_COSnsyshidModule;
+
+	uint64_t Rollback_GetSoonestEventCycle()
+	{
+		std::lock_guard<std::recursive_mutex> lock(hidMutex);
+		uint64_t soonest = std::numeric_limits<uint64_t>::max();
+		for (const auto& req : s_detPendingReads)
+		{
+			if (req.dueCycle < soonest)
+				soonest = req.dueCycle;
+		}
+		return soonest;
+	}
+
+	void Rollback_TickDeterministic(uint64_t virtualCycles)
+	{
+		std::vector<PendingDetHidRead> dueList;
+		{
+			std::lock_guard<std::recursive_mutex> lock(hidMutex);
+			if (s_detPendingReads.empty())
+				return;
+			for (auto it = s_detPendingReads.begin(); it != s_detPendingReads.end(); )
+			{
+				if (virtualCycles >= it->dueCycle)
+				{
+					dueList.push_back(*it);
+					it = s_detPendingReads.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+		}
+		if (dueList.empty())
+			return;
+		s_detLastFireCycle = virtualCycles;
+		for (const auto& req : dueList)
+		{
+			std::shared_ptr<Device> device = GetDeviceByHandle(req.handle, false);
+			if (!device || !IsEmulatedGCAdapter(device))
+				continue;
+			auto* gcDev = static_cast<GameCubeAdapterDevice*>(device.get());
+			uint8* guestPtr = static_cast<uint8*>(memory_getPointerFromVirtualOffset(req.dataMPTR));
+			uint32 bytes = 0;
+			if (gcDev->FillReportDeterministic(guestPtr, req.maxLength, bytes))
+			{
+				DoHIDTransferCallback(req.cbFuncMPTR, req.cbParamMPTR, req.handle, 0, req.dataMPTR, static_cast<sint32>(bytes));
+			}
+			else
+			{
+				DoHIDTransferCallback(req.cbFuncMPTR, req.cbParamMPTR, req.handle, static_cast<uint32>(-1), req.dataMPTR, 0);
+			}
+		}
+	}
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		std::lock_guard<std::recursive_mutex> lock(hidMutex);
+		out.clear();
+		auto append = [&](const void* src, size_t n) {
+			const size_t base = out.size();
+			out.resize(base + n);
+			std::memcpy(out.data() + base, src, n);
+		};
+		append(&s_detLastFireCycle, sizeof(s_detLastFireCycle));
+		const uint32_t count = static_cast<uint32_t>(s_detPendingReads.size());
+		append(&count, sizeof(count));
+		if (count > 0)
+			append(s_detPendingReads.data(), count * sizeof(PendingDetHidRead));
+		auto gcDev = GetActiveGameCubeAdapter();
+		const uint8_t hasGc = gcDev ? 1u : 0u;
+		append(&hasGc, sizeof(hasGc));
+		if (gcDev)
+			gcDev->CaptureRollbackState(out);
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		std::lock_guard<std::recursive_mutex> lock(hidMutex);
+		if (in.size() < sizeof(s_detLastFireCycle) + sizeof(uint32_t) + 1)
+			return;
+		const uint8_t* p = in.data();
+		const uint8_t* end = in.data() + in.size();
+		std::memcpy(&s_detLastFireCycle, p, sizeof(s_detLastFireCycle));
+		p += sizeof(s_detLastFireCycle);
+		uint32_t count = 0;
+		std::memcpy(&count, p, sizeof(count));
+		p += sizeof(count);
+		s_detPendingReads.clear();
+		if (count > 0 && static_cast<size_t>(end - p) >= count * sizeof(PendingDetHidRead))
+		{
+			s_detPendingReads.resize(count);
+			std::memcpy(s_detPendingReads.data(), p, count * sizeof(PendingDetHidRead));
+			p += count * sizeof(PendingDetHidRead);
+		}
+		if (p < end)
+		{
+			const uint8_t hasGc = *p++;
+			if (hasGc)
+			{
+				if (auto gcDev = GetActiveGameCubeAdapter())
+					gcDev->RestoreRollbackState(p, end);
+			}
+		}
+	}
 
 	COSModule* GetModule()
 	{

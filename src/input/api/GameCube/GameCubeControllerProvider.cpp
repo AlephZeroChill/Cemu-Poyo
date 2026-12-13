@@ -1,64 +1,105 @@
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 #include "input/api/GameCube/GameCubeController.h"
-#include "util/libusbWrapper/libusbWrapper.h"
 
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 
-constexpr uint16_t kVendorId = 0x57e, kProductId = 0x337;
+#include <chrono>
+#include <cstring>
+#include <libusb.h>
+
+static_assert(sizeof(libusb_hotplug_callback_handle) == sizeof(int));
+
+namespace
+{
+	int LIBUSB_CALL GCAdapterHotplugTrampoline(libusb_context* ctx, libusb_device* dev, libusb_hotplug_event event, void* user_data);
+}
+
+namespace
+{
+	constexpr uint16_t kVendorId = 0x057e;
+	constexpr uint16_t kProductId = 0x0337;
+	constexpr unsigned int kUsbTimeoutMs = 100;
+	constexpr int kPollRateSampleCount = 50;
+	constexpr uint64_t kReducedRateThreshold = 80;
+} // namespace
 
 GameCubeControllerProvider::GameCubeControllerProvider()
 {
-	m_libusb = libusbWrapper::getInstance();
-	m_libusb->init();
-	if(!m_libusb->isAvailable())
-		throw std::runtime_error("libusbWrapper not available");
-    m_libusb->p_libusb_init(&m_context);
-
-	for(auto i = 0; i < kMaxAdapters; ++i)
+	for (auto& adapter : m_adapters)
 	{
-		auto device = fetch_usb_device(i);
-		if(std::get<0>(device))
+		for (auto& en : adapter.m_rumble_enabled)
+			en.store(true, std::memory_order_relaxed);
+	}
+
+	const int rc = libusb_init(&m_context);
+	if (rc != LIBUSB_SUCCESS || !m_context)
+	{
+		cemuLog_log(LogType::Force, "[GCAdapter] libusb_init failed: {}", libusb_strerror(static_cast<libusb_error>(rc)));
+		throw std::runtime_error("libusb_init failed for GameCubeControllerProvider");
+	}
+
+	m_hotplug_enabled = (libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG) != 0);
+	if (m_hotplug_enabled)
+	{
+		libusb_hotplug_callback_handle handle = 0;
+		const int hp = libusb_hotplug_register_callback(
+			m_context,
+			static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT),
+			LIBUSB_HOTPLUG_NO_FLAGS,
+			kVendorId,
+			kProductId,
+			LIBUSB_HOTPLUG_MATCH_ANY,
+			&GCAdapterHotplugTrampoline,
+			this,
+			&handle);
+		m_callback_handle = static_cast<int>(handle);
+		if (hp != LIBUSB_SUCCESS)
 		{
-			m_adapters[i].m_device_handle = std::get<0>(device);
-			m_adapters[i].m_endpoint_reader = std::get<1>(device);
-			m_adapters[i].m_endpoint_writer = std::get<2>(device);
+			cemuLog_log(LogType::Force, "[GCAdapter] hotplug registration failed ({}), falling back to polling scan",
+				libusb_strerror(static_cast<libusb_error>(hp)));
+			m_hotplug_enabled = false;
+			m_callback_handle = 0;
 		}
 	}
 
-	if (m_libusb->p_libusb_has_capability(LIBUSB_CAP_HAS_HOTPLUG))
-	{
-		m_libusb->p_libusb_hotplug_register_callback(m_context, static_cast<libusb_hotplug_event>(LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED | LIBUSB_HOTPLUG_EVENT_DEVICE_LEFT),
-			LIBUSB_HOTPLUG_NO_FLAGS, kVendorId, kProductId, LIBUSB_HOTPLUG_MATCH_ANY, &GameCubeControllerProvider::hotplug_event, this, &m_callback_handle);
-	}
-
-	m_running = true;
-	m_reader_thread = std::thread(&GameCubeControllerProvider::reader_thread, this);
+	m_running.store(true, std::memory_order_release);
 	m_writer_thread = std::thread(&GameCubeControllerProvider::writer_thread, this);
+	m_scan_thread = std::thread(&GameCubeControllerProvider::scan_thread, this);
 }
 
 GameCubeControllerProvider::~GameCubeControllerProvider()
 {
-	if (m_running)
+	m_running.store(false, std::memory_order_release);
+
 	{
-		m_running = false;
-		m_writer_thread.join();
-		m_reader_thread.join();
+		std::scoped_lock lk(m_scan_mutex);
+		m_scan_requested = true;
+		m_scan_cond.notify_all();
+	}
+	{
+		std::scoped_lock lk(m_writer_mutex);
+		m_rumble_changed = true;
+		m_writer_cond.notify_all();
 	}
 
-	if (m_callback_handle)
+	if (m_callback_handle && m_context)
 	{
-		m_libusb->p_libusb_hotplug_deregister_callback(m_context, m_callback_handle);
+		libusb_hotplug_deregister_callback(m_context, static_cast<libusb_hotplug_callback_handle>(m_callback_handle));
 		m_callback_handle = 0;
 	}
 
-	for (auto& a : m_adapters)
-	{
-		m_libusb->p_libusb_close(a.m_device_handle);
-	}
+	if (m_scan_thread.joinable())
+		m_scan_thread.join();
+
+	for (uint32 i = 0; i < kMaxAdapters; ++i)
+		close_adapter(i);
+
+	if (m_writer_thread.joinable())
+		m_writer_thread.join();
 
 	if (m_context)
 	{
-		m_libusb->p_libusb_exit(m_context);
+		libusb_exit(m_context);
 		m_context = nullptr;
 	}
 }
@@ -66,323 +107,784 @@ GameCubeControllerProvider::~GameCubeControllerProvider()
 std::vector<ControllerPtr> GameCubeControllerProvider::get_controllers()
 {
 	std::vector<ControllerPtr> result;
-
-	const auto adapter_count = get_adapter_count();
+	const uint32 adapter_count = std::max<uint32>(get_adapter_count(), is_connected(0) ? 1u : 0u);
 	for (uint32 adapter_index = 0; adapter_index < adapter_count && adapter_index < kMaxAdapters; ++adapter_index)
 	{
-		// adapter doesn't tell us which one is actually connected, so we return all of them
-		for (int index = 0; index < 4; ++index)
+		for (int index = 0; index < static_cast<int>(kMaxIndex); ++index)
 			result.emplace_back(std::make_shared<GameCubeController>(adapter_index, index));
 	}
-
 	return result;
 }
 
 uint32 GameCubeControllerProvider::get_adapter_count() const
 {
-	uint32 adapter_count = 0;
+	if (!m_context)
+		return 0;
 
-	libusb_device** devices;
-	const auto count = m_libusb->p_libusb_get_device_list(nullptr, &devices);
+	uint32 adapter_count = 0;
+	libusb_device** devices = nullptr;
+	const ssize_t count = libusb_get_device_list(m_context, &devices);
 	if (count < 0)
-	{
-		cemuLog_log(LogType::Force, "libusb error {} at libusb_get_device_list: {}", static_cast<int>(count), m_libusb->p_libusb_error_name(static_cast<int>(count)));
-		return adapter_count;
-	}
+		return 0;
 
 	for (ssize_t i = 0; i < count; ++i)
 	{
 		if (!devices[i])
 			continue;
-
-		libusb_device_descriptor desc;
-		int ret = m_libusb->p_libusb_get_device_descriptor(devices[i], &desc);
-		if (ret != 0)
+		libusb_device_descriptor desc{};
+		if (libusb_get_device_descriptor(devices[i], &desc) == LIBUSB_SUCCESS &&
+		    desc.idVendor == kVendorId && desc.idProduct == kProductId)
 		{
-			cemuLog_log(LogType::Force, "libusb error {} at libusb_get_device_descriptor: {}", ret, m_libusb->p_libusb_error_name(ret));
-			continue;
+			++adapter_count;
 		}
-
-		if (desc.idVendor != kVendorId || desc.idProduct != kProductId)
-			continue;
-
-		++adapter_count;
 	}
 
-	m_libusb->p_libusb_free_device_list(devices, 1);
+	libusb_free_device_list(devices, 1);
 	return adapter_count;
 }
 
 bool GameCubeControllerProvider::has_rumble_connected(uint32 adapter_index) const
 {
-	if (adapter_index >= m_adapters.size())
+	if (adapter_index >= kMaxAdapters)
 		return false;
-
-	std::scoped_lock lock(m_adapters[adapter_index].m_state_mutex);
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
 	return m_adapters[adapter_index].m_rumble_connected;
 }
 
 bool GameCubeControllerProvider::is_connected(uint32 adapter_index) const
 {
-	if (adapter_index >= m_adapters.size())
+	if (adapter_index >= kMaxAdapters)
 		return false;
+	return m_adapters[adapter_index].m_status.load(std::memory_order_acquire) == AdapterStatus::Detected;
+}
 
-	return m_adapters[adapter_index].m_device_handle != nullptr;
+GameCubeControllerProvider::AdapterStatus GameCubeControllerProvider::get_adapter_status(uint32 adapter_index) const
+{
+	if (adapter_index >= kMaxAdapters)
+		return AdapterStatus::NotDetected;
+	return m_adapters[adapter_index].m_status.load(std::memory_order_acquire);
+}
+
+std::string GameCubeControllerProvider::get_adapter_error(uint32 adapter_index) const
+{
+	if (adapter_index >= kMaxAdapters)
+		return {};
+	const int err = m_adapters[adapter_index].m_last_error.load(std::memory_order_acquire);
+	if (err == LIBUSB_SUCCESS)
+		return {};
+	return libusb_strerror(static_cast<libusb_error>(err));
+}
+
+bool GameCubeControllerProvider::device_connected(uint32 adapter_index, uint32 port) const
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex || !is_connected(adapter_index))
+		return false;
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	return m_adapters[adapter_index].m_ports[port].controller_type != GameCube::ControllerType::None;
+}
+
+GameCube::PadStatus GameCubeControllerProvider::input(uint32 adapter_index, uint32 port)
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex || !is_connected(adapter_index))
+		return {};
+
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	auto& ps = m_adapters[adapter_index].m_ports[port];
+	if (ps.is_new_connection)
+	{
+		ps.is_new_connection = false;
+		return ps.origin;
+	}
+	return ps.status;
+}
+
+std::optional<GameCube::PadStatus> GameCubeControllerProvider::input_at(
+	uint32 adapter_index, uint32 port, GameCube::Clock::time_point t)
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex || !is_connected(adapter_index))
+		return GameCube::PadStatus{};
+
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	auto& ps = m_adapters[adapter_index].m_ports[port];
+	if (ps.is_new_connection)
+	{
+		ps.is_new_connection = false;
+		return ps.origin;
+	}
+	if (const GameCube::PadStatus* pad = ps.history.At(t))
+		return *pad;
+	return std::nullopt;
+}
+
+GameCube::PadStatus GameCubeControllerProvider::peek(uint32 adapter_index, uint32 port) const
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex || !is_connected(adapter_index))
+		return {};
+
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	const auto& ps = m_adapters[adapter_index].m_ports[port];
+	return ps.is_new_connection ? GameCube::PadStatus{} : ps.status;
+}
+
+std::optional<GameCube::PadStatus> GameCubeControllerProvider::origin(uint32 adapter_index, uint32 port) const
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex || !is_connected(adapter_index))
+		return std::nullopt;
+
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	const auto& ps = m_adapters[adapter_index].m_ports[port];
+	if (ps.controller_type == GameCube::ControllerType::None)
+		return std::nullopt;
+	return ps.origin;
+}
+
+void GameCubeControllerProvider::reset_device_type(uint32 adapter_index, uint32 port)
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex)
+		return;
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	m_adapters[adapter_index].m_ports[port].controller_type = GameCube::ControllerType::None;
+	m_adapters[adapter_index].m_ports[port].is_new_connection = false;
+}
+
+double GameCubeControllerProvider::get_poll_rate(uint32 adapter_index) const
+{
+	if (adapter_index >= kMaxAdapters || !is_connected(adapter_index))
+		return 0.0;
+	return m_adapters[adapter_index].m_poll_rate.load(std::memory_order_relaxed);
+}
+
+bool GameCubeControllerProvider::is_reading_at_reduced_rate(uint32 adapter_index) const
+{
+	if (adapter_index >= kMaxAdapters || !is_connected(adapter_index))
+		return false;
+	return m_adapters[adapter_index].m_consecutive_slow_transfers.load(std::memory_order_relaxed) > kReducedRateThreshold;
+}
+
+void GameCubeControllerProvider::set_rumble_enabled(uint32 adapter_index, uint32 port, bool enabled)
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex)
+		return;
+	m_adapters[adapter_index].m_rumble_enabled[port].store(enabled, std::memory_order_relaxed);
+	if (!enabled)
+		set_rumble_state(adapter_index, port, false);
+}
+
+bool GameCubeControllerProvider::is_rumble_enabled(uint32 adapter_index, uint32 port) const
+{
+	if (adapter_index >= kMaxAdapters || port >= kMaxIndex)
+		return false;
+	return m_adapters[adapter_index].m_rumble_enabled[port].load(std::memory_order_relaxed);
 }
 
 void GameCubeControllerProvider::set_rumble_state(uint32 adapter_index, uint32 index, bool state)
 {
-	if (adapter_index >= m_adapters.size())
+	if (adapter_index >= kMaxAdapters || index >= kMaxIndex)
 		return;
+	if (state && !m_adapters[adapter_index].m_rumble_enabled[index].load(std::memory_order_relaxed))
+		state = false;
 
-	if (index >= kMaxIndex)
+	// Never rumble WaveBirds (wireless)
+	{
+		std::scoped_lock slk(m_adapters[adapter_index].m_state_mutex);
+		if (m_adapters[adapter_index].m_ports[index].controller_type == GameCube::ControllerType::Wireless)
+			state = false;
+	}
+
+	const uint8_t cmd = state ? 1u : 0u;
+	std::scoped_lock lk(m_writer_mutex);
+	if (m_adapters[adapter_index].m_rumble_states[index] != cmd)
+	{
+		m_adapters[adapter_index].m_rumble_states[index] = cmd;
+		m_rumble_changed = true;
+		m_writer_cond.notify_all();
+	}
+}
+
+void GameCubeControllerProvider::reset_rumble(uint32 adapter_index)
+{
+	if (adapter_index >= kMaxAdapters)
 		return;
-
-	std::scoped_lock lock(m_writer_mutex);
-	m_adapters[adapter_index].rumble_states[index] = state;
+	std::scoped_lock lk(m_writer_mutex);
+	m_adapters[adapter_index].m_rumble_states.fill(0);
+	m_adapters[adapter_index].m_last_sent_rumble.fill(0xFF); // force send
 	m_rumble_changed = true;
 	m_writer_cond.notify_all();
 }
 
+void GameCubeControllerProvider::set_report_hook(ReportHook hook)
+{
+	m_report_hook.store(hook, std::memory_order_release);
+}
+
+void GameCubeControllerProvider::set_adapter_callback(std::function<void()> cb)
+{
+	std::scoped_lock lk(m_cb_mutex);
+	m_adapter_callback = std::move(cb);
+}
+
+void GameCubeControllerProvider::notify_adapter_callback()
+{
+	std::function<void()> cb;
+	{
+		std::scoped_lock lk(m_cb_mutex);
+		cb = m_adapter_callback;
+	}
+	if (cb)
+		cb();
+}
+
 GameCubeControllerProvider::GCState GameCubeControllerProvider::get_state(uint32 adapter_index, uint32 index)
 {
-	if (adapter_index >= m_adapters.size())
-		return {};
+	GCState out{};
+	if (adapter_index >= kMaxAdapters || index >= kMaxIndex || !is_connected(adapter_index))
+		return out;
 
-	if (index >= kMaxIndex)
-		return {};
+	std::scoped_lock lk(m_adapters[adapter_index].m_state_mutex);
+	const auto& ps = m_adapters[adapter_index].m_ports[index];
+	if (ps.controller_type == GameCube::ControllerType::None)
+		return out;
 
-	std::scoped_lock lock(m_adapters[adapter_index].m_state_mutex);
-	return m_adapters[adapter_index].m_states[index];
+	out.valid = true;
+	out.type = ps.controller_type;
+	out.button = ps.status.buttons;
+	out.lstick_x = ps.status.stickX;
+	out.lstick_y = ps.status.stickY;
+	out.rstick_x = ps.status.cStickX;
+	out.rstick_y = ps.status.cStickY;
+	out.lstick = ps.status.triggerL;
+	out.rstick = ps.status.triggerR;
+	out.origin = ps.origin;
+	return out;
 }
 
 #ifdef interface
 #undef interface
 #endif
 
-std::tuple<libusb_device_handle*, uint8, uint8> GameCubeControllerProvider::fetch_usb_device(uint32 adapter) const
+bool GameCubeControllerProvider::try_open_adapter(uint32 adapter_index, libusb_device* dev)
 {
-	std::tuple<libusb_device_handle*, uint8, uint8> result{nullptr, 0xFF, 0xFF};
-
-	libusb_device** devices;
-	const auto count = m_libusb->p_libusb_get_device_list(nullptr, &devices);
-	if (count < 0)
+	auto& adapter = m_adapters[adapter_index];
+	libusb_device_handle* handle = nullptr;
+	int ret = libusb_open(dev, &handle);
+	if (ret != LIBUSB_SUCCESS)
 	{
-		cemuLog_log(LogType::Force, "libusb error {} at libusb_get_device_list: {}", static_cast<int>(count), m_libusb->p_libusb_error_name(static_cast<int>(count)));
-		return result;
+		adapter.m_last_error.store(ret, std::memory_order_release);
+		adapter.m_status.store(AdapterStatus::Error, std::memory_order_release);
+		cemuLog_log(LogType::Force, "[GCAdapter] libusb_open failed: {}", libusb_strerror(static_cast<libusb_error>(ret)));
+		notify_adapter_callback();
+		return false;
 	}
 
-	int adapter_index = 0;
+#if !defined(__APPLE__)
+	if (libusb_kernel_driver_active(handle, 0) == 1)
+	{
+		ret = libusb_detach_kernel_driver(handle, 0);
+		if (ret != LIBUSB_SUCCESS && ret != LIBUSB_ERROR_NOT_SUPPORTED && ret != LIBUSB_ERROR_NOT_FOUND)
+		{
+			adapter.m_last_error.store(ret, std::memory_order_release);
+			adapter.m_status.store(AdapterStatus::Error, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[GCAdapter] libusb_detach_kernel_driver failed: {}", libusb_strerror(static_cast<libusb_error>(ret)));
+			libusb_close(handle);
+			notify_adapter_callback();
+			return false;
+		}
+	}
+#endif
+
+	ret = libusb_claim_interface(handle, 0);
+	if (ret != LIBUSB_SUCCESS)
+	{
+		adapter.m_last_error.store(ret, std::memory_order_release);
+		adapter.m_status.store(AdapterStatus::Error, std::memory_order_release);
+		cemuLog_log(LogType::Force, "[GCAdapter] libusb_claim_interface failed: {}", libusb_strerror(static_cast<libusb_error>(ret)));
+		libusb_close(handle);
+		notify_adapter_callback();
+		return false;
+	}
+
+	uint8 ep_in = 0x81;
+	uint8 ep_out = 0x02;
+	libusb_config_descriptor* config = nullptr;
+	if (libusb_get_config_descriptor(dev, 0, &config) == LIBUSB_SUCCESS && config)
+	{
+		for (uint8 ic = 0; ic < config->bNumInterfaces; ++ic)
+		{
+			const auto& iface = config->interface[ic];
+			for (int j = 0; j < iface.num_altsetting; ++j)
+			{
+				const auto& alt = iface.altsetting[j];
+				for (uint8 k = 0; k < alt.bNumEndpoints; ++k)
+				{
+					const auto& ep = alt.endpoint[k];
+					if (ep.bEndpointAddress & LIBUSB_ENDPOINT_IN)
+						ep_in = ep.bEndpointAddress;
+					else
+						ep_out = ep.bEndpointAddress;
+				}
+			}
+		}
+		libusb_free_config_descriptor(config);
+	}
+
+	// Send WUP-028 polling start command (0x13) and initial rumble reset (0x11 0 0 0 0)
+	int transferred = 0;
+	uint8_t init_payload = 0x13;
+	ret = libusb_interrupt_transfer(handle, ep_out, &init_payload, 1, &transferred, kUsbTimeoutMs);
+	if (ret != LIBUSB_SUCCESS)
+	{
+		cemuLog_log(LogType::Force, "[GCAdapter] init 0x13 transfer warning: {}", libusb_strerror(static_cast<libusb_error>(ret)));
+	}
+	std::array<uint8_t, GameCube::kAdapterRumblePayloadSize> rumble_reset{0x11, 0, 0, 0, 0};
+	libusb_interrupt_transfer(handle, ep_out, rumble_reset.data(), static_cast<int>(rumble_reset.size()), &transferred, kUsbTimeoutMs);
+
+	{
+		std::scoped_lock lk(adapter.m_handle_mutex);
+		adapter.m_device_handle = handle;
+		adapter.m_device = libusb_ref_device(dev);
+		adapter.m_endpoint_reader = ep_in;
+		adapter.m_endpoint_writer = ep_out;
+	}
+	{
+		std::scoped_lock slk(adapter.m_state_mutex);
+		for (auto& ps : adapter.m_ports)
+		{
+			ps = {};
+		}
+		adapter.m_rumble_connected = false;
+	}
+	{
+		std::scoped_lock wlk(m_writer_mutex);
+		adapter.m_rumble_states.fill(0);
+		adapter.m_last_sent_rumble.fill(0);
+	}
+
+	adapter.m_last_error.store(LIBUSB_SUCCESS, std::memory_order_release);
+	adapter.m_consecutive_slow_transfers.store(0, std::memory_order_relaxed);
+	adapter.m_poll_rate.store(0.0, std::memory_order_relaxed);
+	adapter.m_status.store(AdapterStatus::Detected, std::memory_order_release);
+
+	adapter.m_reader_running.store(true, std::memory_order_release);
+	adapter.m_reader_thread = std::thread(&GameCubeControllerProvider::reader_thread_for, this, adapter_index);
+
+	cemuLog_log(LogType::Force, "[GCAdapter] Wii U GameCube Adapter #{} attached (epIn=0x{:02x}, epOut=0x{:02x})",
+		adapter_index, ep_in, ep_out);
+	notify_adapter_callback();
+	return true;
+}
+
+void GameCubeControllerProvider::close_adapter(uint32 adapter_index)
+{
+	auto& adapter = m_adapters[adapter_index];
+	const bool was_running = adapter.m_reader_running.exchange(false, std::memory_order_acq_rel);
+	if (was_running && adapter.m_reader_thread.joinable())
+		adapter.m_reader_thread.join();
+
+	libusb_device_handle* handle = nullptr;
+	libusb_device* dev = nullptr;
+	uint8 ep_out = 0x02;
+	{
+		std::scoped_lock lk(adapter.m_handle_mutex);
+		handle = adapter.m_device_handle;
+		dev = adapter.m_device;
+		ep_out = adapter.m_endpoint_writer;
+		adapter.m_device_handle = nullptr;
+		adapter.m_device = nullptr;
+	}
+
+	if (handle)
+	{
+		// Best-effort rumble off before closing
+		std::array<uint8_t, GameCube::kAdapterRumblePayloadSize> rumble_off{0x11, 0, 0, 0, 0};
+		int transferred = 0;
+		libusb_interrupt_transfer(handle, ep_out, rumble_off.data(), static_cast<int>(rumble_off.size()), &transferred, 25);
+		libusb_release_interface(handle, 0);
+		libusb_close(handle);
+	}
+	if (dev)
+		libusb_unref_device(dev);
+
+	{
+		std::scoped_lock slk(adapter.m_state_mutex);
+		for (auto& ps : adapter.m_ports)
+			ps = {};
+		adapter.m_rumble_connected = false;
+	}
+
+	adapter.m_poll_rate.store(0.0, std::memory_order_relaxed);
+	adapter.m_consecutive_slow_transfers.store(0, std::memory_order_relaxed);
+	const auto prev = adapter.m_status.exchange(AdapterStatus::NotDetected, std::memory_order_release);
+	if (prev == AdapterStatus::Detected)
+	{
+		cemuLog_log(LogType::Force, "[GCAdapter] Wii U GameCube Adapter #{} detached", adapter_index);
+		notify_adapter_callback();
+	}
+}
+
+void GameCubeControllerProvider::scan_all_devices()
+{
+	if (!m_context)
+		return;
+
+	libusb_device** devices = nullptr;
+	const ssize_t count = libusb_get_device_list(m_context, &devices);
+	if (count < 0)
+		return;
+
 	for (ssize_t i = 0; i < count; ++i)
 	{
-		if (!devices[i])
+		libusb_device* dev = devices[i];
+		if (!dev)
 			continue;
-
-		libusb_device_descriptor desc;
-		int ret = m_libusb->p_libusb_get_device_descriptor(devices[i], &desc);
-		if (ret != 0)
-		{
-			cemuLog_log(LogType::Force, "libusb error {} at libusb_get_device_descriptor: {}", ret, m_libusb->p_libusb_error_name(ret));
+		libusb_device_descriptor desc{};
+		if (libusb_get_device_descriptor(dev, &desc) != LIBUSB_SUCCESS)
 			continue;
-		}
-
 		if (desc.idVendor != kVendorId || desc.idProduct != kProductId)
 			continue;
 
-		if (adapter != adapter_index++)
-			continue;
-
-		libusb_device_handle* device_handle;
-		ret = m_libusb->p_libusb_open(devices[i], &device_handle);
-		if (ret != 0)
+		// Check if already opened in any slot
+		bool already_open = false;
+		for (uint32 slot = 0; slot < kMaxAdapters; ++slot)
 		{
-			cemuLog_log(LogType::Force, "libusb error {} at libusb_open: {}", ret, m_libusb->p_libusb_error_name(ret));
-			continue;
-		}
-
-		if (m_libusb->p_libusb_kernel_driver_active(device_handle, 0) == 1)
-		{
-			ret = m_libusb->p_libusb_detach_kernel_driver(device_handle, 0);
-			if (ret != 0)
+			std::scoped_lock lk(m_adapters[slot].m_handle_mutex);
+			if (m_adapters[slot].m_device == dev)
 			{
-				cemuLog_log(LogType::Force, "libusb error {} at libusb_detach_kernel_driver: {}", ret, m_libusb->p_libusb_error_name(ret));
-				m_libusb->p_libusb_close(device_handle);
-				continue;
+				already_open = true;
+				break;
 			}
 		}
-
-		ret = m_libusb->p_libusb_claim_interface(device_handle, 0);
-		if (ret != 0)
-		{
-			cemuLog_log(LogType::Force, "libusb error {} at libusb_claim_interface: {}", ret, m_libusb->p_libusb_error_name(ret));
-			m_libusb->p_libusb_close(device_handle);
+		if (already_open)
 			continue;
-		}
 
-		libusb_config_descriptor* config = nullptr;
-		m_libusb->p_libusb_get_config_descriptor(devices[i], 0, &config);
-		for (auto ic = 0; ic < config->bNumInterfaces; ic++)
+		// Find first free slot
+		for (uint32 slot = 0; slot < kMaxAdapters; ++slot)
 		{
-			const auto& interface = config->interface[ic];
-			for (auto j = 0; j < interface.num_altsetting; j++)
+			bool free_slot = false;
 			{
-				const auto& interface_desc = interface.altsetting[j];
-				for (auto k = 0; k < interface_desc.bNumEndpoints; k++)
-				{
-					const auto& endpoint = interface_desc.endpoint[k];
-					if (endpoint.bEndpointAddress & LIBUSB_ENDPOINT_IN)
-						std::get<1>(result) = endpoint.bEndpointAddress;
-					else
-						std::get<2>(result) = endpoint.bEndpointAddress;
-				}
+				std::scoped_lock lk(m_adapters[slot].m_handle_mutex);
+				free_slot = (m_adapters[slot].m_device_handle == nullptr);
+			}
+			if (free_slot)
+			{
+				try_open_adapter(slot, dev);
+				break;
 			}
 		}
-
-		m_libusb->p_libusb_free_config_descriptor(config);
-
-		// start polling
-		int size = 0;
-		uint8_t payload = 0x13;
-		m_libusb->p_libusb_interrupt_transfer(device_handle, std::get<2>(result), &payload, sizeof(payload), &size, 25);
-
-		std::get<0>(result) = device_handle;
-
-		break;
 	}
 
-	m_libusb->p_libusb_free_device_list(devices, 1);
-	return result;
+	libusb_free_device_list(devices, 1);
 }
 
-void GameCubeControllerProvider::reader_thread()
+void GameCubeControllerProvider::scan_thread()
 {
-	SetThreadName("GCControllerAdapter::reader_thread");
-	while (m_running.load(std::memory_order_relaxed))
+	SetThreadName("GCAdapterScan");
+	scan_all_devices();
+
+	while (m_running.load(std::memory_order_acquire))
 	{
-		std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		std::this_thread::yield();
-
-		for(auto& adapter : m_adapters)
+		if (m_hotplug_enabled && m_context)
 		{
-			if (!adapter.m_device_handle)
-				continue;
+			timeval tv{0, 250000}; // 250ms so shutdown is responsive
+			libusb_handle_events_timeout_completed(m_context, &tv, nullptr);
 
-			std::array<uint8_t, 37> data{};
-			int read;
-			const int result = m_libusb->p_libusb_interrupt_transfer(adapter.m_device_handle, adapter.m_endpoint_reader, data.data(), static_cast<int>(data.size()), &read, 25);
-			if (result == 0)
+			bool do_scan = false;
 			{
-				/*
-				byte 1
-					0x10 NORMAL STATE
-					0x20 WAVEBIRD STATE
-					0x04 RUMBLE POWER
-				 */
-				for (int i = 0; i < 4; ++i)
+				std::scoped_lock lk(m_scan_mutex);
+				do_scan = m_scan_requested;
+				m_scan_requested = false;
+			}
+			// Reap any adapter whose reader thread exited due to transfer errors
+			for (uint32 i = 0; i < kMaxAdapters; ++i)
+			{
+				if (!m_adapters[i].m_reader_running.load(std::memory_order_acquire) &&
+				    m_adapters[i].m_status.load(std::memory_order_acquire) == AdapterStatus::Detected)
 				{
-					GCState state;
-					state.valid = true;
-					state.button = *(uint16*)&data[1 + (i * 9) + 1];
-					state.lstick_x = data[1 + (i * 9) + 3];
-					state.lstick_y = data[1 + (i * 9) + 4];
-					state.rstick_x = data[1 + (i * 9) + 5];
-					state.rstick_y = data[1 + (i * 9) + 6];
-					state.lstick = data[1 + (i * 9) + 7];
-					state.rstick = data[1 + (i * 9) + 8];
-
-					std::scoped_lock lock(adapter.m_state_mutex);
-					adapter.m_rumble_connected = HAS_FLAG(data[1], 4);
-					adapter.m_states[i] = state;
+					close_adapter(i);
+					do_scan = true;
 				}
 			}
-			else if (result == LIBUSB_ERROR_NO_DEVICE || result == LIBUSB_ERROR_IO)
+			if (do_scan)
+				scan_all_devices();
+		}
+		else
+		{
+			std::unique_lock lk(m_scan_mutex);
+			m_scan_cond.wait_for(lk, std::chrono::milliseconds(1000), [this] {
+				return !m_running.load(std::memory_order_relaxed) || m_scan_requested;
+			});
+			m_scan_requested = false;
+			lk.unlock();
+
+			if (!m_running.load(std::memory_order_acquire))
+				break;
+
+			for (uint32 i = 0; i < kMaxAdapters; ++i)
 			{
-				cemuLog_log(LogType::Force, "libusb error {} at libusb_interrupt_transfer: {}", result, m_libusb->p_libusb_error_name(result));
-				if (const auto handle = adapter.m_device_handle.exchange(nullptr))
-					m_libusb->p_libusb_close(handle);
+				if (!m_adapters[i].m_reader_running.load(std::memory_order_acquire) &&
+				    m_adapters[i].m_status.load(std::memory_order_acquire) == AdapterStatus::Detected)
+				{
+					close_adapter(i);
+				}
 			}
-			else { cemuLog_log(LogType::Force, "libusb error {} at libusb_interrupt_transfer: {}", result, m_libusb->p_libusb_error_name(result)); }
+			scan_all_devices();
 		}
 	}
+}
+
+void GameCubeControllerProvider::process_input_payload(uint32 adapter_index, const uint8_t* data, size_t size)
+{
+	if (size != GameCube::kAdapterInputPayloadSize || data[0] != GameCube::kAdapterReportId)
+		return;
+
+	const auto now = GameCube::Clock::now();
+	const ReportHook hook = m_report_hook.load(std::memory_order_acquire);
+	std::array<std::optional<GameCube::PadStatus>, kMaxIndex> hook_reports{};
+
+	auto& adapter = m_adapters[adapter_index];
+	{
+		std::scoped_lock lk(adapter.m_state_mutex);
+		bool any_rumble_power = false;
+
+		for (uint32 port = 0; port < kMaxIndex; ++port)
+		{
+			const uint8_t* portBytes = data + 1 + port * 9;
+			GameCube::PadStatus pad = GameCube::DecodePortPayload(portBytes);
+			any_rumble_power |= pad.rumblePower;
+
+			auto& ps = adapter.m_ports[port];
+			if (pad.type != GameCube::ControllerType::None && ps.controller_type == GameCube::ControllerType::None)
+			{
+				GameCube::PadStatus originPad = pad;
+				originPad.isOrigin = true;
+				if (GameCube::HeldSticksToRest(originPad))
+				{
+					cemuLog_log(LogType::Force,
+						"[GCAdapter] Adapter #{} port {} connected with held stick ({},{}, C {},{}); clamped origin to ({},{}, C {},{})",
+						adapter_index, port + 1,
+						pad.stickX, pad.stickY, pad.cStickX, pad.cStickY,
+						originPad.stickX, originPad.stickY, originPad.cStickX, originPad.cStickY);
+				}
+				else
+				{
+					cemuLog_log(LogType::Force,
+						"[GCAdapter] Adapter #{} port {} connected (type={}, origin stick={},{}, C={},{}, L={}, R={})",
+						adapter_index, port + 1,
+						pad.type == GameCube::ControllerType::Wireless ? "WaveBird" : "Wired",
+						originPad.stickX, originPad.stickY, originPad.cStickX, originPad.cStickY,
+						originPad.triggerL, originPad.triggerR);
+				}
+				ps.origin = originPad;
+				ps.is_new_connection = true;
+				ps.history.Clear();
+			}
+			else if (pad.type == GameCube::ControllerType::None && ps.controller_type != GameCube::ControllerType::None)
+			{
+				cemuLog_log(LogType::Force, "[GCAdapter] Adapter #{} port {} disconnected", adapter_index, port + 1);
+				ps.is_new_connection = false;
+				ps.history.Clear();
+			}
+
+			ps.controller_type = pad.type;
+			ps.status = pad;
+			ps.history.Push(now, pad);
+
+			if (hook && pad.type != GameCube::ControllerType::None && !ps.is_new_connection)
+				hook_reports[port] = pad;
+		}
+		adapter.m_rumble_connected = any_rumble_power;
+	}
+
+	if (hook)
+	{
+		for (uint32 port = 0; port < kMaxIndex; ++port)
+		{
+			if (hook_reports[port])
+				hook(adapter_index, port, *hook_reports[port], now);
+		}
+	}
+}
+
+void GameCubeControllerProvider::reader_thread_for(uint32 adapter_index)
+{
+	SetThreadName("GCAdapterRead");
+	auto& adapter = m_adapters[adapter_index];
+
+	libusb_device_handle* handle = nullptr;
+	uint8 ep_in = 0x81;
+	{
+		std::scoped_lock lk(adapter.m_handle_mutex);
+		handle = adapter.m_device_handle;
+		ep_in = adapter.m_endpoint_reader;
+	}
+	if (!handle)
+	{
+		adapter.m_reader_running.store(false, std::memory_order_release);
+		return;
+	}
+
+	auto last_ok = GameCube::Clock::now();
+	auto rate_start = GameCube::Clock::now();
+	int rate_count = 0;
+	bool last_failed = false;
+
+	std::array<uint8_t, GameCube::kAdapterInputPayloadSize> buf{};
+
+	while (m_running.load(std::memory_order_acquire) && adapter.m_reader_running.load(std::memory_order_acquire))
+	{
+		int payload_size = 0;
+		const auto t0 = GameCube::Clock::now();
+		const int rc = libusb_interrupt_transfer(handle, ep_in, buf.data(), static_cast<int>(buf.size()), &payload_size, kUsbTimeoutMs);
+		const auto t1 = GameCube::Clock::now();
+
+		const double elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		if (elapsed_ms > 15.0)
+			adapter.m_consecutive_slow_transfers.fetch_add(1, std::memory_order_relaxed);
+		else
+			adapter.m_consecutive_slow_transfers.store(0, std::memory_order_relaxed);
+
+		if (rc == LIBUSB_SUCCESS)
+		{
+			process_input_payload(adapter_index, buf.data(), static_cast<size_t>(payload_size));
+			last_ok = t1;
+			last_failed = false;
+
+			if (++rate_count == kPollRateSampleCount)
+			{
+				const double dt_s = std::chrono::duration<double>(t1 - rate_start).count();
+				if (dt_s > 0.0)
+					adapter.m_poll_rate.store(static_cast<double>(kPollRateSampleCount) / dt_s, std::memory_order_relaxed);
+				rate_start = t1;
+				rate_count = 0;
+			}
+		}
+		else
+		{
+			if (rc == LIBUSB_ERROR_NO_DEVICE)
+			{
+				cemuLog_log(LogType::Force, "[GCAdapter] Adapter #{} removed during read", adapter_index);
+				break;
+			}
+			if (last_failed)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			else if (rc != LIBUSB_ERROR_TIMEOUT)
+				cemuLog_log(LogType::Force, "[GCAdapter] Read error on adapter #{}: {}", adapter_index, libusb_strerror(static_cast<libusb_error>(rc)));
+			last_failed = true;
+
+			if (std::chrono::duration_cast<std::chrono::milliseconds>(t1 - last_ok).count() > 500)
+			{
+				cemuLog_log(LogType::Force, "[GCAdapter] Adapter #{} transfers failing >500ms, resetting", adapter_index);
+				break;
+			}
+		}
+	}
+
+	adapter.m_poll_rate.store(0.0, std::memory_order_relaxed);
+	adapter.m_reader_running.store(false, std::memory_order_release);
+
+	std::scoped_lock slk(m_scan_mutex);
+	m_scan_requested = true;
+	m_scan_cond.notify_all();
 }
 
 void GameCubeControllerProvider::writer_thread()
 {
-	SetThreadName("GCControllerAdapter::writer_thread");
+	SetThreadName("GCAdapterWrite");
 
-	std::array<std::array<bool, 4>, kMaxAdapters> rumble_states{};
-
-	while (m_running.load(std::memory_order_relaxed))
+	while (m_running.load(std::memory_order_acquire))
 	{
-		std::unique_lock lock(m_writer_mutex);
-		if (!m_rumble_changed && m_writer_cond.wait_for(lock, std::chrono::milliseconds(250)) == std::cv_status::timeout)
-		{
-			if (!m_running)
-				return;
+		std::unique_lock lk(m_writer_mutex);
+		m_writer_cond.wait_for(lk, std::chrono::milliseconds(250), [this] {
+			return !m_running.load(std::memory_order_relaxed) || m_rumble_changed;
+		});
+		if (!m_running.load(std::memory_order_acquire))
+			break;
 
-			continue;
-		}
+		m_rumble_changed = false;
 
-		bool cmd_sent = false;
-		for (size_t i = 0; i < kMaxAdapters; ++i)
+		for (uint32 i = 0; i < kMaxAdapters; ++i)
 		{
 			auto& adapter = m_adapters[i];
-			if (!adapter.m_device_handle)
+			if (adapter.m_rumble_states == adapter.m_last_sent_rumble)
 				continue;
 
-			if (adapter.rumble_states == rumble_states[i])
-				continue;
+			const std::array<uint8_t, GameCube::kAdapterRumblePayloadSize> payload{
+				0x11,
+				adapter.m_rumble_states[0],
+				adapter.m_rumble_states[1],
+				adapter.m_rumble_states[2],
+				adapter.m_rumble_states[3],
+			};
+			adapter.m_last_sent_rumble = adapter.m_rumble_states;
+			lk.unlock();
 
-			rumble_states[i] = adapter.rumble_states;
-			m_rumble_changed = false;
-			lock.unlock();
+			libusb_device_handle* handle = nullptr;
+			uint8 ep_out = 0x02;
+			{
+				std::scoped_lock hlk(adapter.m_handle_mutex);
+				handle = adapter.m_device_handle;
+				ep_out = adapter.m_endpoint_writer;
+			}
+			if (handle && adapter.m_status.load(std::memory_order_acquire) == AdapterStatus::Detected)
+			{
+				int written = 0;
+				const int rc = libusb_interrupt_transfer(
+					handle, ep_out,
+					const_cast<uint8_t*>(payload.data()),
+					static_cast<int>(payload.size()),
+					&written, kUsbTimeoutMs);
+				if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NO_DEVICE)
+				{
+					cemuLog_log(LogType::Force, "[GCAdapter] Rumble write error on adapter #{}: {}",
+						i, libusb_strerror(static_cast<libusb_error>(rc)));
+				}
+			}
 
-			std::array<uint8, 5> rumble{ 0x11, rumble_states[i][0],rumble_states[i][1],rumble_states[i][2], rumble_states[i][3] };
-
-			int written;
-			const int result = m_libusb->p_libusb_interrupt_transfer(adapter.m_device_handle, adapter.m_endpoint_writer, rumble.data(), static_cast<int>(rumble.size()), &written, 25);
-			if (result != 0) { cemuLog_log(LogType::Force, "libusb error {} at libusb_interrupt_transfer: {}", result, m_libusb->p_libusb_error_name(result)); }
-			cmd_sent = true;
-
-			lock.lock();
-		}
-
-		if(cmd_sent)
-		{
-			lock.unlock();
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			lk.lock();
 		}
 	}
 }
 
-int GameCubeControllerProvider::hotplug_event(libusb_context* ctx, libusb_device* dev, libusb_hotplug_event event, void* user_data)
+void GameCubeControllerProvider::on_hotplug_event(libusb_device* dev, bool arrived)
 {
-	auto* thisptr = static_cast<GameCubeControllerProvider*>(user_data);
-	if (LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED == event)
+	if (!m_running.load(std::memory_order_relaxed))
+		return;
+
+	if (arrived)
 	{
-		for (auto i = 0; i < kMaxAdapters; ++i)
+		std::scoped_lock lk(m_scan_mutex);
+		m_scan_requested = true;
+		m_scan_cond.notify_all();
+	}
+	else
+	{
+		for (uint32 i = 0; i < kMaxAdapters; ++i)
 		{
-			if (thisptr->m_adapters[i].m_device_handle)
-				continue;
-
-			auto device = thisptr->fetch_usb_device(i);
-			if (std::get<0>(device))
+			bool match = false;
 			{
-				thisptr->m_adapters[i].m_endpoint_reader = std::get<1>(device);
-				thisptr->m_adapters[i].m_endpoint_writer = std::get<2>(device);
-
-				thisptr->m_adapters[i].m_device_handle = std::get<0>(device);
+				std::scoped_lock lk(m_adapters[i].m_handle_mutex);
+				match = (m_adapters[i].m_device == dev);
+			}
+			if (match)
+			{
+				m_adapters[i].m_reader_running.store(false, std::memory_order_release);
+				std::scoped_lock lk(m_scan_mutex);
+				m_scan_requested = true;
+				m_scan_cond.notify_all();
 			}
 		}
 	}
-	/*else
-	{
-		const auto device_handle = thisptr->m_device_handle.exchange(nullptr);
-		if (device_handle)
-			thisptr->m_libusb->p_libusb_close(device_handle);
-	}*/
-
-	return 0;
 }
+
+namespace
+{
+	int LIBUSB_CALL GCAdapterHotplugTrampoline(
+		libusb_context* /*ctx*/, libusb_device* dev, libusb_hotplug_event event, void* user_data)
+	{
+		auto* self = static_cast<GameCubeControllerProvider*>(user_data);
+		if (self)
+			self->on_hotplug_event(dev, event == LIBUSB_HOTPLUG_EVENT_DEVICE_ARRIVED);
+		return 0;
+	}
+} // namespace
 
 #endif

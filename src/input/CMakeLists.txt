@@ -15,6 +15,7 @@ add_library(CemuInput
 	api/DSU/DSUControllerProvider.h
 	api/DSU/DSUMessages.h
 	api/DSU/DSUMessages.cpp
+	api/GameCube/GCPadStatus.h
 	api/Keyboard/KeyboardControllerProvider.h
 	api/Keyboard/KeyboardControllerProvider.cpp
 	api/Keyboard/KeyboardController.cpp
@@ -44,6 +45,14 @@ if (ENABLE_LIBUSB)
 		api/GameCube/GameCubeControllerProvider.cpp
 		api/GameCube/GameCubeController.h
 	)
+	if (UNIX AND NOT APPLE)
+		find_package(PkgConfig REQUIRED)
+		pkg_check_modules(libusb REQUIRED IMPORTED_TARGET libusb-1.0)
+		target_link_libraries(CemuInput PUBLIC PkgConfig::libusb)
+	else()
+		find_package(libusb MODULE REQUIRED)
+		target_link_libraries(CemuInput PUBLIC libusb::libusb)
+	endif()
 endif()
 
 if(WIN32)

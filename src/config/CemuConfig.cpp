@@ -289,6 +289,13 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	emulated_usb_devices.emulate_skylander_portal = usbdevices.get("EmulateSkylanderPortal", emulated_usb_devices.emulate_skylander_portal);
 	emulated_usb_devices.emulate_infinity_base = usbdevices.get("EmulateInfinityBase", emulated_usb_devices.emulate_infinity_base);
 	emulated_usb_devices.emulate_dimensions_toypad = usbdevices.get("EmulateDimensionsToypad", emulated_usb_devices.emulate_dimensions_toypad);
+	emulated_usb_devices.emulate_gamecube_adapter = usbdevices.get("EmulateGameCubeAdapter", emulated_usb_devices.emulate_gamecube_adapter);
+	emulated_usb_devices.gamecube_adapter_map_controllers = usbdevices.get("GameCubeAdapterMapControllers", emulated_usb_devices.gamecube_adapter_map_controllers);
+	for (size_t i = 0; i < 4; ++i)
+	{
+		std::string key = fmt::format("GameCubeAdapterRumble{}", i + 1);
+		emulated_usb_devices.gamecube_adapter_rumble[i] = usbdevices.get(key.c_str(), emulated_usb_devices.gamecube_adapter_rumble[i]);
+	}
 
 	return parser;
 }
@@ -454,6 +461,13 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	usbdevices.set("EmulateSkylanderPortal", emulated_usb_devices.emulate_skylander_portal.GetValue());
 	usbdevices.set("EmulateInfinityBase", emulated_usb_devices.emulate_infinity_base.GetValue());
 	usbdevices.set("EmulateDimensionsToypad", emulated_usb_devices.emulate_dimensions_toypad.GetValue());
+	usbdevices.set("EmulateGameCubeAdapter", emulated_usb_devices.emulate_gamecube_adapter.GetValue());
+	usbdevices.set("GameCubeAdapterMapControllers", emulated_usb_devices.gamecube_adapter_map_controllers.GetValue());
+	for (size_t i = 0; i < 4; ++i)
+	{
+		std::string key = fmt::format("GameCubeAdapterRumble{}", i + 1);
+		usbdevices.set(key.c_str(), emulated_usb_devices.gamecube_adapter_rumble[i].GetValue());
+	}
 
 	return config;
 }

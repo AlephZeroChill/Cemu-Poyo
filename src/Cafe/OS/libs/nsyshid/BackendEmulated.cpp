@@ -1,6 +1,7 @@
 #include "BackendEmulated.h"
 
 #include "Dimensions.h"
+#include "GameCubeAdapter.h"
 #include "Infinity.h"
 #include "Skylander.h"
 #include "config/CemuConfig.h"
@@ -50,6 +51,13 @@ namespace nsyshid::backend::emulated
 			cemuLog_logDebug(LogType::Force, "Attaching Emulated Toypad");
 			// Add Dimensions Toypad
 			auto device = std::make_shared<DimensionsToypadDevice>();
+			AttachDevice(device);
+		}
+		if (GameCubeAdapterDevice::IsEmulationEnabled() && !FindDeviceById(GameCubeAdapterDevice::kVendorId, GameCubeAdapterDevice::kProductId))
+		{
+			cemuLog_log(LogType::Force, "[GCAdapter] Attaching Emulated Wii U GameCube Adapter (057e:0337)");
+			auto device = std::make_shared<GameCubeAdapterDevice>();
+			SetActiveGameCubeAdapter(device);
 			AttachDevice(device);
 		}
 	}
