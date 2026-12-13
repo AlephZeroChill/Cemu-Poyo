@@ -25,6 +25,11 @@ namespace Rollback
 	// True while re-simulating rolled-back frames (enables GPU-skip and audio output mute).
 	bool IsResimulating();
 
+	// Opt-in via CEMU_ROLLBACK_SKIP_DSP=1: skip AX audio/DSP frame ticks during silent resimulation.
+	// Cuts ~0.8-1.0 ms/frame on software-DSP games (e.g. Smash 4 Core 2), at the cost of diverging
+	// guest audio RAM/timebase between peers (incompatible with full-RAM GekkoNet desync hashing).
+	bool IsSkipDspOnResimEnabled();
+
 	// Ensure a guest RAM buffer is writable before host OS syscalls (e.g. fread/read) write into it.
 	void EnsureWritable(void* ptr, size_t size);
 

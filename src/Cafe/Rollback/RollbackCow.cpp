@@ -1994,32 +1994,44 @@ namespace Rollback
 	void CowTracker::LogRamDiff(const std::unordered_map<uint32_t, std::vector<uint8_t>>& refPages) const
 	{
 		const Impl& t = *m_impl;
-		size_t diffPages = 0;
+		std::vector<uint32_t> diffList;
 		for (const auto& [pg, refBuf] : refPages)
 		{
 			const uint8_t* cur = t.memBase + (static_cast<size_t>(pg) << 12);
 			if (std::memcmp(cur, refBuf.data(), kPageSize) != 0)
+				diffList.push_back(pg);
+		}
+		std::sort(diffList.begin(), diffList.end());
+		// Log contiguous ranges of differing pages
+		size_t idx = 0;
+		while (idx < diffList.size())
+		{
+			uint32_t startPg = diffList[idx];
+			uint32_t endPg = startPg;
+			while (idx + 1 < diffList.size() && diffList[idx + 1] == endPg + 1)
 			{
-				if (diffPages < 12)
-				{
-					for (size_t off = 0; off < kPageSize; off += 4)
-					{
-						uint32_t a, b;
-						std::memcpy(&a, refBuf.data() + off, 4);
-						std::memcpy(&b, cur + off, 4);
-						if (a != b)
-						{
-							cemuLog_log(LogType::Force, "[RollbackDiff] guest 0x{:08x}: runA=0x{:08x} runB=0x{:08x}",
-								(pg << 12) + static_cast<uint32_t>(off), a, b);
-							break;
-						}
-					}
-				}
-				++diffPages;
+				++idx;
+				endPg = diffList[idx];
 			}
+			const uint8_t* cur = t.memBase + (static_cast<size_t>(startPg) << 12);
+			const auto& refBuf = refPages.at(startPg);
+			uint32_t firstOff = 0, a = 0, b = 0;
+			for (size_t off = 0; off < kPageSize; off += 4)
+			{
+				std::memcpy(&a, refBuf.data() + off, 4);
+				std::memcpy(&b, cur + off, 4);
+				if (a != b)
+				{
+					firstOff = static_cast<uint32_t>(off);
+					break;
+				}
+			}
+			cemuLog_log(LogType::Force, "[RollbackDiff] range [0x{:08x}, 0x{:08x}) ({} pages) firstDiff=0x{:08x} A=0x{:08x} B=0x{:08x}",
+				startPg << 12, (endPg + 1) << 12, (endPg - startPg + 1), (startPg << 12) + firstOff, a, b);
+			++idx;
 		}
 		cemuLog_log(LogType::Force, "[RollbackDiff] total differing pages in touched set: {} / {}",
-			diffPages, refPages.size());
+			diffList.size(), refPages.size());
 	}
 
 	bool CowTracker::VerifyLiveMatchesShadow(size_t* outDiffPages) const

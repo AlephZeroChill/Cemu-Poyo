@@ -781,7 +781,14 @@ namespace Rollback
 		cfg.input_size = sizeof(WireInput);
 		cfg.state_size = sizeof(uint64_t);
 		cfg.limited_saving = false;
-		cfg.desync_detection = true;
+		const bool skipDsp = Rollback::IsSkipDspOnResimEnabled();
+		cfg.desync_detection = !skipDsp;
+		if (skipDsp)
+		{
+			cemuLog_log(LogType::Force,
+				"[RollbackNet] P{} CEMU_ROLLBACK_SKIP_DSP=1 active: full-RAM GekkoNet desync detection disabled (audio RAM diverges across asymmetric rollbacks)",
+				m_localPlayer);
+		}
 		cfg.check_distance = 15;
 		gekko_start(m_gekko, &cfg);
 

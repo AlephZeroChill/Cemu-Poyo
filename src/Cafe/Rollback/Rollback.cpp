@@ -495,6 +495,15 @@ namespace Rollback
 		return g_resimulating.load(std::memory_order_relaxed);
 	}
 
+	bool IsSkipDspOnResimEnabled()
+	{
+		static const bool s_enabled = []() {
+			const char* v = std::getenv("CEMU_ROLLBACK_SKIP_DSP");
+			return v && v[0] && v[0] != '0';
+		}();
+		return s_enabled;
+	}
+
 	void EnsureWritable(void* ptr, size_t size)
 	{
 		g_cow.EnsureWritableRange(ptr, size);
@@ -517,7 +526,8 @@ namespace Rollback
 		if (!g_active.load(std::memory_order_relaxed))
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
-		uint64_t target = std::min(g_nextVsyncCycle, g_nextAxCycle);
+		const bool skipAx = IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed);
+		uint64_t target = skipAx ? g_nextVsyncCycle : std::min(g_nextVsyncCycle, g_nextAxCycle);
 		const uint64_t hidCycle = nsyshid::Rollback_GetSoonestEventCycle();
 		if (hidCycle < target)
 			target = hidCycle;
@@ -542,7 +552,13 @@ namespace Rollback
 		if (!g_active.load(std::memory_order_relaxed))
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
-		if (cur >= g_nextAxCycle)
+		if (IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed))
+		{
+			// Keep AX schedule aligned with virtual time without queueing AX/DSP work during silent resim.
+			while (cur >= g_nextAxCycle)
+				g_nextAxCycle += kAxPeriodCycles;
+		}
+		else if (cur >= g_nextAxCycle)
 		{
 			g_nextAxCycle += kAxPeriodCycles;
 			snd_core::AXOut_updateDeterministic();
