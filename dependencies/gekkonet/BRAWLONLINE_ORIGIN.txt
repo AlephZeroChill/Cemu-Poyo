@@ -1,0 +1,2 @@
+Vendored from brawlonline.net commit 589564dd8444cc1478b7d81970fa81de6fe540fd (appVersion 0.2.13)
+Includes BrawlOnline extensions: input suggestions (subframe rollback), suggestion judge, late input acceptance, frame limits, and frames-ahead pacing.

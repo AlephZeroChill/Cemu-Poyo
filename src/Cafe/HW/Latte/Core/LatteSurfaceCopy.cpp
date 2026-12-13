@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Core/LatteSurfaceCopy.h"
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/Rollback/Rollback.h"
 
 /* Surface copies are tricky to handle because we simulate unified memory on top of two separate memory systems: RAM and VRAM
  * Cemu may only have texture data in either RAM or VRAM, or both. And doing transfers to or from CPU can quickly become prohibitively expensive
@@ -75,10 +76,27 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	LatteTextureView* sourceView = LatteTC_GetTextureSliceViewOrTryCreate(src.physDataAddr, MPTR_NULL, src.surfaceFormat, Latte::MakeHWTileMode(src.tilemode), rect.x + rect.width, rect.y + rect.height, 1, src.pitch, src.swizzle, src.sliceIndex, 0);
 	if (sourceView == nullptr)
 	{
-		// source texture doesn't exist (yet) in texture cache
-		// operate on RAM instead
-		LatteSurfaceCopy_CopyInRAM(src, dst, rect);
-		return;
+		if (Rollback::IsActive() && dst.tilemode != Latte::E_GX2TILEMODE::TM_LINEAR_SPECIAL)
+		{
+			uint32 srcSurfaceWidth = src.pitch;
+			uint32 srcSurfaceHeight = src.heightInTexels;
+			if (Latte::IsCompressedFormat(src.surfaceFormat))
+			{
+				srcSurfaceWidth *= 4;
+				srcSurfaceHeight *= 4;
+			}
+			auto srcDimBase = src.dim;
+			if (src.dim == Latte::E_DIM::DIM_CUBEMAP)
+				srcDimBase = src.sliceIndex > 0 ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D;
+			sourceView = LatteTexture_CreateMapping(src.physDataAddr, MPTR_NULL, srcSurfaceWidth, srcSurfaceHeight, src.sliceIndex + 1, src.pitch, Latte::MakeHWTileMode(src.tilemode), src.swizzle, 0, 1, src.sliceIndex, 1, src.surfaceFormat, srcDimBase, Latte::IsMSAA(src.dim) ? Latte::E_DIM::DIM_2D_MSAA : Latte::E_DIM::DIM_2D, false);
+		}
+		if (sourceView == nullptr)
+		{
+			// source texture doesn't exist (yet) in texture cache
+			// operate on RAM instead
+			LatteSurfaceCopy_CopyInRAM(src, dst, rect);
+			return;
+		}
 	}
 	LatteTexture_UpdateDataToLatest(sourceView->baseTexture);
 	sourceTexture = sourceView->baseTexture;
@@ -161,7 +179,7 @@ void LatteSurfaceCopy_copySurfaceNew(const LatteSurfaceCopyParam& src, const Lat
 	{
 		shouldReadback = true;
 	}
-	if (shouldReadback)
+	if (shouldReadback && !Rollback::IsActive())
 	{
 		LatteTextureReadback_Initate(destinationView);
 	}

@@ -15,6 +15,7 @@
 
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/TCL/TCL.h" // TCL currently handles the GPU command ringbuffer
+#include "Cafe/Rollback/Rollback.h"
 
 #include <boost/container/small_vector.hpp>
 
@@ -312,7 +313,8 @@ LatteCMDPtr LatteCP_itStreamoutBufferUpdate(LatteCMDPtr cmd, uint32 nWords)
 		// store current offset to memory
 		MPTR virtualAddress = memory_physicalToVirtual(physicalAddressWrite);
 		uint32 bufferOffset = LatteGPUState.contextRegister[mmVGT_STRMOUT_BUFFER_OFFSET_0 + 4 * soIndex];
-		memory_writeU32(virtualAddress + 0x00, bufferOffset);
+		if (!Rollback::IsActive())
+			memory_writeU32(virtualAddress + 0x00, bufferOffset);
 	}
 	else
 	{
@@ -336,6 +338,8 @@ void LatteCP_itSetRegistersGeneric_handleSpecialRanges(uint32 registerStartIndex
 	}
 }
 
+static std::unordered_map<MPTR, uint32> s_rollbackShadowRegs;
+
 template<uint32 TRegisterBase>
 LatteCMDPtr LatteCP_itSetRegistersGeneric(LatteCMDPtr cmd, uint32 nWords)
 {
@@ -358,7 +362,12 @@ LatteCMDPtr LatteCP_itSetRegistersGeneric(LatteCMDPtr cmd, uint32 nWords)
 			uint32 dataWord = LatteReadCMD();
 			MPTR regShadowAddr = shadowAddrs[indexCounter];
 			if (regShadowAddr)
-				*(uint32*)(memory_base + regShadowAddr) = _swapEndianU32(dataWord);
+			{
+				if (Rollback::IsActive())
+					s_rollbackShadowRegs[regShadowAddr] = dataWord;
+				else
+					*(uint32*)(memory_base + regShadowAddr) = _swapEndianU32(dataWord);
+			}
 			outputReg[indexCounter] = dataWord;
 			indexCounter++;
 		}
@@ -409,7 +418,12 @@ bool LatteCP_itSetRegistersGeneric2(LatteCMDPtr cmd, uint32 nWords, TRegRangeCal
 			uint32 dataWord = LatteReadCMD();
 			MPTR regShadowAddr = shadowAddrs[indexCounter];
 			if (regShadowAddr)
-				*(uint32*)(memory_base + regShadowAddr) = _swapEndianU32(dataWord);
+			{
+				if (Rollback::IsActive())
+					s_rollbackShadowRegs[regShadowAddr] = dataWord;
+				else
+					*(uint32*)(memory_base + regShadowAddr) = _swapEndianU32(dataWord);
+			}
 			hasRegChange |= (outputReg[indexCounter] != dataWord);
 			outputReg[indexCounter] = dataWord;
 			indexCounter++;
@@ -702,7 +716,17 @@ LatteCMDPtr LatteCP_itLoadReg(LatteCMDPtr cmd, uint32 nWords, uint32 regBase)
 		for (uint32 f = 0; f < regCount; f++)
 		{
 			LatteGPUState.contextRegisterShadowAddr[regAddr] = regShadowMemAddr;
-			LatteGPUState.contextRegister[regAddr] = memory_read<uint32>(regShadowMemAddr);
+			if (Rollback::IsActive())
+			{
+				auto it = s_rollbackShadowRegs.find(regShadowMemAddr);
+				LatteGPUState.contextRegister[regAddr] = (it != s_rollbackShadowRegs.end())
+					? it->second
+					: memory_read<uint32>(regShadowMemAddr);
+			}
+			else
+			{
+				LatteGPUState.contextRegister[regAddr] = memory_read<uint32>(regShadowMemAddr);
+			}
 			regAddr++;
 			regShadowMemAddr += 4;
 		}
@@ -960,7 +984,8 @@ LatteCMDPtr LatteCP_itHLERequestSwapBuffers(LatteCMDPtr cmd, uint32 nWords)
 	cemu_assert_debug(nWords == 1);
 	MPTR reserved1 = LatteReadCMD();
 	// request flip counter increase (will be increased on next flip)
-	LatteGPUState.flipRequestCount.fetch_add(1);
+	if (!Rollback::IsActive())
+		LatteGPUState.flipRequestCount.fetch_add(1);
 	return cmd;
 }
 

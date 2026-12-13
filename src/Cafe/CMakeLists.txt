@@ -118,6 +118,8 @@ add_library(CemuCafe
   HW/Latte/Core/FrameTelemetry.h
   Rollback/Rollback.cpp
   Rollback/Rollback.h
+  Rollback/RollbackNet.cpp
+  Rollback/RollbackNet.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -660,6 +662,7 @@ target_link_libraries(CemuCafe PRIVATE
   CURL::libcurl
   ih264d
   poyo_runtime
+  GekkoNet
   zstd::zstd
   ${glslang_target}
   PUBLIC

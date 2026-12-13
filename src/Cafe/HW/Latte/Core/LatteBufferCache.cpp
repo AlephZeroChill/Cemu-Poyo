@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
 #include "config/ActiveSettings.h"
@@ -1162,6 +1163,8 @@ private:
 	{
 		uint64 hash{ 0 };
 		bool hasStreamoutData{ false };
+		uint64 streamoutBlockMask{ 0 };
+		std::vector<uint8> streamoutRefPage;
 	};
 
 	MPTR m_rangeBegin;
@@ -1283,7 +1286,47 @@ private:
 
 		sint32 blockBegin = -1;
 		uint64* pagePtrU64 = (uint64*)pageCopy;
-		m_pageInfo[pageIndex].hash = hashPage(pageCopy);
+		auto& pageInfo = m_pageInfo[pageIndex];
+		pageInfo.hash = hashPage(pageCopy);
+		if (pageInfo.streamoutBlockMask != 0 && pageInfo.streamoutRefPage.size() == CACHE_PAGE_SIZE)
+		{
+			const uint64* refU64 = reinterpret_cast<const uint64*>(pageInfo.streamoutRefPage.data());
+			uint64 newMask = pageInfo.streamoutBlockMask;
+			for (sint32 i = 0; i < CACHE_PAGE_SIZE / 16; i++)
+			{
+				const uint64 bit = 1ull << i;
+				if ((newMask & bit) && pagePtrU64[0] == refU64[0] && pagePtrU64[1] == refU64[1])
+				{
+					if (blockBegin != -1)
+					{
+						uint32 uploadRelRangeBegin = blockBegin * 16;
+						uint32 uploadRelRangeEnd = i * 16;
+						cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
+						g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
+						blockBegin = -1;
+					}
+					pagePtrU64 += 2;
+					refU64 += 2;
+					continue;
+				}
+				newMask &= ~bit;
+				if (blockBegin == -1)
+					blockBegin = i;
+				pagePtrU64 += 2;
+				refU64 += 2;
+			}
+			if (blockBegin != -1)
+			{
+				uint32 uploadRelRangeBegin = blockBegin * 16;
+				uint32 uploadRelRangeEnd = CACHE_PAGE_SIZE;
+				cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
+				g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
+			}
+			pageInfo.streamoutBlockMask = newMask;
+			if (newMask == 0)
+				pageInfo.streamoutRefPage.clear();
+			return newMask != 0;
+		}
 		bool hasStreamoutBlocks = false;
 		for (sint32 i = 0; i < CACHE_PAGE_SIZE / 16; i++)
 		{
@@ -1374,6 +1417,28 @@ private:
 
 		auto pageInfo = m_pageInfo.data() + pageIndex;
 		pageInfo->hasStreamoutData = true;
+
+		if (Rollback::IsEnabled())
+		{
+			uint8* guestPage = memory_getPointerFromPhysicalOffset(pageRangeBegin);
+			const uint32 relBegin = rangeBegin - pageRangeBegin;
+			const uint32 relEnd = rangeEnd - pageRangeBegin;
+			if (pageInfo->streamoutRefPage.size() != CACHE_PAGE_SIZE)
+			{
+				pageInfo->streamoutRefPage.resize(CACHE_PAGE_SIZE);
+				std::memcpy(pageInfo->streamoutRefPage.data(), guestPage, CACHE_PAGE_SIZE);
+			}
+			else
+			{
+				std::memcpy(pageInfo->streamoutRefPage.data() + relBegin, guestPage + relBegin, relEnd - relBegin);
+			}
+			const uint32 firstBlock = relBegin >> 4;
+			const uint32 numBlocks = (relEnd - relBegin) >> 4;
+			uint64 mask = (numBlocks >= 64) ? ~0ull : (((1ull << numBlocks) - 1ull) << firstBlock);
+			pageInfo->streamoutBlockMask |= mask;
+			pageInfo->hash = hashPage(guestPage);
+			return;
+		}
 
 		// if the whole page is replaced we can use a cached hash
 		if (pageRangeBegin == rangeBegin && pageRangeEnd == rangeEnd)

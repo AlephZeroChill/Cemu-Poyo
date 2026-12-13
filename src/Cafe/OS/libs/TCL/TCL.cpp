@@ -39,6 +39,13 @@ namespace TCL
 	{
 		if (id == TCLTimestampId::TIMESTAMP_LAST_BUFFER_RETIRED)
 		{
+			if (Rollback::IsActive())
+			{
+				if (!Rollback::IsResimulating())
+					Rollback_WaitGpuIdle();
+				*timestampOut = s_currentRetireMarker;
+				return 0;
+			}
 			MEMPTR<uint32> b;
 			// this is the timestamp of the last buffer that was retired by the GPU
 			stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);

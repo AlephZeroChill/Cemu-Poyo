@@ -1,4 +1,5 @@
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
@@ -7,6 +8,8 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "input/InputManager.h"
+#include "input/emulated/VPADController.h"
 
 #include <algorithm>
 #include <atomic>
@@ -100,7 +103,9 @@ namespace Rollback
 			std::vector<uint8_t> tclBlob;
 			std::vector<uint8_t> audioBlob;
 			std::vector<uint8_t> vpadBlob;
+			std::vector<uint8_t> padscoreBlob;
 			std::vector<uint8_t> latteTimingBlob;
+			std::shared_ptr<H264::RollbackSnapshot> h264Snap;
 		};
 
 		constexpr size_t kChunkShift = 16;
@@ -192,6 +197,19 @@ namespace Rollback
 			return acc == 0;
 		}
 
+		inline uint64_t HashPageContribution(uint32_t pageIdx, const uint8_t* p) noexcept
+		{
+			if (IsZeroPage(p))
+				return 0;
+			uint64_t h = Mix64(0x9E3779B97F4A7C15ULL, pageIdx);
+			return HashBytes(h, p, kPageSize);
+		}
+
+		inline uint32_t FoldHash64(uint64_t h) noexcept
+		{
+			return static_cast<uint32_t>(h ^ (h >> 32));
+		}
+
 		class RollbackMemory
 		{
 		public:
@@ -219,6 +237,7 @@ namespace Rollback
 
 				const uint64_t t0 = NowNs();
 				size_t copiedPages = 0;
+				m_ramXorHash = 0;
 				std::vector<page_region> regions(8192);
 				for (const auto& sp : m_spans)
 				{
@@ -243,6 +262,8 @@ namespace Rollback
 							const uint64_t off = regions[i].start - reinterpret_cast<uintptr_t>(memory_base);
 							const size_t len = static_cast<size_t>(regions[i].end - regions[i].start);
 							std::memcpy(m_mirror + off, memory_base + off, len);
+							for (size_t po = 0; po < len; po += kPageSize)
+								m_ramXorHash ^= HashPageContribution(static_cast<uint32_t>((off + po) >> 12), m_mirror + off + po);
 							copiedPages += len / kPageSize;
 						}
 						if (arg.walk_end <= cur)
@@ -413,8 +434,10 @@ namespace Rollback
 							out.pages.emplace_back();
 							UndoPage& up = out.pages.back();
 							up.pageIdx = static_cast<uint32_t>(off >> 12);
+							m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
 							std::memcpy(up.oldBytes, m_mirror + off, kPageSize);
 							std::memcpy(m_mirror + off, memory_base + off, kPageSize);
+							m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
 						}
 					}
 				}
@@ -440,10 +463,14 @@ namespace Rollback
 				{
 					const size_t off = static_cast<size_t>(up.pageIdx) << 12;
 					EnsureWritableRange(memory_base + off, kPageSize);
+					m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
 					std::memcpy(memory_base + off, up.oldBytes, kPageSize);
 					std::memcpy(m_mirror + off, up.oldBytes, kPageSize);
+					m_ramXorHash ^= HashPageContribution(up.pageIdx, m_mirror + off);
 				}
 			}
+
+			uint64_t GetRamXorHash() const noexcept { return m_ramXorHash; }
 
 			uint64_t HashResidentRam()
 			{
@@ -551,7 +578,8 @@ namespace Rollback
 					if (id == MMU_MEM_AREA_ID::CODE_MAIN ||
 						id == MMU_MEM_AREA_ID::CODE_TRAMPOLINE ||
 						id == MMU_MEM_AREA_ID::CODE_LOW0 ||
-						id == MMU_MEM_AREA_ID::CODE_CAVE)
+						id == MMU_MEM_AREA_ID::CODE_CAVE ||
+						id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 						continue;
 					m_spans.push_back({r->getBase(), r->getSize()});
 				}
@@ -559,12 +587,13 @@ namespace Rollback
 
 			uint8_t* m_mirror = nullptr;
 			int m_pagemapFd = -1;
-			int m_clearRefsFd = -1;
+			uint64_t m_ramXorHash = 0;
 			std::vector<WritableSpan> m_spans;
 		};
 
 		// Global rollback state (only mutated on OSSched[core=0] thread)
 		std::atomic<bool> g_active{false};
+		std::atomic<bool> g_sessionRunning{false};
 		std::atomic<bool> g_resimulating{false};
 		std::atomic<bool> g_pendingBoundary{false};
 		std::atomic<uint64_t> g_virtualCycles{0};
@@ -575,6 +604,14 @@ namespace Rollback
 
 		RollbackMemory g_mem;
 		std::deque<FrameSnapshot> g_history;
+
+		// BrawlOnline / GekkoNet networked rollback state
+		RollbackNet g_net;
+		std::vector<GekkoAdvanceOp> g_netOps;
+		size_t g_netOpCursor = 0;
+		GekkoAdvanceOp g_activeNetOp{};
+		bool g_hasActiveNetOp = false;
+		bool g_netFinishedLogged = false;
 
 		// Self-test state machine (CEMU_ROLLBACK_TEST=1)
 		enum class TestPhase : uint8_t
@@ -620,6 +657,8 @@ namespace Rollback
 			if (inited)
 				return;
 			inited = true;
+			if (g_net.InitFromEnv())
+				return;
 			const char* testEnv = std::getenv("CEMU_ROLLBACK_TEST");
 			if (testEnv && testEnv[0] != '\0' && testEnv[0] != '0')
 			{
@@ -627,6 +666,25 @@ namespace Rollback
 				if (const char* sf = std::getenv("CEMU_ROLLBACK_START_FRAME"); sf && *sf)
 					g_test.startBootFrame = std::strtoull(sf, nullptr, 10);
 			}
+		}
+
+		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
+		{
+			PadInput out{};
+			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
+				return out;
+			if (const auto controller = InputManager::instance().get_vpad_controller(0))
+			{
+				VPADStatus_t st{};
+				BtnRepeat dummyRepeat{};
+				controller->VPADRead(st, dummyRepeat);
+				out.buttons = static_cast<uint32_t>(st.hold) & 0xFFFFu;
+				out.lx = static_cast<float>(st.leftStick.x);
+				out.ly = static_cast<float>(st.leftStick.y);
+				out.rx = static_cast<float>(st.rightStick.x);
+				out.ry = static_cast<float>(st.rightStick.y);
+			}
+			return out;
 		}
 
 		void CaptureSnapshot(FrameSnapshot& snap, int32_t coreIndex, bool captureMemoryDelta)
@@ -653,7 +711,9 @@ namespace Rollback
 			TCL::Rollback_CaptureState(snap.tclBlob);
 			snd_core::Rollback_CaptureState(snap.audioBlob);
 			vpad::Rollback_CaptureState(snap.vpadBlob);
+			padscore::Rollback_CaptureState(snap.padscoreBlob);
 			LatteTiming_CaptureRollbackState(snap.latteTimingBlob);
+			snap.h264Snap = H264::Rollback_CaptureState();
 
 			if (captureMemoryDelta && g_test.phase == TestPhase::StressLoop && !g_resimulating.load(std::memory_order_relaxed))
 			{
@@ -710,7 +770,9 @@ namespace Rollback
 			TCL::Rollback_RestoreState(snap.tclBlob);
 			snd_core::Rollback_RestoreState(snap.audioBlob);
 			vpad::Rollback_RestoreState(snap.vpadBlob);
+			padscore::Rollback_RestoreState(snap.padscoreBlob);
 			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
+			H264::Rollback_RestoreState(snap.h264Snap);
 
 			const double ms = (double)(NowNs() - t0) / 1e6;
 			if (g_test.phase == TestPhase::StressLoop)
@@ -742,6 +804,29 @@ namespace Rollback
 			return (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]);
 		}();
 		return enabled;
+	}
+
+	bool IsNetEnabled()
+	{
+		static const bool netEnabled = [] {
+			const char* c = std::getenv("CEMU_NET_PEER");
+			return c && c[0] != '\0';
+		}();
+		return netEnabled;
+	}
+
+	void InitDeterministicBootClock()
+	{
+		if (!IsNetEnabled())
+			return;
+		InitConfigOnce();
+		constexpr uint64_t kBootStartCycles = 1'000'000'000ULL;
+		g_virtualCycles.store(kBootStartCycles, std::memory_order_relaxed);
+		g_nextVsyncCycle = kBootStartCycles + kVsyncPeriodCycles;
+		g_nextAxCycle = kBootStartCycles + kAxPeriodCycles;
+		g_active.store(true, std::memory_order_seq_cst);
+		cemuLog_log(LogType::Force, "[RollbackNet] Deterministic boot clock armed from frame 0 (startBootFrame={})",
+			g_net.StartBootFrame());
 	}
 
 	bool IsActive()
@@ -828,7 +913,12 @@ namespace Rollback
 
 	bool TryGetRollbackInput(int32_t channel, PadInput& out)
 	{
-		if (!g_active.load(std::memory_order_relaxed) || channel != 0)
+		if (g_net.IsConnected() && g_hasActiveNetOp && (channel == 0 || channel == 1))
+		{
+			out = g_activeNetOp.inputs[channel];
+			return true;
+		}
+		if (!g_sessionRunning.load(std::memory_order_relaxed) || channel != 0)
 			return false;
 		if (g_test.phase == TestPhase::RunA || g_test.phase == TestPhase::RunBVerify)
 		{
@@ -864,8 +954,55 @@ namespace Rollback
 		InitConfigOnce();
 		g_bootSwapCount++;
 
-		if (!g_active.load(std::memory_order_relaxed))
+		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
+			if (g_net.IsConfigured())
+			{
+				if (g_bootSwapCount < g_net.StartBootFrame())
+					return;
+				// Freeze GPU & precompile, initialize 64KiB mprotect mirror, and run BrawlOnline/GekkoNet handshake!
+				TCL::Rollback_WaitGpuIdle();
+				if (PoyoBridge::IsEnabled())
+					PoyoBridge::WaitForPrecompile();
+				if (!g_mem.Init())
+					return;
+				g_simFrame = 0;
+				g_history.clear();
+				const uint64_t ramHash0 = g_mem.GetRamXorHash();
+				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
+				if (!g_net.StartSession(ramHash0, thrHash0))
+					return;
+				g_sessionRunning.store(true, std::memory_order_release);
+
+				// Drive the very first GekkoNet step (Save(0) + Advance(0)) before leaving HandleBoundary!
+				auto onSave = [&](int32_t frame, uint32_t* checksumOut) {
+					const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
+					g_simFrame = fKey;
+					if (g_history.empty() || g_history.back().simFrame != fKey)
+					{
+						FrameSnapshot snap;
+						CaptureSnapshot(snap, coreIndex, !g_history.empty());
+						g_history.push_back(std::move(snap));
+						while (g_history.size() > kMaxHistoryFrames)
+							g_history.pop_front();
+					}
+					if (checksumOut)
+						*checksumOut = FoldHash64(g_mem.GetRamXorHash() ^ coreinit::Rollback_HashThreads());
+				};
+				auto onLoad = [&](int32_t frame) -> bool {
+					return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex);
+				};
+				PadInput in0 = SampleLocalNetInput(0, 0.0);
+				if (g_net.StepSession(in0, onSave, onLoad, g_netOps))
+				{
+					g_netOpCursor = 0;
+					g_activeNetOp = g_netOps[0];
+					g_hasActiveNetOp = true;
+					g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
+					g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
+				}
+				return;
+			}
 			if (g_test.phase == TestPhase::WaitingStart && g_bootSwapCount >= g_test.startBootFrame)
 			{
 				// Freeze virtual clock and disable async host/timed VSync BEFORE waiting for GPU
@@ -886,6 +1023,7 @@ namespace Rollback
 					g_test.phase = TestPhase::Done;
 					return;
 				}
+				g_sessionRunning.store(true, std::memory_order_release);
 				g_simFrame = 0;
 				g_history.clear();
 
@@ -908,6 +1046,85 @@ namespace Rollback
 		// Active rollback session: drain GPU on rendered frames before scanning dirty pages.
 		if (!g_resimulating.load(std::memory_order_relaxed))
 			TCL::Rollback_WaitGpuIdle();
+
+		// ---- BrawlOnline / GekkoNet networked rollback loop ----
+		if (g_net.IsConnected())
+		{
+			auto saveFrameSlot = [&](int32_t frame, uint32_t* checksumOut) {
+				const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
+				g_simFrame = fKey;
+				if (g_history.empty() || g_history.back().simFrame != fKey)
+				{
+					FrameSnapshot snap;
+					CaptureSnapshot(snap, coreIndex, true);
+					g_history.push_back(std::move(snap));
+					while (g_history.size() > kMaxHistoryFrames)
+						g_history.pop_front();
+				}
+				if (checksumOut)
+				{
+					const uint64_t rh = g_mem.GetRamXorHash();
+					const uint64_t th = coreinit::Rollback_HashThreads();
+					*checksumOut = FoldHash64(rh ^ th);
+				}
+			};
+
+			// Complete any SaveEvent deferred until after the just-finished AdvanceEvent.
+			if (g_hasActiveNetOp && g_activeNetOp.saveAfter)
+			{
+				saveFrameSlot(g_activeNetOp.saveFrame, g_activeNetOp.checksumOut);
+			}
+
+			// Continue executing remaining ops in the current GekkoNet rollback burst, if any.
+			if (g_netOpCursor + 1 < g_netOps.size())
+			{
+				g_netOpCursor++;
+				g_activeNetOp = g_netOps[g_netOpCursor];
+				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
+				g_resimulating.store(g_netOpCursor + 1 < g_netOps.size(), std::memory_order_relaxed);
+				return;
+			}
+
+			// Finished the current frame/burst! Check if test session frame target is reached.
+			const uint64_t completedFrames = g_net.Stats().framesSimulated;
+			if (!g_netFinishedLogged && g_net.SessionFrames() > 0 && completedFrames >= g_net.SessionFrames())
+			{
+				g_netFinishedLogged = true;
+				g_net.LogSummary();
+			}
+			if (g_netFinishedLogged && g_net.SessionFrames() > 0 && completedFrames >= g_net.SessionFrames() + 20)
+			{
+				if (const char* ae = std::getenv("CEMU_NET_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
+				{
+					g_net.LogSummary();
+					std::_Exit(0);
+				}
+			}
+
+			// Pace to 60 Hz using BrawlOnline's gekko_frames_ahead() AND sample subframe input suggestions at ~1000 Hz!
+			// During the wait between (completedFrames - 1) and completedFrames, the continuous timeline is
+			// t = (completedFrames - 1) + phase, which predicts the button state arriving at completedFrames.
+			const uint64_t nextLocalIdx = completedFrames;
+			const uint64_t curLocalIdx = (completedFrames > 0) ? (completedFrames - 1) : 0;
+			g_net.PaceAndSampleSubframe(nextLocalIdx, [&](double phase) {
+				return SampleLocalNetInput(curLocalIdx, phase);
+			});
+
+			auto onLoad = [&](int32_t frame) -> bool {
+				return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex);
+			};
+
+			const PadInput localIn = SampleLocalNetInput(nextLocalIdx, 0.0);
+			if (g_net.StepSession(localIn, saveFrameSlot, onLoad, g_netOps))
+			{
+				g_netOpCursor = 0;
+				g_activeNetOp = g_netOps[0];
+				g_hasActiveNetOp = true;
+				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
+				g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
+			}
+			return;
+		}
 
 		// Advance simulation frame counter & capture frame delta snapshot.
 		g_simFrame++;

@@ -15,6 +15,8 @@
 #include "Common/cpu_features.h"
 #include "input/InputManager.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/Rollback/Rollback.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/GameInfo.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
@@ -370,19 +372,31 @@ void cemu_initForGame()
 	// input manager apply game profile
 	InputManager::instance().apply_game_profile();
 	// determine cycle offset since 1.1.2000
-	uint64 secondsSince2000_UTC = (uint64)(time(NULL) - 946684800);
-	ppcCyclesSince2000_UTC = secondsSince2000_UTC * (uint64)ESPRESSO_CORE_CLOCK;
-	time_t theTime = (time(NULL) - 946684800);
+	if (Rollback::IsEnabled())
 	{
-		tm* lt = localtime(&theTime);
-#if BOOST_OS_WINDOWS
-		theTime = _mkgmtime(lt);
-#else
-		theTime = timegm(lt);
-#endif
+		// Fixed deterministic epoch (2026-01-01 00:00:00 UTC) so peers across timezones match identically.
+		constexpr uint64 kFixedSecondsSince2000 = 820454400ULL;
+		ppcCyclesSince2000_UTC = kFixedSecondsSince2000 * (uint64)ESPRESSO_CORE_CLOCK;
+		ppcCyclesSince2000 = ppcCyclesSince2000_UTC;
+		ppcCyclesSince2000TimerClock = ppcCyclesSince2000 / 20ULL;
+		Rollback::InitDeterministicBootClock();
 	}
-	ppcCyclesSince2000 = theTime * (uint64)ESPRESSO_CORE_CLOCK;
-	ppcCyclesSince2000TimerClock = ppcCyclesSince2000 / 20ULL;
+	else
+	{
+		uint64 secondsSince2000_UTC = (uint64)(time(NULL) - 946684800);
+		ppcCyclesSince2000_UTC = secondsSince2000_UTC * (uint64)ESPRESSO_CORE_CLOCK;
+		time_t theTime = (time(NULL) - 946684800);
+		{
+			tm* lt = localtime(&theTime);
+#if BOOST_OS_WINDOWS
+			theTime = _mkgmtime(lt);
+#else
+			theTime = timegm(lt);
+#endif
+		}
+		ppcCyclesSince2000 = theTime * (uint64)ESPRESSO_CORE_CLOCK;
+		ppcCyclesSince2000TimerClock = ppcCyclesSince2000 / 20ULL;
+	}
 	PPCTimer_start();
 	// coreinit is bootstrapped first and then the main game executable is loaded
 	RPLLoader_LoadCoreinit();
@@ -393,6 +407,8 @@ void cemu_initForGame()
 	uint32 linkTimeStart = GetTickCount();
 	RPLLoader_UpdateDependencies();
 	RPLLoader_Link();
+	if (Rollback::IsNetEnabled() && PoyoBridge::IsEnabled())
+		PoyoBridge::WaitForPrecompile();
 	RPLLoader_NotifyControlPassedToApplication();
 	uint32 linkTime = GetTickCount() - linkTimeStart;
 	cemuLog_log(LogType::Force, "RPL link time: {}ms", linkTime);

@@ -1,6 +1,55 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "zlib125.h"
 #include "zlib.h"
+#include <unordered_map>
+
+namespace
+{
+	constexpr uint64_t kZlibPtrTag = 0x5A4C494200000000ULL; // "ZLIB" << 32
+	std::unordered_map<uint32_t, size_t> s_zlibStateAllocSizes;
+
+	void ZlibCanonicalizeStateToGuest(void* statePtr)
+	{
+		if (!statePtr || !Rollback::IsEnabled())
+			return;
+		const uint32_t mptr = memory_getVirtualOffsetFromPointer(statePtr);
+		auto it = s_zlibStateAllocSizes.find(mptr);
+		if (it == s_zlibStateAllocSizes.end())
+			return;
+		// Clear the stack-local z_stream* backpointer at +0 (re-populated on next setupHostZStream).
+		*reinterpret_cast<uint64_t*>(statePtr) = 0;
+		const uintptr_t base = reinterpret_cast<uintptr_t>(memory_base);
+		const uintptr_t end = base + 0x100000000ULL;
+		uint64_t* words = reinterpret_cast<uint64_t*>(statePtr);
+		const size_t nWords = it->second / sizeof(uint64_t);
+		for (size_t i = 1; i < nWords; ++i)
+		{
+			const uint64_t v = words[i];
+			if (v >= base && v < end)
+				words[i] = kZlibPtrTag | (v - base);
+		}
+	}
+
+	void ZlibRestoreStateToHost(void* statePtr)
+	{
+		if (!statePtr || !Rollback::IsEnabled())
+			return;
+		const uint32_t mptr = memory_getVirtualOffsetFromPointer(statePtr);
+		auto it = s_zlibStateAllocSizes.find(mptr);
+		if (it == s_zlibStateAllocSizes.end())
+			return;
+		const uintptr_t base = reinterpret_cast<uintptr_t>(memory_base);
+		uint64_t* words = reinterpret_cast<uint64_t*>(statePtr);
+		const size_t nWords = it->second / sizeof(uint64_t);
+		for (size_t i = 1; i < nWords; ++i)
+		{
+			const uint64_t v = words[i];
+			if ((v & 0xFFFFFFFF00000000ULL) == kZlibPtrTag)
+				words[i] = base + (v & 0xFFFFFFFFULL);
+		}
+	}
+}
 
 typedef struct {
 	/* +0x00 */ MEMPTR<uint8>		next_in;     /* next input byte */
@@ -33,16 +82,26 @@ voidpf zcallocWrapper(voidpf opaque, uInt items, uInt size)
 	hCPU->gpr[4] = items;
 	hCPU->gpr[5] = size;
 	PPCCore_executeCallbackInternal(zstream->zalloc.GetMPTR());
-	memset(memory_getPointerFromVirtualOffset(hCPU->gpr[3]), 0, items*size);
-	return memory_getPointerFromVirtualOffset(hCPU->gpr[3]);
+	const uint32_t mptr = hCPU->gpr[3];
+	const size_t totalBytes = static_cast<size_t>(items) * static_cast<size_t>(size);
+	if (mptr && Rollback::IsEnabled())
+		s_zlibStateAllocSizes[mptr] = totalBytes;
+	memset(memory_getPointerFromVirtualOffset(mptr), 0, totalBytes);
+	return memory_getPointerFromVirtualOffset(mptr);
 }
 
 void zcfreeWrapper(voidpf opaque, voidpf baseIndex)
 {
 	z_stream_ppc2* zstream = (z_stream_ppc2*)opaque;
 	PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+	const uint32_t mptr = memory_getVirtualOffsetFromPointer(baseIndex);
+	if (Rollback::IsEnabled())
+	{
+		if (auto it = s_zlibStateAllocSizes.find(mptr); it != s_zlibStateAllocSizes.end())
+			memset(baseIndex, 0, it->second);
+	}
 	hCPU->gpr[3] = zstream->opaque.GetMPTR();
-	hCPU->gpr[4] = memory_getVirtualOffsetFromPointer(baseIndex);
+	hCPU->gpr[4] = mptr;
 	PPCCore_executeCallbackInternal(zstream->zfree.GetMPTR());
 	return;
 }
@@ -89,6 +148,7 @@ void zlib125_setupHostZStream(z_stream_ppc2* input, z_stream* output, bool fixIn
 
 	if (fixInternalStreamPtr && output->state)
 	{
+		ZlibRestoreStateToHost(output->state);
 		// in newer zLib versions the internal state has a pointer to the stream at the beginning, we have to update it manually
 		// todo - find better solution
 		(*(void**)(output->state)) = output;
@@ -112,6 +172,8 @@ void zlib125_setupUpdateZStream(z_stream* input, z_stream_ppc2* output)
 	output->adler = input->adler;
 	output->reserved = input->reserved;
 
+	if (input->state)
+		ZlibCanonicalizeStateToGuest(input->state);
 }
 
 void zlib125Export_inflateInit_(PPCInterpreter_t* hCPU)

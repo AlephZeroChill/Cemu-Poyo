@@ -1,6 +1,14 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Cafe/OS/libs/padscore/padscore.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_SystemInfo.h"
@@ -100,6 +108,14 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 
 	cemuLog_log(LogType::InputAPI, "WPADProbe({})", channel);
 
+	if (channel == 0 && Rollback::IsNetEnabled())
+	{
+		if (type)
+			*type = kWAPDevURCC;
+		osLib_returnFromFunction(hCPU, WPAD_ERR_NONE);
+		return;
+	}
+
 	if(const auto controller = InputManager::instance().get_wpad_controller(channel))
 	{
 		if(type)
@@ -140,7 +156,7 @@ void padscoreExport_WPADGetInfoAsync(PPCInterpreter_t* hCPU)
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if (const auto controller = InputManager::instance().get_wpad_controller(channel))
+		if ((channel == 0 && Rollback::IsNetEnabled()) || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -211,7 +227,9 @@ void padscoreExport_WPADGetDataFormat(PPCInterpreter_t* hCPU)
 	sint32 dataFormat = kDataFormat_CORE;
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if (const auto controller = InputManager::instance().get_wpad_controller(channel))
+		if (channel == 0 && Rollback::IsNetEnabled())
+			dataFormat = kDataFormat_URCC;
+		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 			dataFormat = controller->get_data_format();
 	}
 	else
@@ -230,7 +248,7 @@ void padscoreExport_WPADGetInfo(PPCInterpreter_t* hCPU)
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if (const auto controller = InputManager::instance().get_wpad_controller(channel))
+		if ((channel == 0 && Rollback::IsNetEnabled()) || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -427,7 +445,96 @@ void padscoreExport_KPADSetConnectCallback(PPCInterpreter_t* hCPU)
 }
 
 uint64 g_kpadLastRead[InputManager::kMaxWPADControllers] = {0};
+uint32 g_rollbackKpadPrevHold[InputManager::kMaxWPADControllers] = {0};
 bool g_kpadIsInited = true;
+
+static uint32 ConvertVpadButtonsToPro(uint32 v)
+{
+	uint32 p = 0;
+	if (v & 0x8000u) p |= 0x0010u; // A
+	if (v & 0x4000u) p |= 0x0040u; // B
+	if (v & 0x2000u) p |= 0x0008u; // X
+	if (v & 0x1000u) p |= 0x0020u; // Y
+	if (v & 0x0020u) p |= 0x2000u; // L
+	if (v & 0x0010u) p |= 0x0200u; // R
+	if (v & 0x0080u) p |= 0x0080u; // ZL
+	if (v & 0x0040u) p |= 0x0004u; // ZR
+	if (v & 0x0008u) p |= 0x0400u; // PLUS
+	if (v & 0x0004u) p |= 0x1000u; // MINUS
+	if (v & 0x0200u) p |= 0x0001u; // UP
+	if (v & 0x0100u) p |= 0x4000u; // DOWN
+	if (v & 0x0800u) p |= 0x0002u; // LEFT
+	if (v & 0x0400u) p |= 0x8000u; // RIGHT
+	return p;
+}
+
+static bool ApplyScriptedKpad(Rollback::PadInput& out)
+{
+	struct Entry { uint64_t sf, ef; uint32_t btns; float lx, ly; };
+	static std::vector<Entry> s_entries;
+	static bool s_active = false;
+	static std::once_flag s_once;
+	std::call_once(s_once, [] {
+		const char* path = std::getenv("CEMU_KPAD_SCRIPT");
+		if (!path || !*path)
+			return;
+		FILE* f = std::fopen(path, "r");
+		if (!f)
+			return;
+		char line[256];
+		while (std::fgets(line, sizeof(line), f))
+		{
+			if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+				continue;
+			unsigned long long sf = 0, ef = 0;
+			char btns[128] = {};
+			float lx = 0.0f, ly = 0.0f;
+			if (std::sscanf(line, "%llu %llu %127s %f %f", &sf, &ef, btns, &lx, &ly) >= 3)
+			{
+				uint32_t m = 0;
+				const char* p = btns;
+				while (*p)
+				{
+					const char* c = std::strchr(p, ',');
+					std::string tok(p, c ? (size_t)(c - p) : std::strlen(p));
+					if (tok == "A") m |= 0x8000u;
+					else if (tok == "B") m |= 0x4000u;
+					else if (tok == "X") m |= 0x2000u;
+					else if (tok == "Y") m |= 0x1000u;
+					else if (tok == "L") m |= 0x0020u;
+					else if (tok == "R") m |= 0x0010u;
+					else if (tok == "ZL") m |= 0x0080u;
+					else if (tok == "ZR") m |= 0x0040u;
+					else if (tok == "PLUS" || tok == "START") m |= 0x0008u;
+					else if (tok == "MINUS" || tok == "SELECT") m |= 0x0004u;
+					else if (tok == "UP") m |= 0x0200u;
+					else if (tok == "DOWN") m |= 0x0100u;
+					else if (tok == "LEFT") m |= 0x0800u;
+					else if (tok == "RIGHT") m |= 0x0400u;
+					if (!c) break;
+					p = c + 1;
+				}
+				s_entries.push_back({(uint64_t)sf, (uint64_t)ef, m, lx, ly});
+			}
+		}
+		std::fclose(f);
+		s_active = true;
+	});
+	if (!s_active)
+		return false;
+	const uint64_t f = FrameTelemetry::CurrentFrame();
+	out = Rollback::PadInput{};
+	for (const auto& e : s_entries)
+	{
+		if (f >= e.sf && f <= e.ef)
+		{
+			out.buttons |= e.btns;
+			if (e.lx != 0.0f) out.lx = e.lx;
+			if (e.ly != 0.0f) out.ly = e.ly;
+		}
+	}
+	return true;
+}
 
 sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, betype<KPAD_ERROR>* errResult)
 {
@@ -444,6 +551,47 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 			*errResult = KPAD_ERROR::NOT_INITIALIZED;
 
 		return 0;
+	}
+
+	Rollback::PadInput rbPad{};
+	const bool useRollbackP2 = (channel == 0) && (Rollback::TryGetRollbackInput(1, rbPad) || Rollback::IsNetEnabled());
+	if (useRollbackP2)
+	{
+		if (!Rollback::TryGetRollbackInput(1, rbPad))
+			ApplyScriptedKpad(rbPad);
+		uint64 currentTime = coreinit::OSGetTime();
+		uint64 timeDif = currentTime - g_kpadLastRead[channel];
+		if (length == 0 || timeDif < coreinit::EspressoTime::ConvertNsToTimerTicks(1000000))
+		{
+			if (errResult)
+				*errResult = KPAD_ERROR::NO_SAMPLE_DATA;
+			return 0;
+		}
+		g_kpadLastRead[channel] = currentTime;
+
+		memset(samplingBufs, 0x00, sizeof(KPADStatus_t));
+		samplingBufs->wpadErr = WPAD_ERR_NONE;
+		samplingBufs->data_format = kDataFormat_URCC;
+		samplingBufs->devType = kWAPDevURCC;
+		uint32 hold = ConvertVpadButtonsToPro(rbPad.buttons);
+		if (rbPad.lx <= -0.5f) hold |= 0x00040000u;
+		else if (rbPad.lx >= 0.5f) hold |= 0x00020000u;
+		if (rbPad.ly <= -0.5f) hold |= 0x00080000u;
+		else if (rbPad.ly >= 0.5f) hold |= 0x00010000u;
+		const uint32 prev = g_rollbackKpadPrevHold[channel];
+		g_rollbackKpadPrevHold[channel] = hold;
+		samplingBufs->ex_status.uc.hold = hold;
+		samplingBufs->ex_status.uc.trig = hold & ~prev;
+		samplingBufs->ex_status.uc.release = ~hold & prev;
+		samplingBufs->ex_status.uc.lstick.x = rbPad.lx;
+		samplingBufs->ex_status.uc.lstick.y = rbPad.ly;
+		samplingBufs->ex_status.uc.rstick.x = rbPad.rx;
+		samplingBufs->ex_status.uc.rstick.y = rbPad.ry;
+		samplingBufs->ex_status.uc.charge = FALSE;
+		samplingBufs->ex_status.uc.cable = TRUE;
+		if (errResult)
+			*errResult = KPAD_ERROR::NONE;
+		return 1;
 	}
 
 	const auto controller = InputManager::instance().get_wpad_controller(channel);
@@ -707,7 +855,16 @@ namespace padscore
 					continue;
 				}
 
-				if (const auto controller = instance.get_wpad_controller(i))
+				if (i == 0 && Rollback::IsNetEnabled())
+				{
+					static bool s_virtualConnectReported = false;
+					if (!s_virtualConnectReported)
+					{
+						s_virtualConnectReported = true;
+						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
+					}
+				}
+				else if (const auto controller = instance.get_wpad_controller(i))
 				{
 					if (controller->m_status == WPADController::ConnectCallbackStatus::ReportDisconnect || controller->was_home_button_down()) // fixed!
 					{
@@ -732,7 +889,16 @@ namespace padscore
 		{
 			if (g_padscore.controller_data[i].extension_callback) 
 			{
-				if (const auto controller = instance.get_wpad_controller(i))
+				if (i == 0 && Rollback::IsNetEnabled())
+				{
+					static bool s_virtualExtReported = false;
+					if (!s_virtualExtReported)
+					{
+						s_virtualExtReported = true;
+						PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, kWAPDevURCC);
+					}
+				}
+				else if (const auto controller = instance.get_wpad_controller(i))
 				{
 					if (controller->m_extension_status == WPADController::ConnectCallbackStatus::ReportConnect)
 					{
@@ -831,6 +997,23 @@ namespace padscore
 		};
 
 	}s_COSCoreinitModule;
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold);
+		out.resize(bytes);
+		std::memcpy(out.data(), g_kpadLastRead, sizeof(g_kpadLastRead));
+		std::memcpy(out.data() + sizeof(g_kpadLastRead), g_rollbackKpadPrevHold, sizeof(g_rollbackKpadPrevHold));
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold);
+		if (in.size() < bytes)
+			return;
+		std::memcpy(g_kpadLastRead, in.data(), sizeof(g_kpadLastRead));
+		std::memcpy(g_rollbackKpadPrevHold, in.data() + sizeof(g_kpadLastRead), sizeof(g_rollbackKpadPrevHold));
+	}
 
 	COSModule* GetModule()
 	{

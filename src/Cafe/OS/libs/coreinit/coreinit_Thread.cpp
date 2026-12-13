@@ -102,9 +102,9 @@ namespace coreinit
 		Fiber m_fiber;
 		// padding (used as stack memory in recompiler)
 		uint8  padding[1024 * 128];
-		PPCInterpreter_t ppcInstance;
+		PPCInterpreter_t ppcInstance{};
 		void* poyoState = nullptr;
-		uint32 selectedCore;
+		uint32 selectedCore{0};
 	};
 
 	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
@@ -1148,7 +1148,7 @@ namespace coreinit
 		thread->totalCycles += (uint64)executedCycles;
 		if (Rollback::IsActive())
 		{
-			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 8ULL;
+			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 2ULL;
 			Rollback::AdvanceExecutedCycles(adv);
 		}
 		// store context and set current thread to null

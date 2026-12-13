@@ -1,9 +1,11 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "iosu_ioctl.h"
 #include "util/helpers/ringbuffer.h"
 
 #include "util/helpers/Semaphore.h"
+#include <condition_variable>
 
 // deprecated IOCTL handling code
 
@@ -11,6 +13,7 @@ RingBuffer<ioQueueEntry_t*, 256> _ioctlRingbuffer[IOS_DEVICE_COUNT];
 CounterSemaphore _ioctlRingbufferSemaphore[IOS_DEVICE_COUNT];
 
 std::mutex ioctlMutex;
+std::condition_variable ioctlSyncCV;
 
 sint32 iosuIoctl_pushAndWait(uint32 ioctlHandle, ioQueueEntry_t* ioQueueEntry)
 {
@@ -19,6 +22,18 @@ sint32 iosuIoctl_pushAndWait(uint32 ioctlHandle, ioQueueEntry_t* ioQueueEntry)
 		cemuLog_logDebug(LogType::Force, "Unsupported IOSU device {}", ioctlHandle);
 		cemu_assert_debug(false);
 		return 0;
+	}
+	if (Rollback::IsActive())
+	{
+		std::unique_lock<std::mutex> lock(ioctlMutex);
+		ioQueueEntry->ppcThread = nullptr;
+		ioQueueEntry->isCompleted = false;
+		_ioctlRingbuffer[ioctlHandle].Push(ioQueueEntry);
+		lock.unlock();
+		_ioctlRingbufferSemaphore[ioctlHandle].increment();
+		lock.lock();
+		ioctlSyncCV.wait(lock, [&]() { return ioQueueEntry->isCompleted; });
+		return ioQueueEntry->returnValue;
 	}
 	__OSLockScheduler();
 	ioctlMutex.lock();
@@ -53,6 +68,16 @@ ioQueueEntry_t* iosuIoctl_getNextWithTimeout(uint32 deviceIndex, sint32 ms)
 
 void iosuIoctl_completeRequest(ioQueueEntry_t* ioQueueEntry, uint32 returnValue)
 {
+	if (ioQueueEntry->ppcThread == nullptr)
+	{
+		{
+			std::lock_guard<std::mutex> lock(ioctlMutex);
+			ioQueueEntry->returnValue = returnValue;
+			ioQueueEntry->isCompleted = true;
+		}
+		ioctlSyncCV.notify_all();
+		return;
+	}
 	ioQueueEntry->returnValue = returnValue;
 	ioQueueEntry->isCompleted = true;
 	coreinit::OSResumeThread(ioQueueEntry->ppcThread);

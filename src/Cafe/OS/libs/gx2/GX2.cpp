@@ -84,7 +84,7 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	const bool rollbackBoundary = Rollback::IsEnabled() && (GX2::sGX2MainCoreIndex == coreIndex);
 	if (rollbackBoundary)
 	{
-		if (Rollback::IsResimulating())
+		if (Rollback::IsActive())
 			LatteGPUState.flipRequestCount.fetch_add(1);
 		GX2::GX2Command_Flush(0x100, false);
 	}

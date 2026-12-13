@@ -5,6 +5,11 @@
 #include "coreinit_MessageQueue.h"
 #include "coreinit_IPC.h"
 #include "util/helpers/fspinlock.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <unordered_set>
 
 namespace coreinit
 {
@@ -216,6 +221,8 @@ namespace coreinit
 	// PPC kernel IPC state for the current title
 	static FSpinlock s_ipcKernelLock;
 	static std::vector<IOSDevHandle> s_openIOSHandles;
+	static std::unordered_set<IOSDevHandle> s_fsaHandles;
+	static std::unordered_map<IOSDevHandle, std::string> s_handlePaths;
 	static uint32 s_pendingOpenClose{0};
 	static uint32 s_activeReplyDeliveries{0}; // replies already being delivered to coreinit
 	static std::atomic_bool s_ipcShutdown{false};
@@ -269,14 +276,47 @@ namespace coreinit
 	{
 		if (requestDescriptor->asyncResultFunc == nullptr)
 			OSInitEvent(&requestDescriptor->eventSynchronousIPC, OSEvent::EVENT_STATE::STATE_NOT_SIGNALED, OSEvent::EVENT_MODE::MODE_AUTO);
+		const bool isAsync = Rollback::IsActive() &&
+			(requestDescriptor->asyncResultFunc != nullptr || requestDescriptor->asyncMsgQueue != nullptr);
+		bool isFsa = false;
+		bool isLongLivedListener = false;
+		if (isAsync)
+		{
+			std::lock_guard lock(s_ipcKernelLock);
+			const IOSDevHandle dh = requestDescriptor->resourcePtr->commandBody.devHandle.value();
+			isFsa = s_fsaHandles.count(dh) != 0;
+			if (auto it = s_handlePaths.find(dh); it != s_handlePaths.end() && it->second == "/dev/fpd")
+				isLongLivedListener = true;
+		}
 		ipcDriver.fifoBuffersInFlight.Push(requestDescriptor);
 		cemu_assert_debug(ipcDriver.state == IPCDriverState::READY || ipcDriver.state == IPCDriverState::INITIALIZED);
 		_IPCDriver_SubmitCmdAllQueued(ipcDriver);
+		if (isAsync && !isLongLivedListener)
+		{
+			// Host-wait for IOSU reply so async IPC completes in 0 virtual cycles deterministically.
+			// FSA waits unconditionally; other IOSU services use a 50ms cap in case of long-lived listeners.
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+			while (requestDescriptor->IsAllocated != 0)
+			{
+				if (!isFsa && std::chrono::steady_clock::now() >= deadline)
+					break;
+				std::this_thread::sleep_for(std::chrono::microseconds(25));
+			}
+		}
 	}
 
 	uint32 _IPCDriver_WaitForResultAndRelease(IPCDriver& ipcDriver, IPCResourceBufferDescriptor* requestDescriptor)
 	{
-		OSWaitEvent(&requestDescriptor->eventSynchronousIPC);
+		if (Rollback::IsActive())
+		{
+			while (requestDescriptor->eventSynchronousIPC.state.value() != OSEvent::EVENT_STATE::STATE_SIGNALED)
+				std::this_thread::sleep_for(std::chrono::microseconds(25));
+			requestDescriptor->eventSynchronousIPC.state = OSEvent::EVENT_STATE::STATE_NOT_SIGNALED;
+		}
+		else
+		{
+			OSWaitEvent(&requestDescriptor->eventSynchronousIPC);
+		}
 		uint32 r = requestDescriptor->resourcePtr->commandBody.result;
 		IPCDriver_ReleaseResource(&ipcDriver, requestDescriptor);
 		return r;
@@ -475,6 +515,13 @@ namespace coreinit
 		_IPCDriver_SetupCmd_IOSOpen(ipcDriver, ipcDescriptor, devicePath, flags);
 		_IPCDriver_SubmitCmd(ipcDriver, ipcDescriptor);
 		uint32 r = _IPCDriver_WaitForResultAndRelease(ipcDriver, ipcDescriptor);
+		if ((sint32)r >= 0 && devicePath)
+		{
+			std::lock_guard lock(s_ipcKernelLock);
+			s_handlePaths[(IOSDevHandle)r] = devicePath;
+			if (std::strcmp(devicePath, "/dev/fsa") == 0)
+				s_fsaHandles.insert((IOSDevHandle)r);
+		}
 		return r;
 	}
 
@@ -484,6 +531,10 @@ namespace coreinit
 		IPCResourceBufferDescriptor* ipcDescriptor = IPCDriver_AllocateResource(&ipcDriver, devHandle, IPCCommandId::IOS_CLOSE, nullptr, nullptr, nullptr);
 		_IPCDriver_SubmitCmd(ipcDriver, ipcDescriptor);
 		IOS_ERROR r = (IOS_ERROR)_IPCDriver_WaitForResultAndRelease(ipcDriver, ipcDescriptor);
+		{
+			std::lock_guard lock(s_ipcKernelLock);
+			s_fsaHandles.erase(devHandle);
+		}
 		return r;
 	}
 

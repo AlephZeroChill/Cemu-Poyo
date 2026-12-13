@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 struct PPCInterpreter_t;
@@ -10,6 +11,12 @@ namespace Rollback
 {
 	// True when CEMU_ROLLBACK=1 (or CEMU_ROLLBACK_TEST=1 or CEMU_NET_PEER is set).
 	bool IsEnabled();
+
+	// True when networked rollback (CEMU_NET_PEER) is configured.
+	bool IsNetEnabled();
+
+	// Initialize deterministic virtual clock from boot (frame 0) when networked rollback is active.
+	void InitDeterministicBootClock();
 
 	// True once the deterministic rollback session is actively running (virtual clock + snapshots active).
 	bool IsActive();
@@ -120,6 +127,19 @@ namespace vpad
 {
 	void Rollback_CaptureState(std::vector<uint8_t>& out);
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+}
+
+namespace padscore
+{
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+}
+
+namespace H264
+{
+	struct RollbackSnapshot;
+	std::shared_ptr<RollbackSnapshot> Rollback_CaptureState();
+	void Rollback_RestoreState(const std::shared_ptr<RollbackSnapshot>& snap);
 }
 
 void LatteTiming_CaptureRollbackState(std::vector<uint8_t>& out);

@@ -822,6 +822,44 @@ namespace H264
 		}
 	}s_COSh264Module;
 
+	struct RollbackSnapshot
+	{
+		struct SessionEntry
+		{
+			uint32 handle;
+			std::shared_ptr<H264DecoderBackend::BackendSnapshot> snap;
+		};
+		std::vector<SessionEntry> sessions;
+	};
+
+	std::shared_ptr<RollbackSnapshot> Rollback_CaptureState()
+	{
+		std::unique_lock _lock(sDecoderSessionsMutex);
+		if (sDecoderSessions.empty())
+			return nullptr;
+		auto out = std::make_shared<RollbackSnapshot>();
+		out->sessions.reserve(sDecoderSessions.size());
+		for (auto& [handle, session] : sDecoderSessions)
+		{
+			if (session)
+				out->sessions.push_back({handle, session->CaptureRollbackState()});
+		}
+		return out;
+	}
+
+	void Rollback_RestoreState(const std::shared_ptr<RollbackSnapshot>& snap)
+	{
+		if (!snap)
+			return;
+		std::unique_lock _lock(sDecoderSessionsMutex);
+		for (const auto& entry : snap->sessions)
+		{
+			auto it = sDecoderSessions.find(entry.handle);
+			if (it != sDecoderSessions.end() && it->second)
+				it->second->RestoreRollbackState(entry.snap);
+		}
+	}
+
 	COSModule* GetModule()
 	{
 		return &s_COSh264Module;

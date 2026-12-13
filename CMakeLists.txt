@@ -278,4 +278,8 @@ set(POYO_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
+set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)
+set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
+add_subdirectory("dependencies/gekkonet/GekkoLib" EXCLUDE_FROM_ALL)
+
 add_subdirectory(src)

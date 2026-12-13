@@ -15,8 +15,9 @@ namespace H264
 	{
 		static void* ivd_aligned_malloc(void* ctxt, WORD32 alignment, WORD32 size)
 		{
+			void* temp = nullptr;
 #ifdef _WIN32
-			return _aligned_malloc(size, alignment);
+			temp = _aligned_malloc(size, alignment);
 #else
 			// alignment is atleast sizeof(void*)
 			alignment = std::max<WORD32>(alignment, sizeof(void*));
@@ -31,14 +32,33 @@ namespace H264
 			alignment |= alignment >> 16;
 			alignment ^= (alignment >> 1);
 
-			void* temp;
-			posix_memalign(&temp, (size_t)alignment, (size_t)size);
-			return temp;
+			if (posix_memalign(&temp, (size_t)alignment, (size_t)size) != 0)
+				temp = nullptr;
 #endif
+			if (temp && ctxt && size > 0)
+			{
+				auto* self = static_cast<H264AVCDecoder*>(ctxt);
+				std::lock_guard _lk(self->m_allocMtx);
+				self->m_codecAllocs.push_back({temp, static_cast<size_t>(size)});
+			}
+			return temp;
 		}
 
 		static void ivd_aligned_free(void* ctxt, void* buf)
 		{
+			if (buf && ctxt)
+			{
+				auto* self = static_cast<H264AVCDecoder*>(ctxt);
+				std::lock_guard _lk(self->m_allocMtx);
+				for (auto it = self->m_codecAllocs.begin(); it != self->m_codecAllocs.end(); ++it)
+				{
+					if (it->ptr == buf)
+					{
+						self->m_codecAllocs.erase(it);
+						break;
+					}
+				}
+			}
 #ifdef _WIN32
 			_aligned_free(buf);
 #else
@@ -57,7 +77,7 @@ namespace H264
 			Destroy();
 		}
 
-		void Init(bool isBufferedMode)
+		void Init(bool isBufferedMode) override
 		{
 			ih264d_create_ip_t s_create_ip{ 0 };
 			ih264d_create_op_t s_create_op{ 0 };
@@ -70,7 +90,7 @@ namespace H264
 			s_create_ip.s_ivd_create_ip_t.e_output_format = IV_YUV_420SP_UV;
 			s_create_ip.s_ivd_create_ip_t.pf_aligned_alloc = ivd_aligned_malloc;
 			s_create_ip.s_ivd_create_ip_t.pf_aligned_free = ivd_aligned_free;
-			s_create_ip.s_ivd_create_ip_t.pv_mem_ctxt = NULL;
+			s_create_ip.s_ivd_create_ip_t.pv_mem_ctxt = this;
 
 			WORD32 status = ih264d_api_function(m_codecCtx, &s_create_ip, &s_create_op);
 			cemu_assert(!status);
@@ -321,6 +341,8 @@ namespace H264
 			size_t inputStride = decodeInfo.s_disp_frm_buf.u4_y_strd;
 			size_t outputStride = (imageWidth + 0xFF) & ~0xFF;
 
+			Rollback::EnsureWritable(bufOut, outputStride * imageHeight + outputStride * (imageHeight / 2));
+
 			// copy Y
 			uint8* yOut = bufOut;
 			for (uint32 row = 0; row < imageHeight; row++)
@@ -503,6 +525,145 @@ namespace H264
 					auto& decodedSlice = m_decodedSliceArray[decodeIndex];
 					Decode(decodedSlice);
 				}
+				{
+					std::lock_guard _lk(m_decodeQueueMtx);
+					if (m_inflightJobs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+						m_doneCV.notify_all();
+				}
+			}
+		}
+
+		static constexpr size_t kSnapChunkSize = 65536;
+
+		struct AllocBlock
+		{
+			void* ptr;
+			size_t size;
+		};
+
+		struct ChunkedBuffer
+		{
+			size_t totalSize{0};
+			std::vector<std::shared_ptr<std::vector<uint8_t>>> chunks;
+		};
+
+		static ChunkedBuffer CaptureChunked(const void* src, size_t size, ChunkedBuffer& prev)
+		{
+			const size_t numChunks = (size + kSnapChunkSize - 1) / kSnapChunkSize;
+			ChunkedBuffer out;
+			out.totalSize = size;
+			out.chunks.resize(numChunks);
+			const uint8_t* p = static_cast<const uint8_t*>(src);
+			const bool hasPrev = (prev.totalSize == size && prev.chunks.size() == numChunks);
+			for (size_t c = 0; c < numChunks; ++c)
+			{
+				const size_t off = c * kSnapChunkSize;
+				const size_t len = std::min(kSnapChunkSize, size - off);
+				if (hasPrev && prev.chunks[c] && std::memcmp(p + off, prev.chunks[c]->data(), len) == 0)
+				{
+					out.chunks[c] = prev.chunks[c];
+				}
+				else
+				{
+					auto buf = std::make_shared<std::vector<uint8_t>>();
+					buf->resize(len);
+					std::memcpy(buf->data(), p + off, len);
+					out.chunks[c] = std::move(buf);
+				}
+			}
+			prev = out;
+			return out;
+		}
+
+		static void RestoreChunked(void* dst, size_t size, const ChunkedBuffer& snap, ChunkedBuffer& prev)
+		{
+			if (snap.totalSize != size)
+				return;
+			uint8_t* p = static_cast<uint8_t*>(dst);
+			const size_t numChunks = snap.chunks.size();
+			for (size_t c = 0; c < numChunks; ++c)
+			{
+				const size_t off = c * kSnapChunkSize;
+				const size_t len = std::min(kSnapChunkSize, size - off);
+				if (std::memcmp(p + off, snap.chunks[c]->data(), len) != 0)
+					std::memcpy(p + off, snap.chunks[c]->data(), len);
+			}
+			prev = snap;
+		}
+
+		struct AvcCodecSnapshot
+		{
+			bool hasBufferSizeInfo{false};
+			bool isBufferedMode{false};
+			uint32 numDecodedFrames{0};
+			struct SavedBlock
+			{
+				void* ptr;
+				size_t size;
+				ChunkedBuffer data;
+			};
+			std::vector<SavedBlock> codecBlocks;
+			std::vector<ChunkedBuffer> displayBufs;
+		};
+
+		std::shared_ptr<void> CaptureCodecState() override
+		{
+			std::lock_guard _lk(m_allocMtx);
+			auto snap = std::make_shared<AvcCodecSnapshot>();
+			snap->hasBufferSizeInfo = m_hasBufferSizeInfo;
+			snap->isBufferedMode = m_isBufferedMode;
+			snap->numDecodedFrames = m_numDecodedFrames;
+
+			snap->codecBlocks.reserve(m_codecAllocs.size());
+			if (m_lastCodecData.size() != m_codecAllocs.size())
+				m_lastCodecData.resize(m_codecAllocs.size());
+			for (size_t i = 0; i < m_codecAllocs.size(); ++i)
+			{
+				const auto& blk = m_codecAllocs[i];
+				snap->codecBlocks.push_back({blk.ptr, blk.size, CaptureChunked(blk.ptr, blk.size, m_lastCodecData[i])});
+			}
+
+			snap->displayBufs.reserve(m_displayBuf.size());
+			if (m_lastDispData.size() != m_displayBuf.size())
+				m_lastDispData.resize(m_displayBuf.size());
+			for (size_t i = 0; i < m_displayBuf.size(); ++i)
+			{
+				const auto& buf = m_displayBuf[i];
+				snap->displayBufs.push_back(CaptureChunked(buf.data(), buf.size(), m_lastDispData[i]));
+			}
+			return snap;
+		}
+
+		void RestoreCodecState(const std::shared_ptr<void>& raw) override
+		{
+			if (!raw)
+				return;
+			const auto& snap = *static_cast<const AvcCodecSnapshot*>(raw.get());
+			std::lock_guard _lk(m_allocMtx);
+			m_hasBufferSizeInfo = snap.hasBufferSizeInfo;
+			m_isBufferedMode = snap.isBufferedMode;
+			m_numDecodedFrames = snap.numDecodedFrames;
+
+			if (m_lastCodecData.size() != m_codecAllocs.size())
+				m_lastCodecData.resize(m_codecAllocs.size());
+			for (const auto& sb : snap.codecBlocks)
+			{
+				for (size_t i = 0; i < m_codecAllocs.size(); ++i)
+				{
+					if (m_codecAllocs[i].ptr == sb.ptr && m_codecAllocs[i].size == sb.size)
+					{
+						RestoreChunked(sb.ptr, sb.size, sb.data, m_lastCodecData[i]);
+						break;
+					}
+				}
+			}
+
+			if (m_lastDispData.size() != m_displayBuf.size())
+				m_lastDispData.resize(m_displayBuf.size());
+			const size_t nDisp = std::min(m_displayBuf.size(), snap.displayBufs.size());
+			for (size_t i = 0; i < nDisp; ++i)
+			{
+				RestoreChunked(m_displayBuf[i].data(), m_displayBuf[i].size(), snap.displayBufs[i], m_lastDispData[i]);
 			}
 		}
 
@@ -511,6 +672,11 @@ namespace H264
 		bool m_isBufferedMode{ false };
 		uint32 m_numDecodedFrames{0};
 		std::vector<std::vector<uint8>> m_displayBuf;
+
+		std::mutex m_allocMtx;
+		std::vector<AllocBlock> m_codecAllocs;
+		std::vector<ChunkedBuffer> m_lastCodecData;
+		std::vector<ChunkedBuffer> m_lastDispData;
 
 		std::thread m_decoderThread;
 		std::atomic_bool m_threadShouldExit{false};
