@@ -159,6 +159,8 @@ namespace H264
 			if (!snap)
 				return;
 			std::unique_lock _l(m_decodeQueueMtx);
+			if (m_cachedSnap == snap && m_cachedVersion == m_stateVersion && m_decodeQueue.empty())
+				return;
 			m_decodeQueue.clear();
 			m_displayQueue = snap->displayQueue;
 			for (size_t i = 0; i < m_decodedSliceArray.size(); ++i)
