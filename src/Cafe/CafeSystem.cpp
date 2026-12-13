@@ -16,6 +16,7 @@
 #include "input/InputManager.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/TitleList/TitleList.h"
 #include "Cafe/TitleList/GameInfo.h"
@@ -408,6 +409,7 @@ void cemu_initForGame()
 	uint32 linkTimeStart = GetTickCount();
 	RPLLoader_UpdateDependencies();
 	RPLLoader_Link();
+	RollbackGameOpt::ApplyBootPatches();
 	if (Rollback::IsNetEnabled() && PoyoBridge::IsEnabled())
 		PoyoBridge::WaitForPrecompile();
 	RPLLoader_NotifyControlPassedToApplication();

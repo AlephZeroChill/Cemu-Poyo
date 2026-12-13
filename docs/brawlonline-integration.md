@@ -51,6 +51,8 @@ Cemu \
 | `--input-delay <0..9>` | `CEMU_NET_DELAY` | Override local GekkoNet input delay |
 | `--resim-opt <0\|1\|2>` | `CEMU_ROLLBACK_GAME_OPT` | `0` = off (full-RAM GekkoNet checksums), `1` = pixel-exact default, `2` = aggressive `ResimHide` |
 | `--rollback-netplay` | `CEMU_ROLLBACK=1` | Arm deterministic rollback + Poyo JIT + single-core scheduler |
+| `--boot-to-css` | `CEMU_SMASH4_BOOT_CSS=1` | Gecko-style RPX patch for Smash 4 USA v1.1.7 (`c80dd694`) skipping intro movie, title screen, and main menus straight to 4-player Smash Character Select (automatically enables `--competitive-rules` unless disabled with `--competitive-rules=false`) |
+| `--competitive-rules` | `CEMU_SMASH4_COMPETITIVE_RULES=1` | Default Smash 4 USA v1.1.7 match rules to standard competitive singles (`2 Stock`, `6:00` time limit, Items `Off` / all disabled, Pause `Off`, Custom Fighters `Off`, Team Attack `On`, Launch Rate `1.0x`, Damage Display `On`, SD Penalty `-1`; included in build hash & `'H'` v2 handshake) |
 | `--mute-audio` | — | Mute host audio output (keeps guest DSP deterministic) |
 | `--log-file <path>` | — | Redirect Cemu log output for launcher "Download logs" |
 

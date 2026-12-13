@@ -1333,6 +1333,9 @@ namespace Rollback
 		const uint32_t rpxBase = CafeSystem::GetRPXHashBase();
 		const uint32_t rpxUpd = CafeSystem::GetRPXHashUpdated();
 		const uint8_t optLevel = static_cast<uint8_t>(RollbackGameOpt::GetActiveOptLevel());
+		const uint16_t patchFlags =
+			(RollbackGameOpt::IsBootToCssApplied() ? 1u : 0u) |
+			(RollbackGameOpt::IsCompetitiveRulesApplied() ? 2u : 0u);
 
 		HelloDatagram hello{};
 		hello.tag = kHelloTag;
@@ -1341,6 +1344,7 @@ namespace Rollback
 		hello.playerSlot = static_cast<uint8_t>(m_localPlayer);
 		hello.numPlayers = static_cast<uint8_t>(remoteSlots.size() + 1);
 		hello.optLevel = optLevel;
+		hello.reserved = patchFlags;
 		hello.titleId = titleId;
 		hello.rpxHashBase = rpxBase;
 		hello.rpxHashUpdated = rpxUpd;
@@ -1406,10 +1410,11 @@ namespace Rollback
 								"Build mismatch with P{}: local title={:016x} rpx={:08x}/{:08x}, peer title={:016x} rpx={:08x}/{:08x}",
 								slot + 1, titleId, rpxBase, rpxUpd, pkt.titleId, pkt.rpxHashBase, pkt.rpxHashUpdated);
 						}
-						else if (pkt.optLevel != optLevel)
+						else if (pkt.optLevel != optLevel || pkt.reserved != patchFlags)
 						{
 							mismatchErr = fmt::format(
-								"Resim-opt mismatch with P{}: local opt={}, peer opt={}", slot + 1, optLevel, pkt.optLevel);
+								"Patch/opt mismatch with P{}: local opt={} flags={}, peer opt={} flags={}",
+								slot + 1, optLevel, patchFlags, pkt.optLevel, pkt.reserved);
 						}
 						else
 						{

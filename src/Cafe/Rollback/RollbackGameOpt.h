@@ -27,4 +27,10 @@ namespace RollbackGameOpt
 
 	// Active optimization level (0 = off, 1 = exact visuals, 2 = aggressive ResimHide).
 	int GetActiveOptLevel();
+
+	// Apply optional Gecko-style RPX boot patches (e.g. --boot-to-css / --competitive-rules for Smash 4 v1.1.7).
+	// Must be called after RPLLoader_Link() and before Poyo/recompiler compile guest code.
+	void ApplyBootPatches();
+	bool IsBootToCssApplied();
+	bool IsCompetitiveRulesApplied();
 }

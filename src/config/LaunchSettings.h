@@ -54,6 +54,8 @@ public:
 	static std::optional<int> GetInputDelay() { return s_input_delay; }
 	static std::optional<int> GetResimOptLevel() { return s_resim_opt_level; }
 	static bool RollbackNetplayEnabled() { return s_rollback_netplay; }
+	static bool BootToCssEnabled() { return s_boot_to_css; }
+	static bool CompetitiveRulesEnabled() { return s_competitive_rules; }
 	static bool MuteAudioEnabled() { return s_mute_audio; }
 	static std::optional<fs::path> GetLogFile() { return s_log_file; }
 	static bool HasBrawlOnlineRollbackMode();
@@ -74,6 +76,8 @@ private:
 	inline static std::optional<int> s_input_delay{};
 	inline static std::optional<int> s_resim_opt_level{};
 	inline static bool s_rollback_netplay = false;
+	inline static bool s_boot_to_css = false;
+	inline static bool s_competitive_rules = false;
 	inline static bool s_mute_audio = false;
 	inline static std::optional<fs::path> s_log_file{};
 

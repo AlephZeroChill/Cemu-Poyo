@@ -92,6 +92,8 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 		("input-delay", po::value<int>(), "Rollback input delay in frames (0-9)")
 		("resim-opt", po::value<int>(), "Game-specific resim optimization level (0=off, 1=exact visuals, 2=aggressive ResimHide)")
 		("rollback-netplay", po::value<bool>()->implicit_value(true), "Enable deterministic rollback + Poyo mode for netplay/harness sessions")
+		("boot-to-css", po::value<bool>()->implicit_value(true), "Apply game-specific fast-boot patch to skip intro movie/menus straight to Character Select (e.g. Smash 4 v1.1.7; also defaults competitive rules unless --competitive-rules=false)")
+		("competitive-rules", po::value<bool>()->implicit_value(true), "Default match rules to standard competitive singles (Smash 4 v1.1.7: 2 Stock, 6:00, Items Off, Pause Off, Custom Fighters Off, Team Attack On; auto-enabled with --boot-to-css)")
 		("mute-audio", po::value<bool>()->implicit_value(true), "Mute host audio output (auto-enabled with --harness-port unless PPR_HARNESS_AUDIO=1)")
 		("log-file", po::wvalue<std::wstring>(), "Write Cemu log output to a custom file path");
 
@@ -293,6 +295,18 @@ std::optional<int> LaunchSettings::HandleCommandline(const std::vector<std::wstr
 
 		if (vm.count("rollback-netplay"))
 			s_rollback_netplay = vm["rollback-netplay"].as<bool>();
+
+		if (vm.count("boot-to-css"))
+			s_boot_to_css = vm["boot-to-css"].as<bool>();
+		else if (const char* envCss = std::getenv("CEMU_SMASH4_BOOT_CSS"); envCss && envCss[0] && envCss[0] != '0')
+			s_boot_to_css = true;
+
+		if (vm.count("competitive-rules"))
+			s_competitive_rules = vm["competitive-rules"].as<bool>();
+		else if (const char* envComp = std::getenv("CEMU_SMASH4_COMPETITIVE_RULES"); envComp && envComp[0])
+			s_competitive_rules = (envComp[0] != '0');
+		else
+			s_competitive_rules = s_boot_to_css;
 
 		if (vm.count("mute-audio"))
 			s_mute_audio = vm["mute-audio"].as<bool>();

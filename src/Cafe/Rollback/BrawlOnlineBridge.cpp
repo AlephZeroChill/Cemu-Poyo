@@ -1287,8 +1287,10 @@ namespace BrawlOnline
 		const uint32_t baseRpx = CafeSystem::GetRPXHashBase();
 		const uint32_t updRpx = CafeSystem::GetRPXHashUpdated();
 		const int optLevel = RollbackGameOpt::GetActiveOptLevel();
-		const std::string material = fmt::format("cemu-wiiu-v1:{:016x}:{:08x}:{:08x}:opt={}",
-			titleId, baseRpx, updRpx, optLevel);
+		const int bootCss = RollbackGameOpt::IsBootToCssApplied() ? 1 : 0;
+		const int compRules = RollbackGameOpt::IsCompetitiveRulesApplied() ? 1 : 0;
+		const std::string material = fmt::format("cemu-wiiu-v1:{:016x}:{:08x}:{:08x}:opt={}:css={}:rules={}",
+			titleId, baseRpx, updRpx, optLevel, bootCss, compRules);
 		unsigned char digest[SHA256_DIGEST_LENGTH]{};
 		SHA256(reinterpret_cast<const unsigned char*>(material.data()), material.size(), digest);
 		std::string hex;
