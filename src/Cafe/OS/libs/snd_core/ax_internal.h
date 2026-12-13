@@ -225,4 +225,12 @@ namespace snd_core
 	extern CafeStaticVar<sint32, AX_SAMPLES_MAX * AX_TV_CHANNEL_COUNT, 32> __AXTVOutputBuffer;
 	extern CafeStaticVar<sint32, AX_SAMPLES_MAX * AX_DRC_CHANNEL_COUNT * 2, 32> __AXDRCOutputBuffer;
 
+	// Rollback helpers across snd_core translation units
+	void Rollback_CaptureVoiceState(std::vector<uint8_t>& out);
+	void Rollback_RestoreVoiceState(const uint8_t*& p, const uint8_t* end);
+	void Rollback_CaptureIstState(std::vector<uint8_t>& out);
+	void Rollback_RestoreIstState(const uint8_t*& p, const uint8_t* end);
+	void Rollback_CaptureAuxState(std::vector<uint8_t>& out);
+	void Rollback_RestoreAuxState(const uint8_t*& p, const uint8_t* end);
+
 }

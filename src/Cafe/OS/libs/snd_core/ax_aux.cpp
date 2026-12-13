@@ -2,6 +2,7 @@
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Common/CafeStaticVar.h"
+#include <cstring>
 
 namespace snd_core
 {
@@ -300,6 +301,21 @@ namespace snd_core
 			cemuLog_logDebug(LogType::Force, "sndcore2.AXSetAuxReturnVolume() - unsupported device {}", device);
 		}
 		return 0;
+	}
+
+	void Rollback_CaptureAuxState(std::vector<uint8_t>& out)
+	{
+		const size_t base = out.size();
+		out.resize(base + sizeof(__AXCurrentAuxInputFrameIndex));
+		std::memcpy(out.data() + base, &__AXCurrentAuxInputFrameIndex, sizeof(__AXCurrentAuxInputFrameIndex));
+	}
+
+	void Rollback_RestoreAuxState(const uint8_t*& p, const uint8_t* end)
+	{
+		if ((size_t)(end - p) < sizeof(__AXCurrentAuxInputFrameIndex))
+			return;
+		std::memcpy(&__AXCurrentAuxInputFrameIndex, p, sizeof(__AXCurrentAuxInputFrameIndex));
+		p += sizeof(__AXCurrentAuxInputFrameIndex);
 	}
 
 }

@@ -116,6 +116,8 @@ add_library(CemuCafe
   HW/Latte/Core/LatteOverlay.h
   HW/Latte/Core/FrameTelemetry.cpp
   HW/Latte/Core/FrameTelemetry.h
+  Rollback/Rollback.cpp
+  Rollback/Rollback.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h

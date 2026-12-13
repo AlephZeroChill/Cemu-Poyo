@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/snd_core/ax_internal.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "util/helpers/fspinlock.h"
+#include <cstring>
 
 namespace snd_core
 {
@@ -1265,5 +1266,65 @@ namespace snd_core
 		}
 		vpbLoopTracker_prevCurrentOffset[voiceIndex] = currentOffset;
 		return vpbLoopTracker_loopCount[voiceIndex];
+	}
+
+	void Rollback_CaptureVoiceState(std::vector<uint8_t>& out)
+	{
+		auto appendBytes = [&](const void* src, size_t n) {
+			const size_t base = out.size();
+			out.resize(base + n);
+			if (n)
+				std::memcpy(out.data() + base, src, n);
+		};
+		for (uint32 i = 0; i < AX_PRIORITY_MAX; ++i)
+		{
+			uint32 count = (uint32)__AXVoicesPerPriority[i].size();
+			appendBytes(&count, sizeof(count));
+			if (count)
+				appendBytes(__AXVoicesPerPriority[i].data(), count * sizeof(AXVPB*));
+		}
+		uint32 freeCount = (uint32)__AXFreeVoices.size();
+		appendBytes(&freeCount, sizeof(freeCount));
+		if (freeCount)
+			appendBytes(__AXFreeVoices.data(), freeCount * sizeof(AXVPB*));
+
+		appendBytes(&__AXUserProtectionArraySize, sizeof(__AXUserProtectionArraySize));
+		appendBytes(__AXUserProtectionArray, sizeof(__AXUserProtectionArray));
+		appendBytes(__AXVoiceProtection, sizeof(__AXVoiceProtection));
+		appendBytes(vpbLoopTracker_loopCount, sizeof(vpbLoopTracker_loopCount));
+		appendBytes(vpbLoopTracker_prevCurrentOffset, sizeof(vpbLoopTracker_prevCurrentOffset));
+	}
+
+	void Rollback_RestoreVoiceState(const uint8_t*& p, const uint8_t* end)
+	{
+		auto readBytes = [&](void* dst, size_t n) -> bool {
+			if ((size_t)(end - p) < n)
+				return false;
+			if (n)
+				std::memcpy(dst, p, n);
+			p += n;
+			return true;
+		};
+		for (uint32 i = 0; i < AX_PRIORITY_MAX; ++i)
+		{
+			uint32 count = 0;
+			if (!readBytes(&count, sizeof(count)))
+				return;
+			__AXVoicesPerPriority[i].resize(count);
+			if (count && !readBytes(__AXVoicesPerPriority[i].data(), count * sizeof(AXVPB*)))
+				return;
+		}
+		uint32 freeCount = 0;
+		if (!readBytes(&freeCount, sizeof(freeCount)))
+			return;
+		__AXFreeVoices.resize(freeCount);
+		if (freeCount && !readBytes(__AXFreeVoices.data(), freeCount * sizeof(AXVPB*)))
+			return;
+
+		if (!readBytes(&__AXUserProtectionArraySize, sizeof(__AXUserProtectionArraySize))) return;
+		if (!readBytes(__AXUserProtectionArray, sizeof(__AXUserProtectionArray))) return;
+		if (!readBytes(__AXVoiceProtection, sizeof(__AXVoiceProtection))) return;
+		if (!readBytes(vpbLoopTracker_loopCount, sizeof(vpbLoopTracker_loopCount))) return;
+		if (!readBytes(vpbLoopTracker_prevCurrentOffset, sizeof(vpbLoopTracker_prevCurrentOffset))) return;
 	}
 }

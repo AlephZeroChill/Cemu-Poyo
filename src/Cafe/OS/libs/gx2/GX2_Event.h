@@ -24,4 +24,7 @@ namespace GX2
 	void __GX2NotifyNewRetirementTimestamp(uint64 tsRetire);
 	void __GX2NotifyEvent(GX2CallbackEventType eventType);
 
+	void Rollback_CaptureEventState(std::vector<uint8_t>& out);
+	void Rollback_RestoreEventState(const uint8_t*& p, const uint8_t* end);
+
 }

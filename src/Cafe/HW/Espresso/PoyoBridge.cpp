@@ -337,6 +337,36 @@ namespace PoyoBridge
 		delete s;
 	}
 
+	size_t GetThreadStateByteSize()
+	{
+		return sizeof(poyo::State);
+	}
+
+	void CopyThreadState(void* dstBytes, const void* state)
+	{
+		if (dstBytes && state)
+			std::memcpy(dstBytes, state, sizeof(poyo::State));
+	}
+
+	void RestoreThreadState(void* state, const void* srcBytes)
+	{
+		if (state && srcBytes)
+			std::memcpy(state, srcBytes, sizeof(poyo::State));
+	}
+
+	void RebuildActivations(const void* const* states, size_t count)
+	{
+		if (!g_engine)
+			return;
+		g_engine->RebuildActivations(reinterpret_cast<const poyo::State* const*>(states), count);
+	}
+
+	void WaitForPrecompile()
+	{
+		if (g_engine)
+			g_engine->WaitForPrecompile();
+	}
+
 	void ExecuteTimeslice(PPCInterpreter_t* hCPU, void* threadState)
 	{
 		if (!g_engine)

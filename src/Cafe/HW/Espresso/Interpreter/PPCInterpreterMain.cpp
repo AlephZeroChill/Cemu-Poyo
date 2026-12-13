@@ -2,6 +2,7 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/GameProfile/GameProfile.h"
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
+#include "Cafe/Rollback/Rollback.h"
 
 thread_local PPCInterpreter_t* ppcInterpreterCurrentInstance;
 
@@ -40,6 +41,8 @@ TLS_WORKAROUND_NOINLINE void PPCInterpreter_setCurrentInstance(PPCInterpreter_t*
 
 uint64 PPCInterpreter_getMainCoreCycleCounter()
 {
+	if (Rollback::IsActive())
+		return Rollback::GetVirtualCycles();
 	return PPCTimer_getFromRDTSC();
 }
 

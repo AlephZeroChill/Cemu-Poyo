@@ -1,0 +1,126 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+struct PPCInterpreter_t;
+
+namespace Rollback
+{
+	// True when CEMU_ROLLBACK=1 (or CEMU_ROLLBACK_TEST=1 or CEMU_NET_PEER is set).
+	bool IsEnabled();
+
+	// True once the deterministic rollback session is actively running (virtual clock + snapshots active).
+	bool IsActive();
+
+	// True while re-simulating rolled-back frames (enables GPU-skip and audio output mute).
+	bool IsResimulating();
+
+	// Ensure a guest RAM buffer is writable before host OS syscalls (e.g. fread/read) write into it.
+	void EnsureWritable(void* ptr, size_t size);
+
+	// Deterministic virtual cycle counter (replaces RDTSC when IsActive()).
+	uint64_t GetVirtualCycles();
+
+	// Advance virtual clock by executed guest cycles after a timeslice on coreIndex.
+	void AdvanceExecutedCycles(uint64_t coreCycles);
+
+	// Called from __OSThreadCoreIdle on the single scheduler thread when all 3 cores are idle.
+	// Advances virtual clock directly to the next scheduled event (VSync / AX / Alarm).
+	void AdvanceIdleToNextEvent(uint64_t soonestAlarmTimerTick);
+
+	// Called from __OSThreadCoreIdle on every scheduler loop iteration to fire deterministic
+	// VSync, AX audio frame, and Alarm updates strictly from virtual time.
+	void TickDeterministicEvents();
+
+	// Called from gx2Export_GX2SwapScanBuffers on the GX2 main core after GPU drain (normal frame)
+	// or synthetic swap (resim frame). Marks a pending frame boundary; caller then yields to the
+	// scheduler idle fiber where HandleBoundary() executes off all guest fiber stacks.
+	void MarkFrameBoundary();
+
+	// True when a frame swap boundary is pending handling on the scheduler idle fiber.
+	bool HasPendingBoundary();
+
+	// Executes on g_idleLoopFiber[0] (off all guest stacks!): captures frame delta snapshot,
+	// drives self-test or netplay rollback/restore, and updates coreIndex if restored.
+	void HandleBoundary(int32_t& coreIndex);
+
+	// Current rollback frame index (0 before active, monotonic per simulation frame, rewinds on rollback).
+	uint64_t GetSimFrame();
+
+	// Returns true and writes deterministic input for (simFrame, channel) when rollback input override is active.
+	// Buttons use VPAD bitmask (0x8000=A, 0x4000=B, 0x2000=X, 0x1000=Y, etc.); stick in [-1, 1].
+	struct PadInput
+	{
+		uint32_t buttons = 0;
+		float lx = 0.0f;
+		float ly = 0.0f;
+		float rx = 0.0f;
+		float ry = 0.0f;
+	};
+	bool TryGetRollbackInput(int32_t channel, PadInput& out);
+
+	// ---- Subsystem snapshot hooks (implemented by each subsystem, invoked by Rollback) ----
+	struct ThreadSubsystemSnapshot
+	{
+		std::vector<uint8_t> data;
+	};
+	struct AlarmSubsystemSnapshot
+	{
+		std::vector<uint8_t> data;
+	};
+	struct Gx2SubsystemSnapshot
+	{
+		std::vector<uint8_t> data;
+	};
+	struct AudioSubsystemSnapshot
+	{
+		std::vector<uint8_t> data;
+	};
+	struct VpadSubsystemSnapshot
+	{
+		std::vector<uint8_t> data;
+	};
+}
+
+// Subsystem snapshot/restore functions declared in their respective namespaces:
+namespace coreinit
+{
+	void Rollback_CaptureThreads(std::vector<uint8_t>& out);
+	void Rollback_RestoreThreads(const std::vector<uint8_t>& in);
+	uint64_t Rollback_HashThreads();
+	void Rollback_CaptureAlarms(std::vector<uint8_t>& out);
+	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
+	uint64_t Rollback_GetSoonestAlarmTick();
+}
+
+namespace GX2
+{
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+}
+
+namespace TCL
+{
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+	void Rollback_AdvanceRetireMarkerFake(void* timestampOutBe64);
+	void Rollback_WaitGpuIdle();
+}
+
+namespace snd_core
+{
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+	void AXOut_updateDeterministic();
+}
+
+namespace vpad
+{
+	void Rollback_CaptureState(std::vector<uint8_t>& out);
+	void Rollback_RestoreState(const std::vector<uint8_t>& in);
+}
+
+void LatteTiming_CaptureRollbackState(std::vector<uint8_t>& out);
+void LatteTiming_RestoreRollbackState(const std::vector<uint8_t>& in);

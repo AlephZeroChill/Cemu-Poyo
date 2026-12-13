@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MessageQueue.h"
 #include "Common/CafeStaticVar.h"
+#include <cstring>
 
 namespace snd_core
 {
@@ -1069,5 +1070,42 @@ namespace snd_core
 	bool AXIst_IsFrameBeingProcessed()
 	{
 		return __AXIstIsProcessingFrame.load();
+	}
+
+	void Rollback_CaptureIstState(std::vector<uint8_t>& out)
+	{
+		auto appendBytes = [&](const void* src, size_t n) {
+			const size_t base = out.size();
+			out.resize(base + n);
+			if (n)
+				std::memcpy(out.data() + base, src, n);
+		};
+		uint8_t isProc = __AXIstIsProcessingFrame.load() ? 1 : 0;
+		appendBytes(&isProc, sizeof(isProc));
+		appendBytes(&__AXTVUpsampler, sizeof(__AXTVUpsampler));
+		appendBytes(__AXDRCUpsampler, sizeof(__AXDRCUpsampler));
+		appendBytes(__AXTVUpsamplerSampleHistory, sizeof(__AXTVUpsamplerSampleHistory));
+		appendBytes(__AXDRC0UpsamplerSampleHistory, sizeof(__AXDRC0UpsamplerSampleHistory));
+		appendBytes(__AXDRC1UpsamplerSampleHistory, sizeof(__AXDRC1UpsamplerSampleHistory));
+	}
+
+	void Rollback_RestoreIstState(const uint8_t*& p, const uint8_t* end)
+	{
+		auto readBytes = [&](void* dst, size_t n) -> bool {
+			if ((size_t)(end - p) < n)
+				return false;
+			if (n)
+				std::memcpy(dst, p, n);
+			p += n;
+			return true;
+		};
+		uint8_t isProc = 0;
+		if (!readBytes(&isProc, sizeof(isProc))) return;
+		__AXIstIsProcessingFrame.store(isProc != 0);
+		if (!readBytes(&__AXTVUpsampler, sizeof(__AXTVUpsampler))) return;
+		if (!readBytes(__AXDRCUpsampler, sizeof(__AXDRCUpsampler))) return;
+		if (!readBytes(__AXTVUpsamplerSampleHistory, sizeof(__AXTVUpsamplerSampleHistory))) return;
+		if (!readBytes(__AXDRC0UpsamplerSampleHistory, sizeof(__AXDRC0UpsamplerSampleHistory))) return;
+		if (!readBytes(__AXDRC1UpsamplerSampleHistory, sizeof(__AXDRC1UpsamplerSampleHistory))) return;
 	}
 }

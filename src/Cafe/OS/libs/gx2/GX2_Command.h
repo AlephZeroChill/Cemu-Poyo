@@ -105,4 +105,7 @@ namespace GX2
 	void GX2Init_commandBufferPool(void* bufferBase, uint32 bufferSize);
 	void GX2Shutdown_commandBufferPool();
     void GX2CommandResetToDefaultState();
+
+	void Rollback_CaptureCommandState(std::vector<uint8_t>& out);
+	void Rollback_RestoreCommandState(const uint8_t*& p, const uint8_t* end);
 }

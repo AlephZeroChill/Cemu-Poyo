@@ -11,6 +11,8 @@
 #include "GX2_Shader.h"
 #include "GX2_Misc.h"
 #include "OS/libs/coreinit/coreinit_MEM.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <cstring>
 
 namespace GX2
 {
@@ -221,6 +223,13 @@ namespace GX2
 
 	void GX2Command_SubmitCommandBuffer(uint32be* buffer, uint32 sizeInU32s, MEMPTR<uint32be>* completionGPUReadPointer, bool triggerMarkerInterrupt)
 	{
+		if (Rollback::IsResimulating())
+		{
+			if (completionGPUReadPointer)
+				*completionGPUReadPointer = buffer + sizeInU32s;
+			TCL::Rollback_AdvanceRetireMarkerFake(&s_commandState->lastSubmissionTime);
+			return;
+		}
 		uint32be cmd[10];
 		uint32 cmdLen = 4;
 		cmd[0] = pm4HeaderType3(IT_INDIRECT_BUFFER_PRIV, 3);
@@ -539,5 +548,25 @@ namespace GX2
 		s_commandState->gpuCommandReadPtr = nullptr;
 		s_cbBufferIsInternallyAllocated = false;
     }
+
+	void Rollback_CaptureCommandState(std::vector<uint8_t>& out)
+	{
+		const size_t base = out.size();
+		const size_t bytes = sizeof(s_perCoreCBState) + sizeof(s_mainCoreLastCommandState);
+		out.resize(base + bytes);
+		std::memcpy(out.data() + base, s_perCoreCBState, sizeof(s_perCoreCBState));
+		std::memcpy(out.data() + base + sizeof(s_perCoreCBState), &s_mainCoreLastCommandState, sizeof(s_mainCoreLastCommandState));
+	}
+
+	void Rollback_RestoreCommandState(const uint8_t*& p, const uint8_t* end)
+	{
+		const size_t bytes = sizeof(s_perCoreCBState) + sizeof(s_mainCoreLastCommandState);
+		if ((size_t)(end - p) < bytes)
+			return;
+		std::memcpy(s_perCoreCBState, p, sizeof(s_perCoreCBState));
+		p += sizeof(s_perCoreCBState);
+		std::memcpy(&s_mainCoreLastCommandState, p, sizeof(s_mainCoreLastCommandState));
+		p += sizeof(s_mainCoreLastCommandState);
+	}
 
 }

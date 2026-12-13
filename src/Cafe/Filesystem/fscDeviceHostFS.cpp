@@ -1,6 +1,7 @@
 #include "config/ActiveSettings.h"
 #include "Cafe/Filesystem/fsc.h"
 #include "Cafe/Filesystem/fscDeviceHostFS.h"
+#include "Cafe/Rollback/Rollback.h"
 
 #include "Common/FileStream.h"
 
@@ -82,6 +83,7 @@ uint32 FSCVirtualFile_Host::fscReadData(void* buffer, uint32 size)
 	uint32 bytesLeft = (uint32)(m_fileSize - m_seek);
 	bytesLeft = std::min(bytesLeft, 0x7FFFFFFFu);
 	sint32 bytesToRead = std::min(bytesLeft, size);
+	Rollback::EnsureWritable(buffer, bytesToRead);
 	uint32 bytesRead = m_fs->readData(buffer, bytesToRead);
 	m_seek += bytesRead;
 	return bytesRead;

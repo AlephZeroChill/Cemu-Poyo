@@ -4,6 +4,7 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
@@ -107,6 +108,7 @@ namespace coreinit
 	};
 
 	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
+	std::vector<OSHostThread*> s_rollbackThreadGraveyard;
 
 	bool __CemuIsMulticoreMode()
 	{
@@ -130,6 +132,19 @@ namespace coreinit
 		static OSHostThread* _deleteQueue = nullptr;
 		cemu_assert_debug(__OSHasSchedulerLock());
 
+		auto it = s_threadToFiber.find(thread);
+		if (it == s_threadToFiber.end())
+			return;
+		OSHostThread* hostThread = it->second;
+		s_threadToFiber.erase(it);
+
+		if (Rollback::IsEnabled())
+		{
+			// Defer freeing so earlier rollback snapshots retain exact fiber stack addresses.
+			s_rollbackThreadGraveyard.push_back(hostThread);
+			return;
+		}
+
 		if (_deleteQueue)
 		{
 			delete _deleteQueue;
@@ -138,9 +153,6 @@ namespace coreinit
 
 		// delete with a delay (using queue of length 1)
 		// since the fiber might still be in use right now we have to delay the deletion
-
-		auto hostThread = s_threadToFiber[thread];
-		s_threadToFiber.erase(thread);
 		_deleteQueue = hostThread;
 	}
 
@@ -1134,6 +1146,11 @@ namespace coreinit
 		else
 			executedCycles -= hCPU->skippedCycles;
 		thread->totalCycles += (uint64)executedCycles;
+		if (Rollback::IsActive())
+		{
+			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 8ULL;
+			Rollback::AdvanceExecutedCycles(adv);
+		}
 		// store context and set current thread to null
 		__OSThreadStoreContext(hCPU, thread);
 		OSSetCurrentThread(OSGetCoreId(), nullptr);
@@ -1249,7 +1266,24 @@ namespace coreinit
 			}
 			if (isMainCore)
 			{
-				__OSCheckSystemEvents();
+				if (Rollback::HasPendingBoundary())
+				{
+					Rollback::HandleBoundary(coreIndex);
+				}
+				if (Rollback::IsActive())
+				{
+					if (g_coreRunQueueThreadCount[0].isZero() &&
+						g_coreRunQueueThreadCount[1].isZero() &&
+						g_coreRunQueueThreadCount[2].isZero())
+					{
+						Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+					}
+					Rollback::TickDeterministicEvents();
+				}
+				else
+				{
+					__OSCheckSystemEvents();
+				}
 				if(g_isMulticoreMode == false)
 					coreIndex = (coreIndex + 1) % 3;
 			}
@@ -1424,6 +1458,11 @@ namespace coreinit
 		std::unique_lock _lock(sSchedulerStateMtx);
 		if (sSchedulerActive.exchange(true))
 			return;
+		if (Rollback::IsEnabled() && numCPUEmulationThreads > 1)
+		{
+			cemuLog_log(LogType::Force, "[Rollback] Forcing Singlecore-Recompiler (1 deterministic scheduler thread)");
+			numCPUEmulationThreads = 1;
+		}
 		cemu_assert_debug(numCPUEmulationThreads == 1 || numCPUEmulationThreads == 3);
 		g_isMulticoreMode = numCPUEmulationThreads > 1;
 		if (numCPUEmulationThreads == 1)
@@ -1661,5 +1700,208 @@ namespace coreinit
 			__currentCoreThread[i] = nullptr;
 		__OSInitDefaultThreads();
 		__OSInitTerminatorThreads();
+	}
+
+	namespace
+	{
+		template<typename T>
+		void AppendPod(std::vector<uint8_t>& buf, const T& v)
+		{
+			const size_t off = buf.size();
+			buf.resize(off + sizeof(T));
+			std::memcpy(buf.data() + off, &v, sizeof(T));
+		}
+
+		template<typename T>
+		bool ReadPod(const std::vector<uint8_t>& buf, size_t& off, T& v)
+		{
+			if (off + sizeof(T) > buf.size())
+				return false;
+			std::memcpy(&v, buf.data() + off, sizeof(T));
+			off += sizeof(T);
+			return true;
+		}
+	}
+
+	void Rollback_CaptureThreads(std::vector<uint8_t>& out)
+	{
+		out.clear();
+		out.reserve(256 * 1024);
+		__OSLockScheduler();
+
+		for (int i = 0; i < PPC_CORE_COUNT; ++i)
+			AppendPod(out, s_lehmer_lcg[i]);
+		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
+			AppendPod(out, __currentCoreThread[i]);
+
+		const uint32_t threadCount = static_cast<uint32_t>(s_activeThreads.size());
+		AppendPod(out, threadCount);
+		const uint32_t poyoStateSize = PoyoBridge::IsEnabled() ? static_cast<uint32_t>(PoyoBridge::GetThreadStateByteSize()) : 0u;
+		AppendPod(out, poyoStateSize);
+
+		FiberSnapshot fsnap;
+		for (OSThread_t* t : s_activeThreads)
+		{
+			AppendPod(out, t);
+			auto it = s_threadToFiber.find(t);
+			OSHostThread* ht = (it != s_threadToFiber.end()) ? it->second : nullptr;
+			AppendPod(out, ht);
+			if (!ht)
+				continue;
+			AppendPod(out, ht->selectedCore);
+			AppendPod(out, ht->ppcInstance);
+			if (poyoStateSize > 0 && ht->poyoState)
+			{
+				const size_t off = out.size();
+				out.resize(off + poyoStateSize);
+				PoyoBridge::CopyThreadState(out.data() + off, ht->poyoState);
+			}
+			const bool hasFiber = ht->m_fiber.CaptureState(fsnap);
+			const uint8_t hasF = hasFiber ? 1u : 0u;
+			AppendPod(out, hasF);
+			if (hasFiber)
+			{
+				const uint32_t ctxLen = static_cast<uint32_t>(fsnap.contextBytes.size());
+				const uint32_t stkLen = static_cast<uint32_t>(fsnap.stackBytes.size());
+				AppendPod(out, ctxLen);
+				AppendPod(out, fsnap.stackLow);
+				AppendPod(out, stkLen);
+				const size_t off = out.size();
+				out.resize(off + ctxLen + stkLen);
+				std::memcpy(out.data() + off, fsnap.contextBytes.data(), ctxLen);
+				std::memcpy(out.data() + off + ctxLen, fsnap.stackBytes.data(), stkLen);
+			}
+		}
+
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_RestoreThreads(const std::vector<uint8_t>& in)
+	{
+		size_t off = 0;
+		__OSLockScheduler();
+
+		for (int i = 0; i < PPC_CORE_COUNT; ++i)
+			ReadPod(in, off, s_lehmer_lcg[i]);
+		for (int i = 0; i < Espresso::CORE_COUNT; ++i)
+			ReadPod(in, off, __currentCoreThread[i]);
+
+		uint32_t threadCount = 0;
+		uint32_t poyoStateSize = 0;
+		ReadPod(in, off, threadCount);
+		ReadPod(in, off, poyoStateSize);
+
+		// Move any currently-mapped host threads not in restored snapshot into graveyard (so nothing leaks or dangles).
+		s_activeThreadListSRWLock.LockWrite();
+		s_activeThreads.clear();
+		s_threadToFiber.clear();
+
+		std::vector<const void*> livePoyoStates;
+		livePoyoStates.reserve(threadCount);
+
+		FiberSnapshot fsnap;
+		for (uint32_t i = 0; i < threadCount; ++i)
+		{
+			OSThread_t* t = nullptr;
+			OSHostThread* ht = nullptr;
+			ReadPod(in, off, t);
+			ReadPod(in, off, ht);
+			s_activeThreads.push_back(t);
+			if (!ht)
+				continue;
+			s_threadToFiber.emplace(t, ht);
+			ReadPod(in, off, ht->selectedCore);
+			ReadPod(in, off, ht->ppcInstance);
+			if (poyoStateSize > 0 && ht->poyoState)
+			{
+				if (off + poyoStateSize <= in.size())
+				{
+					PoyoBridge::RestoreThreadState(ht->poyoState, in.data() + off);
+					off += poyoStateSize;
+				}
+				ht->ppcInstance.poyoState = ht->poyoState;
+				livePoyoStates.push_back(ht->poyoState);
+			}
+			uint8_t hasF = 0;
+			ReadPod(in, off, hasF);
+			if (hasF)
+			{
+				uint32_t ctxLen = 0, stkLen = 0;
+				uintptr_t stackLow = 0;
+				ReadPod(in, off, ctxLen);
+				ReadPod(in, off, stackLow);
+				ReadPod(in, off, stkLen);
+				fsnap.contextBytes.resize(ctxLen);
+				fsnap.stackLow = stackLow;
+				fsnap.stackBytes.resize(stkLen);
+				if (off + ctxLen + stkLen <= in.size())
+				{
+					std::memcpy(fsnap.contextBytes.data(), in.data() + off, ctxLen);
+					std::memcpy(fsnap.stackBytes.data(), in.data() + off + ctxLen, stkLen);
+					off += ctxLen + stkLen;
+					ht->m_fiber.RestoreState(fsnap);
+				}
+			}
+		}
+		s_activeThreadListSRWLock.UnlockWrite();
+
+		// Rebuild g_coreRunQueueThreadCount[0..2] from the restored guest g_coreRunQueue[0..2] linked lists!
+		for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
+		{
+			g_coreRunQueueThreadCount[c].reset();
+			OSThread_t* itr = g_coreRunQueue.GetPtr()[c].head.GetPtr();
+			while (itr)
+			{
+				g_coreRunQueueThreadCount[c].increment();
+				itr = itr->linkRun[c].next.GetPtr();
+			}
+		}
+
+		if (PoyoBridge::IsEnabled())
+			PoyoBridge::RebuildActivations(livePoyoStates.data(), livePoyoStates.size());
+
+		__OSUnlockScheduler();
+	}
+
+	uint64_t Rollback_HashThreads()
+	{
+		uint64_t h = 0xCBF29CE484222325ULL;
+		auto mix = [&](uint64_t v) {
+			h ^= v;
+			h *= 0x9E3779B97F4A7C15ULL;
+			h ^= h >> 30;
+		};
+		__OSLockScheduler();
+		for (int i = 0; i < PPC_CORE_COUNT; ++i)
+			mix(s_lehmer_lcg[i]);
+		for (OSThread_t* t : s_activeThreads)
+		{
+			mix(memory_getVirtualOffsetFromPointer(t));
+			auto it = s_threadToFiber.find(t);
+			if (it == s_threadToFiber.end() || !it->second)
+				continue;
+			const PPCInterpreter_t& cpu = it->second->ppcInstance;
+			mix(cpu.instructionPointer);
+			mix(cpu.spr.LR);
+			mix(cpu.spr.CTR);
+			mix(cpu.spr.XER);
+			mix(cpu.fpscr);
+			mix((uint32_t)cpu.remainingCycles);
+			for (int r = 0; r < 32; ++r)
+				mix(cpu.gpr[r]);
+			for (int f = 0; f < 32; ++f)
+			{
+				mix(cpu.fpr[f].fp0int);
+				mix(cpu.fpr[f].fp1int);
+			}
+			for (int c = 0; c < 32; c += 4)
+			{
+				uint32_t w;
+				std::memcpy(&w, &cpu.cr[c], 4);
+				mix(w);
+			}
+		}
+		__OSUnlockScheduler();
+		return h;
 	}
 }

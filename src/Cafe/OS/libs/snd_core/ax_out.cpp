@@ -3,6 +3,8 @@
 #include "audio/IAudioAPI.h"
 #include "config/CemuConfig.h"
 #include "Common/CafeStaticVar.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <cstring>
 
 namespace snd_core
 {
@@ -217,6 +219,8 @@ namespace snd_core
 
 	void AXOut_SubmitTVFrame(sint32 frameIndex)
 	{
+		if (Rollback::IsResimulating())
+			return;
 		sint32 numSamples = AIGetSamplesPerChannel(AX_DEV_TV);
 		if (__AXMode[AX_DEV_TV] == AX_MODE_6CH)
 		{
@@ -327,6 +331,8 @@ namespace snd_core
 
 	void AXOut_SubmitDRCFrame(sint32 frameIndex)
 	{
+		if (Rollback::IsResimulating())
+			return;
 		sint32 numSamples = AIGetSamplesPerChannel(AX_DEV_DRC);
 		if (__AXMode[AX_DEV_DRC] == AX_MODE_6CH)
 		{
@@ -528,6 +534,53 @@ namespace snd_core
 				numQueuedFramesSndGeneric++;
 			}
 		}
+	}
+
+	void AXOut_updateDeterministic()
+	{
+		if (!snd_core::isInitialized())
+			return;
+		if (numQueuedFramesSndGeneric == snd_core::getNumProcessedFrames())
+		{
+			if (!Rollback::IsResimulating())
+				AXOut_updateDevicePlayState(true);
+			snd_core::AXIst_QueueFrame();
+			numQueuedFramesSndGeneric++;
+		}
+	}
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		out.clear();
+		struct AxOutHeader
+		{
+			uint32 queued;
+			uint32 processed;
+		} hdr{numQueuedFramesSndGeneric, numProcessedFrames};
+		out.resize(sizeof(hdr));
+		std::memcpy(out.data(), &hdr, sizeof(hdr));
+		Rollback_CaptureVoiceState(out);
+		Rollback_CaptureIstState(out);
+		Rollback_CaptureAuxState(out);
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		struct AxOutHeader
+		{
+			uint32 queued;
+			uint32 processed;
+		} hdr;
+		if (in.size() < sizeof(hdr))
+			return;
+		std::memcpy(&hdr, in.data(), sizeof(hdr));
+		numQueuedFramesSndGeneric = hdr.queued;
+		numProcessedFrames = hdr.processed;
+		const uint8_t* p = in.data() + sizeof(hdr);
+		const uint8_t* end = in.data() + in.size();
+		Rollback_RestoreVoiceState(p, end);
+		Rollback_RestoreIstState(p, end);
+		Rollback_RestoreAuxState(p, end);
 	}
 
 }

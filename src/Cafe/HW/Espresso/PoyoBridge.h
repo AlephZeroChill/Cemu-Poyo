@@ -36,6 +36,13 @@ namespace PoyoBridge
 	void* CreateThreadState();
 	void DestroyThreadState(void* state);
 
+	// Rollback helpers for snapshotting/restoring Poyo thread states and activations.
+	size_t GetThreadStateByteSize();
+	void CopyThreadState(void* dstBytes, const void* state);
+	void RestoreThreadState(void* state, const void* srcBytes);
+	void RebuildActivations(const void* const* states, size_t count);
+	void WaitForPrecompile();
+
 	// Execute guest PPC code on `hCPU` until `remainingCycles <= 0` or `instructionPointer == 0` (callback exit).
 	// If `threadState` is null, looks up the current fiber's Poyo state (for nested PPCCore_executeCallbackInternal).
 	void ExecuteTimeslice(PPCInterpreter_t* hCPU, void* threadState = nullptr);

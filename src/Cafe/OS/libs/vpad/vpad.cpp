@@ -8,6 +8,7 @@
 #include "input/InputManager.h"
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/Rollback/Rollback.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -241,6 +242,9 @@ namespace vpad
 			uint32_t prevHold = 0;
 		};
 
+		uint32_t s_rollbackPrevHold[VPAD_MAX_CONTROLLERS] = {};
+		uint32_t* s_scriptedPrevHoldPtr = nullptr;
+
 		uint32_t ParseVpadButtons(const char* str)
 		{
 			uint32_t mask = 0;
@@ -275,6 +279,7 @@ namespace vpad
 			if (channel != 0)
 				return false;
 			static ScriptedVpadState s;
+			s_scriptedPrevHoldPtr = &s.prevHold;
 			static std::once_flag once;
 			std::call_once(once, [] {
 				const char* path = std::getenv("CEMU_VPAD_SCRIPT");
@@ -351,6 +356,28 @@ namespace vpad
 		status->tpData.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
+
+		Rollback::PadInput rbInput;
+		if (channel >= 0 && channel < VPAD_MAX_CONTROLLERS && Rollback::TryGetRollbackInput(channel, rbInput))
+		{
+			uint32_t hold = rbInput.buttons;
+			if (rbInput.lx <= -0.5f) hold |= 0x40000000u;
+			else if (rbInput.lx >= 0.5f) hold |= 0x20000000u;
+			if (rbInput.ly <= -0.5f) hold |= 0x08000000u;
+			else if (rbInput.ly >= 0.5f) hold |= 0x10000000u;
+			const uint32_t prev = s_rollbackPrevHold[channel];
+			s_rollbackPrevHold[channel] = hold;
+			status->hold = hold;
+			status->trig = hold & ~prev;
+			status->release = ~hold & prev;
+			status->leftStick.x = rbInput.lx;
+			status->leftStick.y = rbInput.ly;
+			status->rightStick.x = rbInput.rx;
+			status->rightStick.y = rbInput.ry;
+			if (error)
+				*error = VPAD_READ_ERR_NONE;
+			return 1;
+		}
 
 		if (ApplyScriptedVpad(channel, status))
 		{
@@ -1371,6 +1398,35 @@ namespace vpad
 			osLib_addFunction("vpad", "VPADSetGyroDirReviseParam", vpadExport_VPADSetGyroDirReviseParam);
 		};
 	}s_COSVPADModule;
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		uint32_t scriptPrev = s_scriptedPrevHoldPtr ? *s_scriptedPrevHoldPtr : 0;
+		const size_t bytes = sizeof(g_vpad.controller_data) + sizeof(s_rollbackPrevHold) + sizeof(scriptPrev);
+		out.resize(bytes);
+		uint8_t* dst = out.data();
+		std::memcpy(dst, g_vpad.controller_data, sizeof(g_vpad.controller_data));
+		dst += sizeof(g_vpad.controller_data);
+		std::memcpy(dst, s_rollbackPrevHold, sizeof(s_rollbackPrevHold));
+		dst += sizeof(s_rollbackPrevHold);
+		std::memcpy(dst, &scriptPrev, sizeof(scriptPrev));
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		uint32_t scriptPrev = 0;
+		const size_t bytes = sizeof(g_vpad.controller_data) + sizeof(s_rollbackPrevHold) + sizeof(scriptPrev);
+		if (in.size() < bytes)
+			return;
+		const uint8_t* src = in.data();
+		std::memcpy(g_vpad.controller_data, src, sizeof(g_vpad.controller_data));
+		src += sizeof(g_vpad.controller_data);
+		std::memcpy(s_rollbackPrevHold, src, sizeof(s_rollbackPrevHold));
+		src += sizeof(s_rollbackPrevHold);
+		std::memcpy(&scriptPrev, src, sizeof(scriptPrev));
+		if (s_scriptedPrevHoldPtr)
+			*s_scriptedPrevHoldPtr = scriptPrev;
+	}
 
 	COSModule* GetModule()
 	{

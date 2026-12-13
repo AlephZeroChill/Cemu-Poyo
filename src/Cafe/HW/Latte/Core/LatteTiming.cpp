@@ -1,6 +1,9 @@
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
+#include "Cafe/Rollback/Rollback.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include <cstdlib>
 #ifdef ENABLE_VULKAN
 #include "Cafe/HW/Latte/Renderer/Vulkan/VsyncDriver.h"
 #endif
@@ -78,9 +81,23 @@ void LatteTiming_Init()
 	LatteGPUState.timer_nextVSync = LatteGPUState.timer_bootUp + LatteTime_CalculateTimeBetweenVSync();
 }
 
+static uint32 s_latteVsyncIntervalCounter = 0;
+
+void LatteTiming_CaptureRollbackState(std::vector<uint8_t>& out)
+{
+	out.resize(sizeof(uint32));
+	std::memcpy(out.data(), &s_latteVsyncIntervalCounter, sizeof(uint32));
+}
+
+void LatteTiming_RestoreRollbackState(const std::vector<uint8_t>& in)
+{
+	if (in.size() == sizeof(uint32))
+		std::memcpy(&s_latteVsyncIntervalCounter, in.data(), sizeof(uint32));
+}
+
 void LatteTiming_signalVsync()
 {
-	static uint32 s_vsyncIntervalCounter = 0;
+	uint32& s_vsyncIntervalCounter = s_latteVsyncIntervalCounter;
 
 	if (!LatteGPUState.gx2InitCalled)
 		return;
@@ -132,6 +149,8 @@ HRTick s_lastHostVsync = 0;
 // notify when host vsync event is triggered (on renderer canvas)
 void LatteTiming_NotifyHostVSync()
 {
+	if (Rollback::IsActive())
+		return;
 	if (!LatteTiming_IsUsingHostDrivenVSync())
 		return;
 	auto nowTimePoint = HighResolutionTimer::now().getTick();
@@ -158,6 +177,8 @@ void LatteTiming_NotifyHostVSync()
 // handle timed vsync event
 void LatteTiming_HandleTimedVsync()
 {
+	if (Rollback::IsActive())
+		return;
 	// simulate VSync
 	uint64 currentTimer = HighResolutionTimer::now().getTick();
 	if( currentTimer >= LatteGPUState.timer_nextVSync )
@@ -169,6 +190,13 @@ void LatteTiming_HandleTimedVsync()
 		LatteTextureReadback_UpdateFinishedTransfers(false);
 		// update vsync timer
 		uint64 vsyncTime = LatteTime_CalculateTimeBetweenVSync();
+		static const uint64_t s_fastBootUntil = [] {
+			if (const char* v = std::getenv("CEMU_FAST_BOOT_UNTIL"); v && *v)
+				return (uint64_t)std::strtoull(v, nullptr, 10);
+			return uint64_t{0};
+		}();
+		if (s_fastBootUntil > 0 && FrameTelemetry::CurrentFrame() < s_fastBootUntil)
+			vsyncTime = std::max<uint64>(1, vsyncTime / 16);
 		uint64 missedVsyncCount = (currentTimer - LatteGPUState.timer_nextVSync) / vsyncTime;
 		if (missedVsyncCount >= 2)
 		{

@@ -20,6 +20,8 @@
 #include "GX2_Surface_Copy.h"
 #include "GX2_Texture.h"
 #include "GX2_TilingAperture.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <cstring>
 
 #define GX2_TV_RENDER_NONE			0
 #define GX2_TV_RENDER_480			1
@@ -67,7 +69,7 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	// Orochi Warriors seems to call GX2SwapScanBuffers on arbitrary threads/cores. The PM4 commands should go through to the GPU as long as there is no active display list and no other core is submitting commands simultaneously
 	// right now, we work around this by avoiding the infinite loop below (request counter incremented, but PM4 not sent)
 	uint32 coreIndex = coreinit::OSGetCoreId();
-	if (GX2::sGX2MainCoreIndex == coreIndex)
+	if (GX2::sGX2MainCoreIndex == coreIndex && !Rollback::IsResimulating())
 		FrameTelemetry::OnGuestSwap();
 	if (GX2::sGX2MainCoreIndex == coreIndex)
 		LatteGPUState.sharedArea->flipRequestCountBE = _swapEndianU32(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) + 1);
@@ -79,6 +81,14 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_TRIGGER_SCANBUFFER_SWAP, 1));
 	gx2WriteGather_submitU32AsBE(0); // reserved
 
+	const bool rollbackBoundary = Rollback::IsEnabled() && (GX2::sGX2MainCoreIndex == coreIndex);
+	if (rollbackBoundary)
+	{
+		if (Rollback::IsResimulating())
+			LatteGPUState.flipRequestCount.fetch_add(1);
+		GX2::GX2Command_Flush(0x100, false);
+	}
+
 	// wait for flip if the CPU is too far ahead
 	// doing it after swap request is how the actual console does it, but that still causes issues in Pokken
 	while ((sint32)(_swapEndianU32(LatteGPUState.sharedArea->flipRequestCountBE) - _swapEndianU32(LatteGPUState.sharedArea->flipExecuteCountBE)) > 5)
@@ -87,6 +97,12 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 	}
 
 	osLib_returnFromFunction(hCPU, 0);
+
+	if (rollbackBoundary)
+	{
+		Rollback::MarkFrameBoundary();
+		PPCCore_switchToScheduler();
+	}
 }
 
 void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
@@ -413,6 +429,48 @@ namespace GX2
 			GX2::GX2MiscInit();
 		};
 	}s_COSGX2Module;
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		out.clear();
+		struct Gx2Header
+		{
+			uint64 lastSwapTime;
+			uint64 flipRequestCount;
+			uint32 flipCounter;
+			MPTR currentContextState;
+		} hdr;
+		hdr.lastSwapTime = lastSwapTime;
+		hdr.flipRequestCount = LatteGPUState.flipRequestCount.load();
+		hdr.flipCounter = LatteGPUState.flipCounter;
+		hdr.currentContextState = gx2CurrentContextStateMPTR;
+		out.resize(sizeof(hdr));
+		std::memcpy(out.data(), &hdr, sizeof(hdr));
+		Rollback_CaptureCommandState(out);
+		Rollback_CaptureEventState(out);
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		struct Gx2Header
+		{
+			uint64 lastSwapTime;
+			uint64 flipRequestCount;
+			uint32 flipCounter;
+			MPTR currentContextState;
+		} hdr;
+		if (in.size() < sizeof(hdr))
+			return;
+		std::memcpy(&hdr, in.data(), sizeof(hdr));
+		lastSwapTime = hdr.lastSwapTime;
+		LatteGPUState.flipRequestCount.store(hdr.flipRequestCount);
+		LatteGPUState.flipCounter = hdr.flipCounter;
+		gx2CurrentContextStateMPTR = hdr.currentContextState;
+		const uint8_t* p = in.data() + sizeof(hdr);
+		const uint8_t* end = in.data() + in.size();
+		Rollback_RestoreCommandState(p, end);
+		Rollback_RestoreEventState(p, end);
+	}
 
 	COSModule* GetModule()
 	{

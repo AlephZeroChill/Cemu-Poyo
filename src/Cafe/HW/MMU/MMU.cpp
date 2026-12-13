@@ -5,6 +5,10 @@
 #include "WindowSystem.h"
 #include "util/MemMapper/MemMapper.h"
 #include "config/ActiveSettings.h"
+#include "Cafe/Rollback/Rollback.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 uint8* memory_base = NULL; // base address of the reserved 4GB space
 uint8* memory_elfCodeArena = NULL;
@@ -101,6 +105,10 @@ void MMURange::mapMem()
 		#endif
 	}
 	PoyoBridge::NotifyMemoryMapped(baseAddress, size, true);
+#if defined(__linux__)
+	if (Rollback::IsEnabled())
+		::madvise(memory_base + baseAddress, size, MADV_NOHUGEPAGE);
+#endif
 	m_isMapped = true;
 }
 

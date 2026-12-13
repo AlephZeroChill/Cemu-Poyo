@@ -131,6 +131,26 @@ void Runtime::AbandonState(const State& state) noexcept {
     }
 }
 
+void Runtime::RebuildActivations(const State* const* states, size_t count) noexcept {
+    std::lock_guard<SpinLock> lock(activeMu_);
+    activations_ = nullptr;
+    uint32_t activeCount = 0;
+    t_activeEntry = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        const State* st = states[i];
+        if (!st) continue;
+        Entry* e = reinterpret_cast<Entry*>(st->scratch[abi::kSlotRuntime]);
+        if (!e || e->rt != this || e->state != st) continue;
+        Entry* root = e->root;
+        if (!root || root->rt != this || root->state != st) continue;
+        root->prevActive = nullptr;
+        root->nextActive = nullptr;
+        RegisterActivationLocked(*root);
+        ++activeCount;
+    }
+    active_.store(activeCount, std::memory_order_seq_cst);
+}
+
 uint32_t Runtime::ExitWith(Entry& e, State& s, Pending why, uint32_t pc) noexcept {
     e.pending = why;
     s.pc = pc;

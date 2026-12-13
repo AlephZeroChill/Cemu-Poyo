@@ -3,6 +3,10 @@
 #include "HW/Latte/Core/LattePM4.h"
 #include "OS/libs/coreinit/coreinit_Time.h"
 #include "Common/CafeStaticVar.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <chrono>
+#include <cstring>
+#include <thread>
 
 namespace TCL
 {
@@ -21,6 +25,8 @@ namespace TCL
 	// called from GPU for timestamp EOP event
 	void TCLGPUNotifyNewRetirementTimestamp()
 	{
+		if (Rollback::IsActive())
+			return;
 		if (!s_updateRetirementEvent.IsAllocated())
 			return;
 		// gpuRetireMarker is updated via event eop command
@@ -57,6 +63,11 @@ namespace TCL
 				uint64 currentTimestamp = retireTimestamp.load();
 				if (currentTimestamp >= waitTs)
 					return 0;
+				if (Rollback::IsActive())
+				{
+					std::this_thread::sleep_for(std::chrono::microseconds(25));
+					continue;
+				}
 				coreinit::OSWaitEvent(s_updateRetirementEvent.GetPtr());
 			}
 		}
@@ -96,6 +107,11 @@ namespace TCL
 				distance = TCL_RING_BUFFER_SIZE;
 			if (distance >= numU32s + 1) // assume distance minus one, because we are never allowed to completely wrap around
 				break;
+			if (Rollback::IsActive())
+			{
+				std::this_thread::sleep_for(std::chrono::microseconds(25));
+				continue;
+			}
 			coreinit::OSSleepTicks(coreinit::EspressoTime::ConvertNsToTimerTicks(500000)); // sleep 0.5ms
 		}
 	}
@@ -151,7 +167,8 @@ namespace TCL
 		// create new marker timestamp and tell GPU to write it to our variable after its done processing the command
 		if ((HAS_FLAG(flags, TCLSubmissionFlag::USE_RETIRED_MARKER)))
 		{
-			TCLSubmitRetireMarker(!HAS_FLAG(flags, TCLSubmissionFlag::NO_MARKER_INTERRUPT));
+			const bool triggerInt = !Rollback::IsActive() && !HAS_FLAG(flags, TCLSubmissionFlag::NO_MARKER_INTERRUPT);
+			TCLSubmitRetireMarker(triggerInt);
 			*timestampValueOut = s_currentRetireMarker; // incremented before each submit
 		}
 		else
@@ -199,6 +216,46 @@ namespace TCL
 			}
 		}
 	}s_COStclModule;
+
+	void Rollback_AdvanceRetireMarkerFake(void* timestampOutBe64)
+	{
+		s_currentRetireMarker++;
+		if (s_tclStatePPC.IsAllocated())
+		{
+			stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);
+			retireTimestamp.store(s_currentRetireMarker);
+		}
+		if (timestampOutBe64)
+		{
+			uint64be* outPtr = static_cast<uint64be*>(timestampOutBe64);
+			*outPtr = s_currentRetireMarker;
+		}
+	}
+
+	void Rollback_WaitGpuIdle()
+	{
+		if (!s_tclStatePPC.IsAllocated())
+			return;
+		const uint64 target = s_currentRetireMarker;
+		stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);
+		while (retireTimestamp.load() < target ||
+			tclRingBufferA_readIndex.load(std::memory_order::acquire) != tclRingBufferA_writeIndex.load(std::memory_order::acquire))
+		{
+			std::this_thread::sleep_for(std::chrono::microseconds(25));
+		}
+	}
+
+	void Rollback_CaptureState(std::vector<uint8_t>& out)
+	{
+		out.resize(sizeof(uint64));
+		std::memcpy(out.data(), &s_currentRetireMarker, sizeof(uint64));
+	}
+
+	void Rollback_RestoreState(const std::vector<uint8_t>& in)
+	{
+		if (in.size() >= sizeof(uint64))
+			std::memcpy(&s_currentRetireMarker, in.data(), sizeof(uint64));
+	}
 
 	COSModule* GetModule()
 	{

@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/HW/Espresso/Recompiler/PPCRecompiler.h"
 #include "Cafe/OS/RPL/rpl.h"
+#include "Cafe/Rollback/Rollback.h"
 
 // #define ALARM_LOGGING
 
@@ -109,6 +110,50 @@ namespace coreinit
 		{
 			return m_nextFire;
 		}
+		uint64 getPeriod() const { return m_period; }
+		bool isActive() const { return m_isActive; }
+		void (*getCallback() const)(uint64, void*) { return m_callbackFunc; }
+		void* getContext() const { return m_context; }
+
+		void unlinkForRollback()
+		{
+			if (m_isActive)
+			{
+				auto it = g_activeAlarmList.find(this);
+				if (it != g_activeAlarmList.end())
+					g_activeAlarmList.erase(it);
+				m_isActive = false;
+				updateEarliestAlarmAtomic();
+			}
+		}
+
+		void restoreForRollback(uint64 nextFire, uint64 period, bool active, void(*cb)(uint64, void*), void* ctx)
+		{
+			m_nextFire = nextFire;
+			m_period = period;
+			m_isActive = active;
+			m_callbackFunc = cb;
+			m_context = ctx;
+			if (m_isActive)
+				g_activeAlarmList.emplace(this);
+		}
+
+		static void CaptureAllActive(std::vector<OSHostAlarm*>& out)
+		{
+			out.assign(g_activeAlarmList.begin(), g_activeAlarmList.end());
+		}
+
+		static void ClearActiveListForRollback()
+		{
+			for (OSHostAlarm* a : g_activeAlarmList)
+				a->m_isActive = false;
+			g_activeAlarmList.clear();
+		}
+
+		static uint64 getSoonestTick()
+		{
+			return g_soonestAlarm.load(std::memory_order_relaxed);
+		}
 
 		static bool quickCheckForAlarm(uint64 currentTick)
 		{
@@ -157,8 +202,19 @@ namespace coreinit
 		return hostAlarm;
 	}
 
+	static std::vector<OSHostAlarm*> s_rollbackAlarmGraveyard;
+
 	void OSHostAlarmDestroy(OSHostAlarm* hostAlarm)
 	{
+		if (Rollback::IsEnabled())
+		{
+			if (hostAlarm)
+			{
+				hostAlarm->unlinkForRollback();
+				s_rollbackAlarmGraveyard.push_back(hostAlarm);
+			}
+			return;
+		}
 		delete hostAlarm;
 	}
 
@@ -532,5 +588,98 @@ namespace coreinit
 		OSResumeThread(g_alarmThread.GetPtr());
 		strcpy(_g_alarmThreadName.GetPtr(), "Alarm Thread");
 		coreinit::OSSetThreadName(g_alarmThread.GetPtr(), _g_alarmThreadName.GetPtr());
+	}
+
+	namespace
+	{
+		struct SavedHostAlarm
+		{
+			OSHostAlarm* hostAlarm;
+			uint64 nextFire;
+			uint64 period;
+			uint8 isActive;
+			void (*callback)(uint64, void*);
+			void* context;
+		};
+		struct SavedMapEntry
+		{
+			OSAlarm_t* alarm;
+			OSHostAlarm* hostAlarm;
+		};
+	}
+
+	uint64_t Rollback_GetSoonestAlarmTick()
+	{
+		return OSHostAlarm::getSoonestTick();
+	}
+
+	void Rollback_CaptureAlarms(std::vector<uint8_t>& out)
+	{
+		__OSLockScheduler();
+		std::vector<OSHostAlarm*> activePtrs;
+		OSHostAlarm::CaptureAllActive(activePtrs);
+
+		// Collect union of all active OSHostAlarms + all mapped g_activeAlarms entries.
+		std::vector<OSHostAlarm*> allPtrs = activePtrs;
+		for (const auto& [aPtr, ha] : g_activeAlarms)
+		{
+			if (ha && std::find(allPtrs.begin(), allPtrs.end(), ha) == allPtrs.end())
+				allPtrs.push_back(ha);
+		}
+
+		std::vector<SavedHostAlarm> hostEntries;
+		hostEntries.reserve(allPtrs.size());
+		for (OSHostAlarm* ha : allPtrs)
+		{
+			hostEntries.push_back({
+				ha, ha->getNextFire(), ha->getPeriod(),
+				ha->isActive() ? uint8{1} : uint8{0},
+				ha->getCallback(), ha->getContext()
+			});
+		}
+		std::vector<SavedMapEntry> mapEntries;
+		mapEntries.reserve(g_activeAlarms.size());
+		for (const auto& [aPtr, ha] : g_activeAlarms)
+			mapEntries.push_back({aPtr, ha});
+		__OSUnlockScheduler();
+
+		const uint32_t nHost = static_cast<uint32_t>(hostEntries.size());
+		const uint32_t nMap = static_cast<uint32_t>(mapEntries.size());
+		out.resize(sizeof(uint32_t) * 2 + nHost * sizeof(SavedHostAlarm) + nMap * sizeof(SavedMapEntry));
+		uint8_t* p = out.data();
+		std::memcpy(p, &nHost, sizeof(uint32_t)); p += sizeof(uint32_t);
+		std::memcpy(p, &nMap, sizeof(uint32_t)); p += sizeof(uint32_t);
+		if (nHost) { std::memcpy(p, hostEntries.data(), nHost * sizeof(SavedHostAlarm)); p += nHost * sizeof(SavedHostAlarm); }
+		if (nMap) { std::memcpy(p, mapEntries.data(), nMap * sizeof(SavedMapEntry)); }
+	}
+
+	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in)
+	{
+		if (in.size() < sizeof(uint32_t) * 2)
+			return;
+		__OSLockScheduler();
+		OSHostAlarm::ClearActiveListForRollback();
+		g_activeAlarms.clear();
+
+		const uint8_t* p = in.data();
+		uint32_t nHost = 0, nMap = 0;
+		std::memcpy(&nHost, p, sizeof(uint32_t)); p += sizeof(uint32_t);
+		std::memcpy(&nMap, p, sizeof(uint32_t)); p += sizeof(uint32_t);
+
+		for (uint32_t i = 0; i < nHost; ++i)
+		{
+			SavedHostAlarm e;
+			std::memcpy(&e, p, sizeof(SavedHostAlarm)); p += sizeof(SavedHostAlarm);
+			if (e.hostAlarm)
+				e.hostAlarm->restoreForRollback(e.nextFire, e.period, e.isActive != 0, e.callback, e.context);
+		}
+		for (uint32_t i = 0; i < nMap; ++i)
+		{
+			SavedMapEntry m;
+			std::memcpy(&m, p, sizeof(SavedMapEntry)); p += sizeof(SavedMapEntry);
+			g_activeAlarms.emplace(m.alarm, m.hostAlarm);
+		}
+		OSHostAlarm::updateEarliestAlarmAtomic();
+		__OSUnlockScheduler();
 	}
 }

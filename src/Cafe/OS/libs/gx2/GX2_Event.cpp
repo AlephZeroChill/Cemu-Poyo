@@ -9,6 +9,8 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "config/ActiveSettings.h"
 #include "util/helpers/ConcurrentQueue.h"
+#include "Cafe/Rollback/Rollback.h"
+#include <cstring>
 
 namespace GX2
 {
@@ -37,6 +39,26 @@ namespace GX2
 
 	void GX2SubmitUserTimeStamp(uint64* timestampOut, uint64 value, GX2PipeEventType eventType, uint32 triggerInterrupt)
 	{
+		if (Rollback::IsActive())
+		{
+			uint32 valHigh = (uint32)(value >> 32);
+			uint32 valLow = (uint32)(value & 0xffffffff);
+			if (timestampOut)
+			{
+				uint32be* p32 = reinterpret_cast<uint32be*>(timestampOut);
+				p32[0] = valLow;
+				p32[1] = valHigh;
+			}
+			if (triggerInterrupt != 0)
+			{
+				if (eventType == GX2PipeEventType::TOP)
+					__GX2NotifyEvent(GX2CallbackEventType::TIMESTAMP_TOP);
+				else
+					__GX2NotifyEvent(GX2CallbackEventType::TIMESTAMP_BOTTOM);
+			}
+			return;
+		}
+
 		GX2ReserveCmdSpace(11);
 
 		MPTR physTimestampAddr = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(timestampOut));
@@ -277,4 +299,50 @@ namespace GX2
             it.userData = nullptr;
         }
     }
+
+	void Rollback_CaptureEventState(std::vector<uint8_t>& out)
+	{
+		// Drain and re-push s_eventCbQueue so we capture its exact FIFO contents.
+		std::vector<GX2EventQueueEntry> entries;
+		GX2EventQueueEntry e;
+		while (s_eventCbQueue.try_pop(e))
+			entries.push_back(e);
+		for (const auto& item : entries)
+			s_eventCbQueue.push(item);
+
+		const uint32_t count = (uint32_t)entries.size();
+		const size_t base = out.size();
+		const size_t bytes = sizeof(s_eventCallback) + sizeof(uint32_t) + count * sizeof(uint32_t);
+		out.resize(base + bytes);
+		uint8_t* dst = out.data() + base;
+		std::memcpy(dst, s_eventCallback, sizeof(s_eventCallback));
+		dst += sizeof(s_eventCallback);
+		std::memcpy(dst, &count, sizeof(uint32_t));
+		dst += sizeof(uint32_t);
+		for (const auto& item : entries)
+		{
+			uint32_t ev = (uint32_t)item.eventType;
+			std::memcpy(dst, &ev, sizeof(uint32_t));
+			dst += sizeof(uint32_t);
+		}
+	}
+
+	void Rollback_RestoreEventState(const uint8_t*& p, const uint8_t* end)
+	{
+		if ((size_t)(end - p) < sizeof(s_eventCallback) + sizeof(uint32_t))
+			return;
+		std::memcpy(s_eventCallback, p, sizeof(s_eventCallback));
+		p += sizeof(s_eventCallback);
+		uint32_t count = 0;
+		std::memcpy(&count, p, sizeof(uint32_t));
+		p += sizeof(uint32_t);
+		s_eventCbQueue.clear();
+		for (uint32_t i = 0; i < count && (size_t)(end - p) >= sizeof(uint32_t); ++i)
+		{
+			uint32_t ev = 0;
+			std::memcpy(&ev, p, sizeof(uint32_t));
+			p += sizeof(uint32_t);
+			s_eventCbQueue.push(GX2EventQueueEntry((GX2CallbackEventType)ev));
+		}
+	}
 }
