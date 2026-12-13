@@ -2,6 +2,10 @@
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/EspressoISA.h"
 #include "Cafe/HW/MMU/MMU.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
+#include "Cafe/OS/libs/gx2/GX2_Command.h"
+#include "Cafe/Rollback/Rollback.h"
 #include "Cemu/Logging/CemuLogging.h"
 
 #include "poyo/engine.h"
@@ -22,8 +26,24 @@ namespace PoyoBridge
 		{
 			uint32_t addr;
 			int32_t id;
-			bool isLeaf;
+			HleHookKind kind;
+			uint16_t skipReserve;
+			uint16_t skipWritten;
+			bool skipZeroR3;
 		};
+
+		// Set by fast leaf hooks when hitting a rare slow path that may switch fibers
+		// (e.g. contended mutex, waiter wakeup, or non-rollback command buffer full).
+		// Consumed immediately by ExecuteTimeslice on ExitKind::HookExit.
+		thread_local int32_t t_deferredHleFuncId = -1;
+
+		constexpr uintptr_t PackGx2User(int32_t hleFuncId, uint16_t skipReserve, uint16_t skipWritten, bool skipZeroR3) noexcept
+		{
+			return static_cast<uintptr_t>(static_cast<uint32_t>(hleFuncId) & 0xFFFFu)
+				| (static_cast<uintptr_t>(skipReserve & 0xFFu) << 16)
+				| (static_cast<uintptr_t>(skipWritten & 0xFFu) << 24)
+				| (static_cast<uintptr_t>(skipZeroR3 ? 1u : 0u) << 32);
+		}
 
 		std::unique_ptr<poyo::GuestMemory> g_memory;
 		std::unique_ptr<poyo::Engine> g_engine;
@@ -134,6 +154,9 @@ namespace PoyoBridge
 			}
 		}
 
+		// General HLE hook forward declaration (defined below)
+		poyo::HookResult HleHookThunk(poyo::State& state, void* user) noexcept;
+
 		// Fast path for pure-C leaf HLE exports that never switch fibers, invoke guest callbacks,
 		// invalidate code, or touch FPR/FPSCR/GQR/callee-saved GPRs.
 		poyo::HookResult HleLeafHookThunk(poyo::State& state, void* user) noexcept
@@ -159,6 +182,223 @@ namespace PoyoBridge
 			}
 			state.pc = hCPU->instructionPointer;
 			return poyo::HookResult::ContinueAt;
+		}
+
+		// Direct leaf fast path for uncontended coreinit.OSLockMutex.
+		// Bails cleanly via t_deferredHleFuncId on contended lock or pending thread cancel.
+		poyo::HookResult HleLockMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			__OSLockScheduler();
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			if (currentThread->requestFlags == OSThread_t::REQUEST_FLAG_CANCEL) [[unlikely]]
+			{
+				__OSUnlockScheduler();
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			if (mutex->owner == nullptr) [[likely]]
+			{
+				mutex->owner = currentThread;
+				mutex->lockCount = 1;
+				currentThread->mutexQueue.addMutex(mutex);
+				__OSUnlockScheduler();
+				return poyo::HookResult::Return;
+			}
+			if (mutex->owner == currentThread)
+			{
+				mutex->lockCount = mutex->lockCount + 1;
+				__OSUnlockScheduler();
+				return poyo::HookResult::Return;
+			}
+			__OSUnlockScheduler();
+			t_deferredHleFuncId = hleFuncId;
+			return poyo::HookResult::Exit;
+		}
+
+		// Direct leaf fast path for uncontended coreinit.OSUnlockMutex.
+		// Bails cleanly via t_deferredHleFuncId when waking waiting threads or on ownership error.
+		poyo::HookResult HleUnlockMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			__OSLockScheduler();
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			const sint32 lockCount = mutex->lockCount;
+			if (lockCount <= 0 || mutex->owner != currentThread) [[unlikely]]
+			{
+				__OSUnlockScheduler();
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			if (lockCount == 1) [[likely]]
+			{
+				if (!mutex->threadQueue.isEmpty()) [[unlikely]]
+				{
+					__OSUnlockScheduler();
+					t_deferredHleFuncId = hleFuncId;
+					return poyo::HookResult::Exit;
+				}
+				mutex->lockCount = 0;
+				currentThread->mutexQueue.removeMutex(mutex);
+				mutex->owner = nullptr;
+				__OSUnlockScheduler();
+				return poyo::HookResult::Return;
+			}
+			mutex->lockCount = lockCount - 1;
+			__OSUnlockScheduler();
+			return poyo::HookResult::Return;
+		}
+
+		// Direct leaf fast path for coreinit.OSTryLockMutex.
+		poyo::HookResult HleTryLockMutexLeafThunk(poyo::State& state, void* user) noexcept
+		{
+			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
+			const uint32_t mutexMptr = state.gpr[3];
+			if (mutexMptr == 0) [[unlikely]]
+			{
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
+			__OSLockScheduler();
+			OSThread_t* currentThread = coreinit::OSGetCurrentThread();
+			if (currentThread->requestFlags == OSThread_t::REQUEST_FLAG_CANCEL) [[unlikely]]
+			{
+				__OSUnlockScheduler();
+				t_deferredHleFuncId = hleFuncId;
+				return poyo::HookResult::Exit;
+			}
+			uint32_t acquired = 1;
+			if (mutex->owner == nullptr) [[likely]]
+			{
+				mutex->owner = currentThread;
+				mutex->lockCount = 1;
+				currentThread->mutexQueue.addMutex(mutex);
+			}
+			else if (mutex->owner == currentThread)
+			{
+				mutex->lockCount = mutex->lockCount + 1;
+			}
+			else
+			{
+				acquired = 0;
+			}
+			__OSUnlockScheduler();
+			state.gpr[3] = acquired;
+			return poyo::HookResult::Return;
+		}
+
+		// Fast leaf hook for integer-arg GX2 commands with optional zero-copy resim PM4 skip.
+		template <bool CopyFloatArgs>
+		poyo::HookResult HleGx2LeafHookThunk(poyo::State& state, void* user) noexcept
+		{
+			const uintptr_t packed = reinterpret_cast<uintptr_t>(user);
+			const int32_t hleFuncId = static_cast<int32_t>(packed & 0xFFFFu);
+			const uint32_t skipReserve = static_cast<uint32_t>((packed >> 16) & 0xFFu);
+			const uint32_t skipWritten = static_cast<uint32_t>((packed >> 24) & 0xFFu);
+			const bool skipZeroR3 = ((packed >> 32) & 1u) != 0;
+
+			if (skipWritten != 0 && Rollback::IsResimulating())
+			{
+				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
+				auto& cb = GX2::s_perCoreCBState[coreIndex];
+				if (!cb.isDisplayList) [[likely]]
+				{
+					if (cb.currentWritePtr != nullptr) [[likely]]
+					{
+						const uint32_t writeDistance = static_cast<uint32_t>(cb.currentWritePtr - cb.bufferPtr);
+						if (writeDistance + skipReserve > cb.bufferSizeInU32s) [[unlikely]]
+							GX2::GX2Command_Flush(skipReserve, true);
+						cb.currentWritePtr += skipWritten;
+					}
+					if (skipZeroR3)
+						state.gpr[3] = 0;
+					return poyo::HookResult::Return;
+				}
+			}
+
+			// In non-rollback mode, GX2ReserveCmdSpace may wait on an OSEvent (fiber switch)
+			// if the command buffer is nearly full; bail cleanly to the full HLE path in that rare case.
+			if (!Rollback::IsActive())
+			{
+				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
+				if (!GX2::HasCmdBufferSpaceForLeaf(coreIndex, 256)) [[unlikely]]
+				{
+					t_deferredHleFuncId = hleFuncId;
+					return poyo::HookResult::Exit;
+				}
+			}
+
+			PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+			std::memcpy(hCPU->gpr, state.gpr, 14 * sizeof(uint32_t));
+			if constexpr (CopyFloatArgs)
+				std::memcpy(&hCPU->fpr[1], &state.fpr[1], 6 * sizeof(state.fpr[0]));
+			hCPU->spr.LR = state.lr;
+			hCPU->instructionPointer = state.pc;
+			hCPU->remainingCycles = state.remainingCycles;
+
+			InvokeHle(hCPU, hleFuncId);
+
+			std::memcpy(state.gpr, hCPU->gpr, 14 * sizeof(uint32_t));
+			state.lr = hCPU->spr.LR;
+			state.remainingCycles = hCPU->remainingCycles;
+			if (hCPU->instructionPointer == hCPU->spr.LR && hCPU->remainingCycles > 0 && hCPU->instructionPointer != 0) [[likely]]
+				return poyo::HookResult::Return;
+			if (hCPU->instructionPointer == 0 || hCPU->remainingCycles <= 0)
+			{
+				state.pc = hCPU->instructionPointer;
+				return poyo::HookResult::Exit;
+			}
+			state.pc = hCPU->instructionPointer;
+			return poyo::HookResult::ContinueAt;
+		}
+
+		void InstallTrampolineOnEngine(const TrampolineEntry& t) noexcept
+		{
+			if (!g_engine)
+				return;
+			void* idPtr = reinterpret_cast<void*>(static_cast<intptr_t>(t.id));
+			switch (t.kind)
+			{
+			case HleHookKind::Leaf:
+				g_engine->SetLeafHook(t.addr, &HleLeafHookThunk, idPtr);
+				break;
+			case HleHookKind::LockMutex:
+				g_engine->SetLeafHook(t.addr, &HleLockMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::UnlockMutex:
+				g_engine->SetLeafHook(t.addr, &HleUnlockMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::TryLockMutex:
+				g_engine->SetLeafHook(t.addr, &HleTryLockMutexLeafThunk, idPtr);
+				break;
+			case HleHookKind::Gx2Leaf:
+				g_engine->SetLeafHook(t.addr, &HleGx2LeafHookThunk<false>,
+					reinterpret_cast<void*>(PackGx2User(t.id, t.skipReserve, t.skipWritten, t.skipZeroR3)));
+				break;
+			case HleHookKind::Gx2FloatLeaf:
+				g_engine->SetLeafHook(t.addr, &HleGx2LeafHookThunk<true>,
+					reinterpret_cast<void*>(PackGx2User(t.id, t.skipReserve, t.skipWritten, t.skipZeroR3)));
+				break;
+			case HleHookKind::Normal:
+			default:
+				g_engine->SetHook(t.addr, &HleHookThunk, idPtr);
+				break;
+			}
 		}
 
 		// General HLE hook for functions that may switch fibers, invoke guest callbacks, or touch FPR/CR/GQR.
@@ -265,12 +505,7 @@ namespace PoyoBridge
 		// Replay any HLE trampolines registered before Engine::Create.
 		std::lock_guard lock(g_trampolineMtx);
 		for (const auto& t : g_trampolines)
-		{
-			if (t.isLeaf)
-				g_engine->SetLeafHook(t.addr, &HleLeafHookThunk, reinterpret_cast<void*>(static_cast<intptr_t>(t.id)));
-			else
-				g_engine->SetHook(t.addr, &HleHookThunk, reinterpret_cast<void*>(static_cast<intptr_t>(t.id)));
-		}
+			InstallTrampolineOnEngine(t);
 		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, {} early HLE hooks registered)",
 			opt.directStores, g_trampolines.size());
 	}
@@ -291,21 +526,17 @@ namespace PoyoBridge
 		}
 	}
 
-	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, bool isLeaf)
+	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, HleHookKind kind,
+	                           uint16_t skipReserve, uint16_t skipWritten, bool skipZeroR3)
 	{
 		if (!IsEnabled())
 			return;
+		TrampolineEntry entry{codeAddr, hleFuncId, kind, skipReserve, skipWritten, skipZeroR3};
 		{
 			std::lock_guard lock(g_trampolineMtx);
-			g_trampolines.push_back({codeAddr, hleFuncId, isLeaf});
+			g_trampolines.push_back(entry);
 		}
-		if (g_engine)
-		{
-			if (isLeaf)
-				g_engine->SetLeafHook(codeAddr, &HleLeafHookThunk, reinterpret_cast<void*>(static_cast<intptr_t>(hleFuncId)));
-			else
-				g_engine->SetHook(codeAddr, &HleHookThunk, reinterpret_cast<void*>(static_cast<intptr_t>(hleFuncId)));
-		}
+		InstallTrampolineOnEngine(entry);
 	}
 
 	void InvalidateRange(uint32_t startAddress, uint32_t endAddress)
@@ -384,8 +615,17 @@ namespace PoyoBridge
 
 			switch (res.kind)
 			{
-			case poyo::ExitKind::Quantum:
 			case poyo::ExitKind::HookExit:
+				if (t_deferredHleFuncId >= 0) [[unlikely]]
+				{
+					const int32_t deferredId = t_deferredHleFuncId;
+					t_deferredHleFuncId = -1;
+					InvokeHle(hCPU, deferredId);
+					hCPU = PPCInterpreter_getCurrentInstance();
+					break;
+				}
+				return;
+			case poyo::ExitKind::Quantum:
 			case poyo::ExitKind::Returned:
 			case poyo::ExitKind::Stopped:
 				return;
@@ -394,7 +634,7 @@ namespace PoyoBridge
 				const uint32_t pc = hCPU->instructionPointer;
 				const uint32_t word = memory_readU32(pc);
 				const int32_t hleFuncId = static_cast<int32_t>(word & 0xFFFFu);
-				RegisterHleTrampoline(pc, hleFuncId, false);
+				RegisterHleTrampoline(pc, hleFuncId, HleHookKind::Normal);
 				InvokeHle(hCPU, hleFuncId);
 				hCPU = PPCInterpreter_getCurrentInstance();
 				break;

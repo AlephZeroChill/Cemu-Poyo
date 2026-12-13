@@ -281,6 +281,8 @@ namespace GX2
 
 	void GX2SetFetchShader(GX2FetchShader* fetchShaderPtr)
 	{
+		if (GX2TrySkipCmdWrite(11, 11))
+			return;
 		GX2ReserveCmdSpace(11);
 		cemu_assert_debug((_swapEndianU32(fetchShaderPtr->shaderPtr) & 0xFF) == 0);
 
@@ -308,21 +310,30 @@ namespace GX2
 		uint32 vsSemanticTableSize = vertexShader->regs.semanticTableSize;
 
 		uint32 reserveSize = 31;
+		uint32 writtenSize = 0;
 		if (vertexShader->shaderMode == GX2_SHADER_MODE::GEOMETRY_SHADER)
 		{
 			reserveSize += 7;
+			writtenSize = 7;
 		}
 		else
 		{
 			reserveSize += 18;
 			reserveSize += numOutputIds;
+			writtenSize = 16 + 2 + numOutputIds;
 			if (vertexShader->usesStreamOut != 0)
+			{
 				reserveSize += 2+12;
+				writtenSize += 12;
+			}
 		}
 		if (vsSemanticTableSize > 0)
 		{
 			reserveSize += 5 + vsSemanticTableSize;
+			writtenSize += 3 + 2 + std::min<uint32>(vsSemanticTableSize, 32);
 		}
+		if (GX2TrySkipCmdWrite(reserveSize, writtenSize))
+			return;
 		GX2ReserveCmdSpace(reserveSize);
 
 		MPTR shaderProgramAddr;
@@ -450,6 +461,8 @@ namespace GX2
 			cemuLog_logOnce(LogType::APIErrors, "GX2Set*UniformReg must be called with a size that is a multiple of 4 (size: {:})", sizeInU32s);
 			sizeInU32s &= ~3;
 		}
+		if (GX2TrySkipCmdWrite(2 + sizeInU32s, 2 + sizeInU32s))
+			return;
 		GX2ReserveCmdSpace(2 + sizeInU32s);
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_ALU_CONST, 1 + sizeInU32s), offsetRegBase + aluRegisterOffset);
 		gx2WriteGather_submitU32AsLEArray((uint32*)dataWords, sizeInU32s);

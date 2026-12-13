@@ -76,12 +76,25 @@ namespace GX2
 		uint32 poolSize = bufferSize ? bufferSize : 0x400000; // 4MB (can be overwritten by custom GX2Init parameters?)
 		if (bufferBase)
 		{
-			s_commandState->commandPoolBase = (uint32be*)bufferBase;
+			// Page-align the interior of the command buffer pool when large enough so rollback CoW can
+			// cleanly exclude the entire write-only PM4 ring without touching adjacent heap pages.
+			const MPTR rawAddr = MEMPTR<void>(bufferBase).GetMPTR();
+			const MPTR alignedStart = (rawAddr + 0xFFFu) & ~0xFFFu;
+			const MPTR alignedEnd = (rawAddr + poolSize) & ~0xFFFu;
+			if (alignedEnd > alignedStart && (alignedEnd - alignedStart) >= 0x40000u)
+			{
+				s_commandState->commandPoolBase = MEMPTR<uint32be>(alignedStart);
+				poolSize = alignedEnd - alignedStart;
+			}
+			else
+			{
+				s_commandState->commandPoolBase = (uint32be*)bufferBase;
+			}
 			s_cbBufferIsInternallyAllocated = false;
 		}
 		else
 		{
-			s_commandState->commandPoolBase = (uint32be*)coreinit::_weak_MEMAllocFromDefaultHeapEx(poolSize, 0x100);
+			s_commandState->commandPoolBase = (uint32be*)coreinit::_weak_MEMAllocFromDefaultHeapEx(poolSize, 0x1000);
 			s_cbBufferIsInternallyAllocated = true;
 		}
 		if (!s_commandState->commandPoolBase)
@@ -265,6 +278,11 @@ namespace GX2
 		if ((writeDistance&7) != 0)
 		{
 			uint32 distanceToPad = 0x8 - (writeDistance & 0x7);
+			if (Rollback::IsResimulating() && !coreCBState.isDisplayList)
+			{
+				coreCBState.currentWritePtr += distanceToPad;
+				return;
+			}
 			while (distanceToPad)
 			{
 				*coreCBState.currentWritePtr = pm4HeaderType2Filler();
@@ -548,6 +566,15 @@ namespace GX2
 		s_commandState->gpuCommandReadPtr = nullptr;
 		s_cbBufferIsInternallyAllocated = false;
     }
+
+	bool GetCommandBufferPoolRange(uint32& baseOut, uint32& sizeOut)
+	{
+		if (!s_commandState.IsAllocated() || !s_commandState->commandPoolBase || s_commandState->commandPoolSizeInU32s == 0)
+			return false;
+		baseOut = s_commandState->commandPoolBase.GetMPTR();
+		sizeOut = s_commandState->commandPoolSizeInU32s * sizeof(uint32be);
+		return true;
+	}
 
 	void Rollback_CaptureCommandState(std::vector<uint8_t>& out)
 	{

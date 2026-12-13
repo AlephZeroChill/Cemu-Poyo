@@ -23,6 +23,8 @@ namespace GX2
 
 	void GX2SetAlphaTestReg(GX2AlphaTestReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3, 6))
+			return;
 		GX2ReserveCmdSpace(3 + 3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -55,6 +57,8 @@ namespace GX2
 
 	void GX2SetColorControlReg(GX2ColorControlReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -96,6 +100,8 @@ namespace GX2
 
 	void GX2SetPolygonControlReg(GX2PolygonControlReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -138,6 +144,8 @@ namespace GX2
 
 	void GX2SetPolygonOffsetReg(GX2PolygonOffsetReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(6 + 3, 9))
+			return;
 		GX2ReserveCmdSpace(6 + 3);
 
 		gx2WriteGather_submit(
@@ -162,6 +170,8 @@ namespace GX2
 
 	void GX2SetRasterizerClipControlEx(bool enableRasterizer, bool enableZClip, bool enableHalfZ)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 
 		//if (enableHalfZ)
@@ -213,6 +223,8 @@ namespace GX2
 
 	void GX2SetViewportReg(GX2ViewportReg* viewportReg)
 	{
+		if (GX2TrySkipCmdWrite(2 + 6, 8))
+			return;
 		GX2ReserveCmdSpace(2 + 6);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 6),
@@ -247,6 +259,8 @@ namespace GX2
 
 	void GX2SetScissorReg(GX2ScissorReg* scissorReg)
 	{
+		if (GX2TrySkipCmdWrite(4, 4))
+			return;
 		GX2ReserveCmdSpace(4);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 2),
@@ -272,6 +286,8 @@ namespace GX2
 	void GX2SetDepthOnlyControl(bool depthTestEnable, bool depthWriteEnable, LATTE_DB_DEPTH_CONTROL::E_ZFUNC depthFunction)
 	{
 		// disables any currently set stencil test
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 
 		Latte::LATTE_DB_DEPTH_CONTROL reg{};
@@ -293,6 +309,8 @@ namespace GX2
 		LATTE_DB_DEPTH_CONTROL::E_STENCILACTION backStencilZPass, LATTE_DB_DEPTH_CONTROL::E_STENCILACTION backStencilZFail, LATTE_DB_DEPTH_CONTROL::E_STENCILACTION backStencilFail
 	)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 
 		Latte::LATTE_DB_DEPTH_CONTROL reg{};
@@ -327,6 +345,8 @@ namespace GX2
 
 	void GX2SetDepthStencilControlReg(GX2DepthStencilControlReg* depthStencilControlReg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -373,6 +393,8 @@ namespace GX2
 
 	void GX2SetStencilMask(uint8 compareMaskFront, uint8 writeMaskFront, uint8 refFront, uint8 compareMaskBack, uint8 writeMaskBack, uint8 refBack)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3, 6))
+			return;
 		GX2ReserveCmdSpace(3 + 3);
 
 		LATTE_DB_STENCILREFMASK frontReg;
@@ -390,6 +412,8 @@ namespace GX2
 
 	void GX2SetStencilMaskReg(GX2StencilMaskReg* stencilMaskReg)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3, 6))
+			return;
 		GX2ReserveCmdSpace(3 + 3);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -402,6 +426,8 @@ namespace GX2
 
 	void GX2SetPrimitiveRestartIndex(uint32 restartIndex)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		Latte::LATTE_VGT_MULTI_PRIM_IB_RESET_INDX reg{};
 		reg.set_RESTART_INDEX(restartIndex);
@@ -428,6 +454,8 @@ namespace GX2
 
 	void GX2SetTargetChannelMasksReg(GX2TargetChannelMaskReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -475,6 +503,8 @@ namespace GX2
 
 	void GX2SetBlendControlReg(GX2BlendControlReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -500,6 +530,8 @@ namespace GX2
 
 	void GX2SetBlendConstantColorReg(GX2BlendConstantColorReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(6, 6))
+			return;
 		GX2ReserveCmdSpace(6);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 4),
@@ -542,6 +574,8 @@ namespace GX2
 
 	void GX2SetPointSizeReg(GX2PointSizeReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),
@@ -575,6 +609,8 @@ namespace GX2
 
 	void GX2SetPointLimitsReg(GX2PointLimitsReg* reg)
 	{
+		if (GX2TrySkipCmdWrite(3, 3))
+			return;
 		GX2ReserveCmdSpace(3);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONTEXT_REG, 1 + 1),

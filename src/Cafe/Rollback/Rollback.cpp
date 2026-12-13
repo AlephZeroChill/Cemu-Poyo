@@ -7,7 +7,10 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
+#include "Cafe/OS/libs/gx2/GX2_Command.h"
 #include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -87,6 +90,24 @@ namespace Rollback
 
 		std::vector<WritableSpan> CollectWritableSpans()
 		{
+			uint32_t exclBegin = 0;
+			uint32_t exclEnd = 0;
+			uint32_t poolBase = 0;
+			uint32_t poolSize = 0;
+			if (GX2::GetCommandBufferPoolRange(poolBase, poolSize))
+			{
+				// Only exclude full interior 4 KiB pages so adjacent heap metadata stays tracked.
+				const uint32_t alignedBegin = (poolBase + 4095u) & ~4095u;
+				const uint32_t alignedEnd = (poolBase + poolSize) & ~4095u;
+				if (alignedEnd > alignedBegin)
+				{
+					exclBegin = alignedBegin;
+					exclEnd = alignedEnd;
+					cemuLog_log(LogType::Force, "[RollbackCow] Excluding GX2 command pool [0x{:08x}, 0x{:08x}) ({} KiB) from RAM tracking",
+						exclBegin, exclEnd, (exclEnd - exclBegin) / 1024u);
+				}
+			}
+
 			std::vector<WritableSpan> spans;
 			for (MMURange* r : memory_getMMURanges())
 			{
@@ -99,7 +120,19 @@ namespace Rollback
 					id == MMU_MEM_AREA_ID::CODE_CAVE ||
 					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 					continue;
-				spans.push_back({r->getBase(), r->getSize()});
+				const uint32_t base = r->getBase();
+				const uint32_t end = base + r->getSize();
+				if (exclEnd > exclBegin && exclBegin < end && exclEnd > base)
+				{
+					if (exclBegin > base)
+						spans.push_back({base, exclBegin - base});
+					if (end > exclEnd)
+						spans.push_back({exclEnd, end - exclEnd});
+				}
+				else
+				{
+					spans.push_back({base, r->getSize()});
+				}
 			}
 			return spans;
 		}
@@ -189,10 +222,15 @@ namespace Rollback
 			std::vector<double> restoreCowMs;
 			std::vector<double> restoreHleMs;
 			std::vector<double> resim4Ms;
+			std::vector<double> resimFrameMs[4];
+			std::vector<double> render1GpuWaitMs;
 			std::vector<size_t> dirtyPages;
 			std::vector<size_t> bytesLogged;
 			std::vector<uint32_t> faults;
 			uint64_t resimStartNs = 0;
+			uint64_t resimPrevFrameNs = 0;
+			uint32_t resimFrameIdx = 0;
+			double lastGpuWaitMs = 0.0;
 		};
 
 		TestState g_test;
@@ -442,6 +480,7 @@ namespace Rollback
 		g_nextVsyncCycle = kBootStartCycles + kVsyncPeriodCycles;
 		g_nextAxCycle = kBootStartCycles + kAxPeriodCycles;
 		g_active.store(true, std::memory_order_seq_cst);
+		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 		cemuLog_log(LogType::Force, "[RollbackNet] Deterministic boot clock armed from frame 0 (startBootFrame={})",
 			g_net.StartBootFrame());
 	}
@@ -703,10 +742,12 @@ namespace Rollback
 				g_active.store(true, std::memory_order_seq_cst);
 
 				TCL::Rollback_WaitGpuIdle();
+				coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 				{
+					coreinit::SetSingleThreadSchedulerBypass(false);
 					g_active.store(false, std::memory_order_release);
 					g_test.phase = TestPhase::Done;
 					return;
@@ -733,7 +774,15 @@ namespace Rollback
 
 		// Active rollback session: drain GPU on rendered frames before scanning dirty pages.
 		if (!g_resimulating.load(std::memory_order_relaxed))
+		{
+			const uint64_t tg0 = NowNs();
 			TCL::Rollback_WaitGpuIdle();
+			g_test.lastGpuWaitMs = static_cast<double>(NowNs() - tg0) / 1e6;
+		}
+		else
+		{
+			g_test.lastGpuWaitMs = 0.0;
+		}
 
 		// ---- BrawlOnline / GekkoNet networked rollback loop ----
 		if (g_net.IsConnected())
@@ -939,6 +988,11 @@ namespace Rollback
 		case TestPhase::StressLoop:
 			if (g_resimulating.load(std::memory_order_relaxed))
 			{
+				const uint64_t nowNs = NowNs();
+				if (g_test.resimFrameIdx < 3 && g_test.resimPrevFrameNs != 0)
+					g_test.resimFrameMs[g_test.resimFrameIdx].push_back(static_cast<double>(nowNs - g_test.resimPrevFrameNs) / 1e6);
+				g_test.resimFrameIdx++;
+				g_test.resimPrevFrameNs = nowNs;
 				if (g_simFrame + 1 >= g_test.resimTargetFrame)
 				{
 					// Last resim frame renders normally
@@ -948,8 +1002,16 @@ namespace Rollback
 			}
 			if (g_test.resimTargetFrame != 0 && g_simFrame >= g_test.resimTargetFrame)
 			{
-				const double ms = (double)(NowNs() - g_test.resimStartNs) / 1e6;
+				const uint64_t nowNs = NowNs();
+				const double ms = static_cast<double>(nowNs - g_test.resimStartNs) / 1e6;
 				g_test.resim4Ms.push_back(ms);
+				if (g_test.resimPrevFrameNs != 0)
+				{
+					const double f4Total = static_cast<double>(nowNs - g_test.resimPrevFrameNs) / 1e6;
+					g_test.render1GpuWaitMs.push_back(g_test.lastGpuWaitMs);
+					g_test.resimFrameMs[3].push_back(std::max(0.0, f4Total - g_test.lastGpuWaitMs));
+					g_test.resimPrevFrameNs = 0;
+				}
 				g_test.resimTargetFrame = 0;
 				g_test.divergeInput = false;
 				g_test.stressRollbacksDone++;
@@ -968,7 +1030,7 @@ namespace Rollback
 						"save_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f}) | "
 						"dirtyPg={:.0f} logged={:.1f} KiB/f faults/f={:.2f} hot={} | "
 						"restore_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f} clean={}/{}) | "
-						"4f_resim_ms mean={:.2f} p50={:.2f} p95={:.2f}",
+						"4f_resim_ms mean={:.2f} p50={:.2f} p95={:.2f} (f1={:.2f} f2={:.2f} f3={:.2f} f4_cpu={:.2f} f4_gpuW={:.2f})",
 						g_test.stressRollbacksDone, g_cow.ActiveSimdName(), g_cow.ActiveWorkerCount(),
 						Mean(g_test.saveMs), Pct(g_test.saveMs, 0.5), Pct(g_test.saveMs, 0.95),
 						Pct(g_test.saveCowMs, 0.5), Pct(g_test.saveHleMs, 0.5),
@@ -976,7 +1038,10 @@ namespace Rollback
 						Mean(g_test.restoreMs), Pct(g_test.restoreMs, 0.5), Pct(g_test.restoreMs, 0.95),
 						Pct(g_test.restoreCowMs, 0.5), Pct(g_test.restoreHleMs, 0.5),
 						cc.cleanRestores, cc.restores,
-						Mean(g_test.resim4Ms), Pct(g_test.resim4Ms, 0.5), Pct(g_test.resim4Ms, 0.95));
+						Mean(g_test.resim4Ms), Pct(g_test.resim4Ms, 0.5), Pct(g_test.resim4Ms, 0.95),
+						Pct(g_test.resimFrameMs[0], 0.5), Pct(g_test.resimFrameMs[1], 0.5),
+						Pct(g_test.resimFrameMs[2], 0.5), Pct(g_test.resimFrameMs[3], 0.5),
+						Pct(g_test.render1GpuWaitMs, 0.5));
 					g_test.phase = TestPhase::Done;
 					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 						std::_Exit(0);
@@ -993,6 +1058,8 @@ namespace Rollback
 				g_test.resimStartNs = NowNs();
 				if (RestoreToFrame(target, coreIndex, true))
 				{
+					g_test.resimFrameIdx = 0;
+					g_test.resimPrevFrameNs = NowNs();
 					g_resimulating.store(true, std::memory_order_relaxed);
 				}
 			}

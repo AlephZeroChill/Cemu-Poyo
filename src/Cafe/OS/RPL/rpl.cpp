@@ -779,31 +779,138 @@ uint32 rpl_mapHLEImport(RPLModule* rplLoaderContext, const char* rplName, const 
 		MPTR codeAddr = memory_getVirtualOffsetFromPointer(RPLLoader_AllocateTrampolineCodeSpace(4));
 		uint32 opcode = (1 << 26) | functionIndex;
 		memory_write<uint32>(codeAddr, opcode);
-		bool isLeaf = false;
+		PoyoBridge::HleHookKind hookKind = PoyoBridge::HleHookKind::Normal;
+		uint16_t skipReserve = 0;
+		uint16_t skipWritten = 0;
+		bool skipZeroR3 = false;
 		if (std::strcmp(libName, "coreinit") == 0)
 		{
-			static const char* const kLeafCoreinitExports[] = {
-				"DCZeroRange", "DCFlushRange", "DCFlushRangeNoSync", "DCInvalidateRange",
-				"DCStoreRange", "DCStoreRangeNoSync",
-				"LCStoreDMABlocks", "LCLoadDMABlocks", "LCWaitDMAQueue", "LCGetDMAQueueLength",
-				"LCAlloc", "LCDealloc", "LCGetAllocatableSize", "LCGetMaxSize",
-				"OSGetTime", "OSGetSystemTime", "OSGetTick", "OSGetSystemTick",
-				"OSDisableInterrupts", "OSEnableInterrupts", "OSRestoreInterrupts",
-				"OSGetCurrentThread", "OSGetCoreId", "OSGetCoreCount", "OSGetMainCoreId",
-				"OSGetThreadAffinity", "OSGetThreadPriority", "OSGetThreadSpecific", "OSSetThreadSpecific",
-				"OSBlockMove", "OSBlockSet", "memcpy", "memset", "memmove", "memcmp",
-				"OSMemoryBarrier", "OSEnforceInorderIO",
-			};
-			for (const char* name : kLeafCoreinitExports)
+			if (std::strcmp(funcName, "OSLockMutex") == 0)
+				hookKind = PoyoBridge::HleHookKind::LockMutex;
+			else if (std::strcmp(funcName, "OSUnlockMutex") == 0)
+				hookKind = PoyoBridge::HleHookKind::UnlockMutex;
+			else if (std::strcmp(funcName, "OSTryLockMutex") == 0)
+				hookKind = PoyoBridge::HleHookKind::TryLockMutex;
+			else
 			{
-				if (std::strcmp(funcName, name) == 0)
+				static const char* const kLeafCoreinitExports[] = {
+					"DCZeroRange", "DCFlushRange", "DCFlushRangeNoSync", "DCInvalidateRange",
+					"DCStoreRange", "DCStoreRangeNoSync",
+					"LCStoreDMABlocks", "LCLoadDMABlocks", "LCWaitDMAQueue", "LCGetDMAQueueLength",
+					"LCAlloc", "LCDealloc", "LCGetAllocatableSize", "LCGetMaxSize",
+					"OSGetTime", "OSGetSystemTime", "OSGetTick", "OSGetSystemTick",
+					"OSDisableInterrupts", "OSEnableInterrupts", "OSRestoreInterrupts",
+					"OSGetCurrentThread", "OSGetCoreId", "OSGetCoreCount", "OSGetMainCoreId",
+					"OSGetThreadAffinity", "OSGetThreadPriority", "OSGetThreadSpecific", "OSSetThreadSpecific",
+					"OSBlockMove", "OSBlockSet", "memcpy", "memset", "memmove", "memcmp",
+					"OSMemoryBarrier", "OSEnforceInorderIO",
+				};
+				for (const char* name : kLeafCoreinitExports)
 				{
-					isLeaf = true;
+					if (std::strcmp(funcName, name) == 0)
+					{
+						hookKind = PoyoBridge::HleHookKind::Leaf;
+						break;
+					}
+				}
+			}
+		}
+		else if (std::strcmp(libName, "gx2") == 0)
+		{
+			struct Gx2LeafSpec
+			{
+				const char* name;
+				PoyoBridge::HleHookKind kind;
+				uint16_t reserve;
+				uint16_t written;
+				bool zeroR3;
+			};
+			static const Gx2LeafSpec kGx2LeafExports[] = {
+				// Top-frequency fixed-size PM4 emitters (direct zero-copy resim skip!)
+				{"GX2SetPixelTexture", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetVertexTexture", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetGeometryTexture", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetComputeTexture", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetPixelSampler", PoyoBridge::HleHookKind::Gx2Leaf, 5, 5, false},
+				{"GX2SetVertexSampler", PoyoBridge::HleHookKind::Gx2Leaf, 5, 5, false},
+				{"GX2SetGeometrySampler", PoyoBridge::HleHookKind::Gx2Leaf, 5, 5, false},
+				{"GX2SetComputeSampler", PoyoBridge::HleHookKind::Gx2Leaf, 5, 5, false},
+				{"GX2RSetAttributeBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetAttribBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetVertexUniformBlock", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, true},
+				{"GX2SetPixelUniformBlock", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, true},
+				{"GX2SetGeometryUniformBlock", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, true},
+				{"GX2RSetVertexUniformBlock", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, true},
+				{"GX2RSetPixelUniformBlock", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, true},
+				{"GX2RDrawIndexed", PoyoBridge::HleHookKind::Gx2Leaf, 16, 16, false},
+				{"GX2DrawIndexedEx", PoyoBridge::HleHookKind::Gx2Leaf, 16, 16, false},
+				{"GX2DrawIndexedEx2", PoyoBridge::HleHookKind::Gx2Leaf, 22, 22, false},
+				{"GX2DrawEx", PoyoBridge::HleHookKind::Gx2Leaf, 16, 13, false},
+				{"GX2SetFetchShader", PoyoBridge::HleHookKind::Gx2Leaf, 11, 11, false},
+				{"GX2CopyColorBufferToScanBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 10, 10, true},
+				// Fixed-size state setters (integer args)
+				{"GX2SetColorControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetColorControlReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetPolygonControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetPolygonControlReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetCullOnlyControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetRasterizerClipControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetRasterizerClipControlEx", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetRasterizerClipControlHalfZ", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetDepthOnlyControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetDepthStencilControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetDepthStencilControlReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetBlendControl", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetBlendControlReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetTargetChannelMasks", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetTargetChannelMasksReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetPrimitiveRestartIndex", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetScissor", PoyoBridge::HleHookKind::Gx2Leaf, 4, 4, false},
+				{"GX2SetScissorReg", PoyoBridge::HleHookKind::Gx2Leaf, 4, 4, false},
+				{"GX2SetStencilMask", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
+				{"GX2SetStencilMaskReg", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
+				{"GX2SetAlphaTestReg", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
+				{"GX2SetBlendConstantColorReg", PoyoBridge::HleHookKind::Gx2Leaf, 6, 6, false},
+				{"GX2SetViewportReg", PoyoBridge::HleHookKind::Gx2Leaf, 8, 8, false},
+				{"GX2SetPolygonOffsetReg", PoyoBridge::HleHookKind::Gx2Leaf, 9, 9, false},
+				{"GX2SetPointSizeReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				{"GX2SetPointLimitsReg", PoyoBridge::HleHookKind::Gx2Leaf, 3, 3, false},
+				// Fixed-size state setters (float args)
+				{"GX2SetViewport", PoyoBridge::HleHookKind::Gx2FloatLeaf, 8, 8, false},
+				{"GX2SetAlphaTest", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
+				{"GX2SetBlendConstantColor", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
+				{"GX2SetPolygonOffset", PoyoBridge::HleHookKind::Gx2FloatLeaf, 9, 9, false},
+				{"GX2SetPointSize", PoyoBridge::HleHookKind::Gx2FloatLeaf, 3, 3, false},
+				{"GX2SetPointLimits", PoyoBridge::HleHookKind::Gx2FloatLeaf, 3, 3, false},
+				{"GX2SetPixelSamplerBorderColor", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
+				{"GX2SetVertexSamplerBorderColor", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
+				{"GX2SetGeometrySamplerBorderColor", PoyoBridge::HleHookKind::Gx2FloatLeaf, 6, 6, false},
+				// Variable-size / non-skipping hot GX2 leaf exports (still skip Poyo mutex & 512B FPR copy!)
+				{"GX2SetVertexShader", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetPixelShader", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetVertexUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetPixelUniformReg", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2Invalidate", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2Flush", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2RUnlockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
+				{"GX2RLockBufferEx", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
+				{"GX2RInvalidateBuffer", PoyoBridge::HleHookKind::Leaf, 0, 0, false},
+				{"GX2SetColorBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+				{"GX2SetDepthBuffer", PoyoBridge::HleHookKind::Gx2Leaf, 0, 0, false},
+			};
+			for (const auto& spec : kGx2LeafExports)
+			{
+				if (std::strcmp(funcName, spec.name) == 0)
+				{
+					hookKind = spec.kind;
+					skipReserve = spec.reserve;
+					skipWritten = spec.written;
+					skipZeroR3 = spec.zeroR3;
 					break;
 				}
 			}
 		}
-		PoyoBridge::RegisterHleTrampoline(codeAddr, functionIndex, isLeaf);
+		PoyoBridge::RegisterHleTrampoline(codeAddr, functionIndex, hookKind, skipReserve, skipWritten, skipZeroR3);
 		// register mapped import
 		mappedFunctionImport_t newImport;
 		newImport.hash1 = mappedImportHash1;

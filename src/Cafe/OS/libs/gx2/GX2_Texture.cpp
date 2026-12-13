@@ -151,6 +151,8 @@ namespace GX2
 
 	void _GX2SetTexture(GX2Texture* tex, Latte::REGADDR baseRegister, uint32 textureUnitIndex)
 	{
+		if (GX2TrySkipCmdWrite(2 + 7, 9))
+			return;
 		GX2ReserveCmdSpace(2 + 7);
 
 		MPTR imagePtr = tex->surface.imagePtr;
@@ -313,6 +315,8 @@ namespace GX2
 
 	void _GX2SetSampler(GX2Sampler* sampler, uint32 samplerIndex)
 	{
+		if (GX2TrySkipCmdWrite(5, 5))
+			return;
 		GX2ReserveCmdSpace(5);
 		gx2WriteGather_submit(pm4HeaderType3(IT_SET_SAMPLER, 1 + 3),
 			samplerIndex * 3,
@@ -341,6 +345,8 @@ namespace GX2
 
 	void GX2SetSamplerBorderColor(uint32 registerBaseOffset, uint32 samplerIndex, float red, float green, float blue, float alpha)
 	{
+		if (GX2TrySkipCmdWrite(6, 6))
+			return;
 		GX2ReserveCmdSpace(6);
 		gx2WriteGather_submit(
 			pm4HeaderType3(IT_SET_CONFIG_REG, 1 + 4),

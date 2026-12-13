@@ -21,10 +21,22 @@ namespace PoyoBridge
 	void Init();
 	void Shutdown();
 
+	enum class HleHookKind : uint8_t
+	{
+		Normal = 0,
+		Leaf,
+		LockMutex,
+		UnlockMutex,
+		TryLockMutex,
+		Gx2Leaf,
+		Gx2FloatLeaf,
+	};
+
 	// Register a Cemu HLE trampoline at guest PC `codeAddr` for `hleFuncId`.
-	// Set isLeaf=true only for pure C leaf HLE functions that never switch fibers, invoke guest callbacks,
+	// Set kind=Leaf only for pure C leaf HLE functions that never switch fibers, invoke guest callbacks,
 	// invalidate code, or touch FPR/FPSCR/GQR/callee-saved registers.
-	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, bool isLeaf = false);
+	void RegisterHleTrampoline(uint32_t codeAddr, int32_t hleFuncId, HleHookKind kind = HleHookKind::Normal,
+	                           uint16_t skipReserve = 0, uint16_t skipWritten = 0, bool skipZeroR3 = false);
 
 	// Invalidate compiled code in [startAddress, endAddress).
 	void InvalidateRange(uint32_t startAddress, uint32_t endAddress);

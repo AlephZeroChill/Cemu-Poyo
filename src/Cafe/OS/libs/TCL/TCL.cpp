@@ -245,10 +245,18 @@ namespace TCL
 			return;
 		const uint64 target = s_currentRetireMarker;
 		stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);
+		uint32 spins = 0;
 		while (retireTimestamp.load() < target ||
 			tclRingBufferA_readIndex.load(std::memory_order::acquire) != tclRingBufferA_writeIndex.load(std::memory_order::acquire))
 		{
-			std::this_thread::sleep_for(std::chrono::microseconds(25));
+			if (++spins < 2000)
+			{
+				std::this_thread::yield();
+			}
+			else
+			{
+				std::this_thread::sleep_for(std::chrono::microseconds(25));
+			}
 		}
 	}
 

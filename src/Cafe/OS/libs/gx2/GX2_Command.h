@@ -1,6 +1,7 @@
 #pragma once
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/Espresso/Const.h"
+#include "Cafe/Rollback/Rollback.h"
 
 namespace GX2
 {
@@ -87,6 +88,37 @@ namespace GX2
 {
 	void GX2Command_Flush(uint32 numU32sForNextBuffer, bool triggerMarkerInterrupt = true);
 	void GX2ReserveCmdSpace(uint32 reservedFreeSpaceInU32);
+	bool GetCommandBufferPoolRange(uint32& baseOut, uint32& sizeOut);
+
+	// Fast-path PM4 write skip during silent rollback resimulation when writing to the
+	// main command buffer ring (never skips guest display lists!). Advances currentWritePtr
+	// identically to the full path so flush cadence, gpuCommandReadPtr, and retire markers
+	// stay bit-exact between normal and resimulated frames.
+	inline bool GX2TrySkipCmdWrite(uint32 reserveU32s, uint32 writtenU32s)
+	{
+		if (!Rollback::IsResimulating()) [[likely]]
+			return false;
+		uint32 coreIndex = PPCInterpreter_getCurrentCoreIndex();
+		auto& cb = s_perCoreCBState[coreIndex];
+		if (cb.isDisplayList) [[unlikely]]
+			return false;
+		if (cb.currentWritePtr == nullptr) [[unlikely]]
+			return true;
+		uint32 writeDistance = static_cast<uint32>(cb.currentWritePtr - cb.bufferPtr);
+		if (writeDistance + reserveU32s > cb.bufferSizeInU32s) [[unlikely]]
+			GX2Command_Flush(reserveU32s, true);
+		cb.currentWritePtr += writtenU32s;
+		return true;
+	}
+
+	inline bool HasCmdBufferSpaceForLeaf(uint32 coreIndex, uint32 minFreeU32s)
+	{
+		const auto& cb = s_perCoreCBState[coreIndex];
+		if (cb.isDisplayList || cb.currentWritePtr == nullptr)
+			return true;
+		const uint32 writeDistance = static_cast<uint32>(cb.currentWritePtr - cb.bufferPtr);
+		return writeDistance + minFreeU32s <= cb.bufferSizeInU32s;
+	}
 
 	uint64 GX2GetLastSubmittedTimeStamp();
 	uint64 GX2GetRetiredTimeStamp();

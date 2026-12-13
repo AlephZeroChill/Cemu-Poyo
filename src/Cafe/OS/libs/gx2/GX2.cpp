@@ -107,6 +107,11 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 
 void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
 {
+	if (GX2::GX2TrySkipCmdWrite(10, 10))
+	{
+		osLib_returnFromFunction(hCPU, 0);
+		return;
+	}
 	cemuLog_log(LogType::GX2, "GX2CopyColorBufferToScanBuffer(0x{:08x},{})", hCPU->gpr[3], hCPU->gpr[4]);
 	GX2::GX2ReserveCmdSpace(10);
 

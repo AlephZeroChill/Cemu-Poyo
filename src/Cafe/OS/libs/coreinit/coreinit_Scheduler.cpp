@@ -1,7 +1,23 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "coreinit_Scheduler.h"
 
-thread_local sint32 s_schedulerLockCount = 0;
+namespace coreinit
+{
+	bool g_singleThreadSchedulerBypass = false;
+	thread_local sint32 s_schedulerLockCount = 0;
+	thread_local bool t_isSingleCoreSchedThread = false;
+
+	void SetSingleThreadSchedulerBypass(bool enabled)
+	{
+		cemu_assert_debug(s_schedulerLockCount == 0);
+		g_singleThreadSchedulerBypass = enabled;
+	}
+
+	void SetCurrentThreadIsSingleCoreSched(bool isSched)
+	{
+		t_isSingleCoreSchedThread = isSched;
+	}
+}
 
 #if BOOST_OS_WINDOWS
 #include <synchapi.h>
@@ -11,23 +27,18 @@ CRITICAL_SECTION s_csSchedulerLock;
 pthread_mutex_t s_ptmSchedulerLock;
 #endif
 
-void __OSLockScheduler(void* obj)
+void __OSLockSchedulerSlow(void* obj)
 {
 #if BOOST_OS_WINDOWS
 	EnterCriticalSection(&s_csSchedulerLock);
 #else
 	pthread_mutex_lock(&s_ptmSchedulerLock);
 #endif
-	s_schedulerLockCount++;
-	cemu_assert_debug(s_schedulerLockCount <= 1); // >= 2 should not happen. Scheduler lock does not allow recursion
+	coreinit::s_schedulerLockCount++;
+	cemu_assert_debug(coreinit::s_schedulerLockCount <= 1); // >= 2 should not happen. Scheduler lock does not allow recursion
 }
 
-bool __OSHasSchedulerLock()
-{
-	return s_schedulerLockCount > 0;
-}
-
-bool __OSTryLockScheduler(void* obj)
+bool __OSTryLockSchedulerSlow(void* obj)
 {
 	bool r;
 #if BOOST_OS_WINDOWS
@@ -37,21 +48,31 @@ bool __OSTryLockScheduler(void* obj)
 #endif
 	if (r)
 	{
-		s_schedulerLockCount++;
+		coreinit::s_schedulerLockCount++;
 		return true;
 	}
 	return false;
 }
 
-void __OSUnlockScheduler(void* obj)
+void __OSUnlockSchedulerSlow(void* obj)
 {
-	s_schedulerLockCount--;
-	cemu_assert_debug(s_schedulerLockCount >= 0);
+	coreinit::s_schedulerLockCount--;
+	cemu_assert_debug(coreinit::s_schedulerLockCount >= 0);
 #if BOOST_OS_WINDOWS
 	LeaveCriticalSection(&s_csSchedulerLock);
 #else
 	pthread_mutex_unlock(&s_ptmSchedulerLock);
 #endif
+}
+
+static void __OSLockSchedulerExport(void* obj)
+{
+	__OSLockScheduler(obj);
+}
+
+static void __OSUnlockSchedulerExport(void* obj)
+{
+	__OSUnlockScheduler(obj);
 }
 
 namespace coreinit
@@ -115,8 +136,8 @@ namespace coreinit
 		pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
 		pthread_mutex_init(&s_ptmSchedulerLock, &ma);
 #endif
-		cafeExportRegister("coreinit", __OSLockScheduler, LogType::Placeholder);
-		cafeExportRegister("coreinit", __OSUnlockScheduler, LogType::Placeholder);
+		cafeExportRegisterFunc(__OSLockSchedulerExport, "coreinit", "__OSLockScheduler", LogType::Placeholder);
+		cafeExportRegisterFunc(__OSUnlockSchedulerExport, "coreinit", "__OSUnlockScheduler", LogType::Placeholder);
 
 		cafeExportRegister("coreinit", OSDisableInterrupts, LogType::CoreinitThread);
 		cafeExportRegister("coreinit", OSEnableInterrupts, LogType::CoreinitThread);

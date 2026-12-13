@@ -17,6 +17,12 @@ void gx2Export_GX2SetPixelShader(PPCInterpreter_t* hCPU)
 	if( numInputs > 0x20 )
 		numInputs = 0x20;
 
+	if (GX2::GX2TrySkipCmdWrite(26 + numInputs, 25 + numInputs))
+	{
+		osLib_returnFromFunction(hCPU, 0);
+		return;
+	}
+
 	GX2::GX2ReserveCmdSpace(26 + numInputs);
 
 	MPTR shaderProgramAddr;
@@ -280,6 +286,8 @@ void gx2Export_GX2SetComputeShader(PPCInterpreter_t* hCPU)
 
 void _GX2SubmitUniformBlock(uint32 registerBase, uint32 index, MPTR virtualAddress, uint32 size)
 {
+	if (GX2::GX2TrySkipCmdWrite(9, 9))
+		return;
 	GX2::GX2ReserveCmdSpace(9);
 	gx2WriteGather_submit(pm4HeaderType3(IT_SET_RESOURCE, 8),
 		registerBase + index * 7,

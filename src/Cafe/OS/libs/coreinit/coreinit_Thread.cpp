@@ -1249,6 +1249,8 @@ namespace coreinit
 		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
 		sint32 coreIndex = t_assignedCoreIndex;
 		__OSUnlockScheduler();
+		if (g_isMulticoreMode == false)
+			SetCurrentThreadIsSingleCoreSched(true);
 		while (true)
 		{
 			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread

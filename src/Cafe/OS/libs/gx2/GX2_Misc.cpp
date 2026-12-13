@@ -314,6 +314,9 @@ namespace GX2
 	    if (coherCntl == static_cast<Latte::E_COHER_CNTL>(0))
 	        return; // no GPU-side invalidation
 
+	    if (GX2TrySkipCmdWrite(5, 5))
+	        return;
+
 	    coherCntl |= Latte::E_COHER_CNTL::ENGINE_ME;
 
 	    uint32 physicalAddr = memory_virtualToPhysical(invalidationAddr);

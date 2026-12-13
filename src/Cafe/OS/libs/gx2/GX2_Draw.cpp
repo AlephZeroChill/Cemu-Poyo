@@ -14,6 +14,8 @@ namespace GX2
 {
 	void GX2SetAttribBuffer(uint32 bufferIndex, uint32 sizeInBytes, uint32 stride, void* data)
 	{
+		if (GX2TrySkipCmdWrite(9, 9))
+			return;
 		GX2ReserveCmdSpace(9);
 		MPTR physicalAddress = memory_virtualToPhysical(memory_getVirtualOffsetFromPointer(data));
 		// write PM4 command
@@ -31,6 +33,8 @@ namespace GX2
 
 	void GX2DrawIndexedEx(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3 + 2 + 2 + 6, 16))
+			return;
 		GX2ReserveCmdSpace(3 + 3 + 2 + 2 + 6);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST
@@ -56,6 +60,8 @@ namespace GX2
 
 	void GX2DrawIndexedEx2(GX2PrimitiveMode2 primitiveMode, uint32 count, GX2IndexType indexType, void* indexData, uint32 baseVertex, uint32 numInstances, uint32 baseInstance)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3 + 3 + 2 + 2 + 6 + 3, 22))
+			return;
 		GX2ReserveCmdSpace(3 + 3 + 3 + 2 + 2 + 6 + 3);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST
@@ -88,6 +94,8 @@ namespace GX2
 
 	void GX2DrawEx(GX2PrimitiveMode2 primitiveMode, uint32 count, uint32 baseVertex, uint32 numInstances)
 	{
+		if (GX2TrySkipCmdWrite(3 + 3 + 2 + 2 + 6, 13))
+			return;
 		GX2ReserveCmdSpace(3 + 3 + 2 + 2 + 6);
 		gx2WriteGather_submit(
 			// IT_SET_CTL_CONST

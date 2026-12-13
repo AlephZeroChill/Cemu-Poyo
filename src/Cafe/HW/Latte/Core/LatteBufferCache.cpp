@@ -3,6 +3,8 @@
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
 #include "config/ActiveSettings.h"
+#include <bit>
+#include <cstring>
 
 #define CACHE_PAGE_SIZE		0x400
 #define CACHE_PAGE_SIZE_M1	(CACHE_PAGE_SIZE-1)
@@ -1701,60 +1703,123 @@ void LatteBufferCache_getStats(uint32& heapSize, uint32& allocationSize, uint32&
 
 class SparseBitset
 {
-	static inline constexpr size_t TABLE_MASK = 0xFF;
+	// 2-level flat bitset covering the full 4 GiB address space at CACHE_PAGE_SIZE (1 KiB) granularity:
+	//   - 4,194,304 pages -> 65,536 uint64_t words (512 KiB)
+	//   - 1,024 uint64_t summary words (8 KiB, L1-resident) for O(dirty) iteration and clearing
+	static inline constexpr size_t NUM_PAGES = (1ULL << 32) / CACHE_PAGE_SIZE;
+	static inline constexpr size_t NUM_WORDS = NUM_PAGES / 64;
+	static inline constexpr size_t NUM_SUMMARY = NUM_WORDS / 64;
 
 public:
-	bool Empty() const
+	SparseBitset()
 	{
-		return m_numNonEmptyVectors == 0;
+		std::memset(m_bits, 0, sizeof(m_bits));
+		std::memset(m_summary, 0, sizeof(m_summary));
 	}
 
-	void Set(uint32 index)
+	bool Empty() const noexcept
 	{
-		auto& v = m_bits[index & TABLE_MASK];
-		if (std::find(v.cbegin(), v.cend(), index) != v.end())
-			return;
-		if (v.empty())
+		return !m_nonEmpty;
+	}
+
+	void Set(uint32 index) noexcept
+	{
+		const uint32 wordIdx = index >> 6;
+		const uint64 bit = uint64{1} << (index & 63u);
+		m_bits[wordIdx] |= bit;
+		m_summary[wordIdx >> 6] |= (uint64{1} << (wordIdx & 63u));
+		m_nonEmpty = true;
+	}
+
+	void SetRange(uint32 firstPage, uint32 lastPage) noexcept
+	{
+		const uint32 firstWord = firstPage >> 6;
+		const uint32 lastWord = lastPage >> 6;
+		const uint32 firstBit = firstPage & 63u;
+		const uint32 lastBit = lastPage & 63u;
+
+		if (firstWord == lastWord)
 		{
-			m_nonEmptyVectors[m_numNonEmptyVectors] = &v;
-			m_numNonEmptyVectors++;
+			const uint64 mask = (~uint64{0} << firstBit) & (~uint64{0} >> (63u - lastBit));
+			m_bits[firstWord] |= mask;
+			m_summary[firstWord >> 6] |= (uint64{1} << (firstWord & 63u));
+			m_nonEmpty = true;
+			return;
 		}
-		v.emplace_back(index);
+
+		// Leading partial word
+		m_bits[firstWord] |= (~uint64{0} << firstBit);
+		m_summary[firstWord >> 6] |= (uint64{1} << (firstWord & 63u));
+
+		// Full interior words
+		for (uint32 w = firstWord + 1; w < lastWord; ++w)
+		{
+			m_bits[w] = ~uint64{0};
+			m_summary[w >> 6] |= (uint64{1} << (w & 63u));
+		}
+
+		// Trailing partial word
+		m_bits[lastWord] |= (~uint64{0} >> (63u - lastBit));
+		m_summary[lastWord >> 6] |= (uint64{1} << (lastWord & 63u));
+		m_nonEmpty = true;
 	}
 
 	template<typename TFunc>
 	void ForAllAndClear(TFunc callbackFunc)
 	{
-		auto vCurrent = m_nonEmptyVectors + 0;
-		auto vEnd = m_nonEmptyVectors + m_numNonEmptyVectors;
-		while (vCurrent < vEnd)
+		if (!m_nonEmpty)
+			return;
+		for (size_t s = 0; s < NUM_SUMMARY; ++s)
 		{
-			std::vector<uint32>* vec = *vCurrent;
-			vCurrent++;
-			for (const auto& it : *vec)
-				callbackFunc(it);
-			vec->clear();
+			uint64 sum = m_summary[s];
+			if (sum == 0)
+				continue;
+			m_summary[s] = 0;
+			const uint32 baseWord = static_cast<uint32>(s << 6);
+			while (sum != 0)
+			{
+				const uint32 swBit = static_cast<uint32>(std::countr_zero(sum));
+				sum &= (sum - 1);
+				const uint32 w = baseWord + swBit;
+				uint64 word = m_bits[w];
+				m_bits[w] = 0;
+				const uint32 basePage = w << 6;
+				while (word != 0)
+				{
+					const uint32 b = static_cast<uint32>(std::countr_zero(word));
+					word &= (word - 1);
+					callbackFunc(basePage + b);
+				}
+			}
 		}
-		m_numNonEmptyVectors = 0;
+		m_nonEmpty = false;
 	}
 
-	void Clear()
+	void Clear() noexcept
 	{
-		auto vCurrent = m_nonEmptyVectors + 0;
-		auto vEnd = m_nonEmptyVectors + m_numNonEmptyVectors;
-		while (vCurrent < vEnd)
+		if (!m_nonEmpty)
+			return;
+		for (size_t s = 0; s < NUM_SUMMARY; ++s)
 		{
-			std::vector<uint32>* vec = *vCurrent;
-			vCurrent++;
-			vec->clear();
+			uint64 sum = m_summary[s];
+			if (sum == 0)
+				continue;
+			m_summary[s] = 0;
+			const uint32 baseWord = static_cast<uint32>(s << 6);
+			while (sum != 0)
+			{
+				const uint32 swBit = static_cast<uint32>(std::countr_zero(sum));
+				sum &= (sum - 1);
+				m_bits[baseWord + swBit] = 0;
+			}
 		}
-		m_numNonEmptyVectors = 0;
+		m_nonEmpty = false;
 	}
 
 private:
-	std::vector<uint32> m_bits[TABLE_MASK + 1];
-	std::vector<uint32>* m_nonEmptyVectors[TABLE_MASK + 1];
-	size_t m_numNonEmptyVectors{ 0 };
+	uint64 m_bits[NUM_WORDS];
+	uint64 m_summary[NUM_SUMMARY];
+	bool m_nonEmpty{ false };
 };
 
 FSpinlock g_spinlockDCFlushQueue;
@@ -1763,14 +1828,16 @@ SparseBitset* s_DCFlushQueueAlternate = new SparseBitset();
 
 void LatteBufferCache_notifyDCFlush(MPTR address, uint32 size)
 {
-	if (address == 0 || size == 0xFFFFFFFF)
+	if (address == 0 || size == 0 || size == 0xFFFFFFFF)
 		return; // global flushes are ignored for now
 
-	uint32 firstPage = address / CACHE_PAGE_SIZE;
-	uint32 lastPage = (address + size - 1) / CACHE_PAGE_SIZE;
+	const uint32 firstPage = address / CACHE_PAGE_SIZE;
+	uint64 endAddr = static_cast<uint64>(address) + static_cast<uint64>(size) - 1ULL;
+	if (endAddr > 0xFFFFFFFFULL)
+		endAddr = 0xFFFFFFFFULL;
+	const uint32 lastPage = static_cast<uint32>(endAddr / CACHE_PAGE_SIZE);
 	g_spinlockDCFlushQueue.lock();
-	for (uint32 i = firstPage; i <= lastPage; i++)
-		s_DCFlushQueue->Set(i);
+	s_DCFlushQueue->SetRange(firstPage, lastPage);
 	g_spinlockDCFlushQueue.unlock();
 }
 
