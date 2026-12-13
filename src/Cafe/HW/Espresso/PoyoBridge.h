@@ -68,6 +68,10 @@ namespace PoyoBridge
 	void WaitForPrecompile();
 	uint64_t GetCompiledCount();
 
+	// Install resim-only guest function skip hooks (called once rollback arms, so boot timing is untouched).
+	void InstallResimSkipHooks();
+	void LogResimSkipStats();
+
 	// Execute guest PPC code on `hCPU` until `remainingCycles <= 0` or `instructionPointer == 0` (callback exit).
 	// If `threadState` is null, looks up the current fiber's Poyo state (for nested PPCCore_executeCallbackInternal).
 	void ExecuteTimeslice(PPCInterpreter_t* hCPU, void* threadState = nullptr);

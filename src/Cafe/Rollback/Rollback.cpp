@@ -1,5 +1,6 @@
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackCow.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
@@ -639,11 +640,15 @@ namespace Rollback
 
 	bool IsSkipDspOnResimEnabled()
 	{
-		static const bool s_enabled = []() {
+		static const int s_envOverride = []() -> int {
 			const char* v = std::getenv("CEMU_ROLLBACK_SKIP_DSP");
-			return v && v[0] && v[0] != '0';
+			if (!v || !v[0])
+				return -1; // not explicitly set; defer to active game profile
+			return (v[0] != '0') ? 1 : 0;
 		}();
-		return s_enabled;
+		if (s_envOverride >= 0)
+			return s_envOverride != 0;
+		return RollbackGameOpt::ShouldSkipDspOnResim();
 	}
 
 	void EnsureWritable(void* ptr, size_t size)
@@ -898,6 +903,9 @@ namespace Rollback
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
+				RollbackGameOpt::OnRollbackArmed();
+				if (PoyoBridge::IsEnabled())
+					PoyoBridge::InstallResimSkipHooks();
 				g_sessionRunning.store(true, std::memory_order_release);
 
 				// Drive the very first GekkoNet step (Save(0) + Advance(0)) before leaving HandleBoundary!
@@ -963,6 +971,10 @@ namespace Rollback
 				FrameSnapshot s0 = TakeSnapshotSlot();
 				CaptureSnapshot(s0, coreIndex, false);
 				g_history.push_back(std::move(s0));
+
+				RollbackGameOpt::OnRollbackArmed();
+				if (PoyoBridge::IsEnabled())
+					PoyoBridge::InstallResimSkipHooks();
 
 				g_test.baseSimFrame = 0;
 				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
@@ -1258,6 +1270,8 @@ namespace Rollback
 						PoyoBridge::GetCompiledCount() - g_test.compiledAtStressStart);
 					if (const char* hmPath = std::getenv("CEMU_COW_HEATMAP_OUT"); hmPath && hmPath[0])
 						g_cow.DumpDirtyHeatmap(hmPath);
+					if (PoyoBridge::IsEnabled())
+						PoyoBridge::LogResimSkipStats();
 					g_test.phase = TestPhase::Done;
 					if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 						std::_Exit(0);
@@ -1396,6 +1410,8 @@ namespace Rollback
 				}
 				if (const char* hmPath = std::getenv("CEMU_COW_HEATMAP_OUT"); hmPath && hmPath[0])
 					g_cow.DumpDirtyHeatmap(hmPath);
+				if (PoyoBridge::IsEnabled())
+					PoyoBridge::LogResimSkipStats();
 				g_test.phase = TestPhase::Done;
 				if (const char* ae = std::getenv("CEMU_ROLLBACK_TEST_AUTOEXIT"); ae && ae[0] && ae[0] != '0')
 				{

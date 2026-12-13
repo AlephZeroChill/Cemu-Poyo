@@ -7,6 +7,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/OS/libs/gx2/GX2_Command.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cemu/Logging/CemuLogging.h"
 
 #include "poyo/engine.h"
@@ -159,6 +160,48 @@ namespace PoyoBridge
 				hCPU->gpr[3] = 0;
 				hCPU->instructionPointer = hCPU->spr.LR;
 			}
+		}
+
+		struct ResimSkipSlot
+		{
+			uint32_t pc = 0;
+			bool zeroR3 = false;
+			uint64_t normalHits = 0;
+			uint64_t skipHits = 0;
+		};
+		ResimSkipSlot g_resimSkipSlots[64]{};
+		uint32_t g_resimSkipCount = 0;
+
+		poyo::HookResult ResimSkipGuestHook(poyo::State& state, void* user) noexcept
+		{
+			auto* slot = reinterpret_cast<ResimSkipSlot*>(user);
+			if (!Rollback::IsResimulating())
+			{
+				slot->normalHits++;
+				return poyo::HookResult::RunOriginal;
+			}
+			slot->skipHits++;
+			if (slot->zeroR3)
+				state.gpr[3] = 0;
+			return poyo::HookResult::Return;
+		}
+
+		bool RegisterResimSkipPc(uint32_t pc, bool zeroR3)
+		{
+			if (!g_engine || pc == 0 || g_resimSkipCount >= 64)
+				return false;
+			for (uint32_t i = 0; i < g_resimSkipCount; ++i)
+			{
+				if (g_resimSkipSlots[i].pc == pc)
+					return false;
+			}
+			ResimSkipSlot& slot = g_resimSkipSlots[g_resimSkipCount++];
+			slot.pc = pc;
+			slot.zeroR3 = zeroR3;
+			slot.normalHits = 0;
+			slot.skipHits = 0;
+			g_engine->SetLeafHook(pc, &ResimSkipGuestHook, &slot);
+			return true;
 		}
 
 		// General HLE hook forward declaration (defined below)
@@ -759,6 +802,69 @@ namespace PoyoBridge
 			InstallTrampolineOnEngine(t);
 		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, {} early HLE hooks registered)",
 			opt.directStores, g_trampolines.size());
+	}
+
+	void InstallResimSkipHooks()
+	{
+		if (!g_engine)
+			return;
+		static bool s_installed = false;
+		if (s_installed)
+			return;
+		s_installed = true;
+
+		uint32_t profileCount = 0;
+		for (const auto& desc : RollbackGameOpt::GetActiveResimSkipHooks())
+		{
+			if (RegisterResimSkipPc(desc.pc, desc.zeroR3))
+				profileCount++;
+		}
+
+		// Optional env-gated extra resim-only guest function skip hooks (e.g. "0x030a9f90,0x030a95c8:0")
+		uint32_t envCount = 0;
+		if (const char* skipEnv = std::getenv("CEMU_RESIM_SKIP_PCS"); skipEnv && skipEnv[0])
+		{
+			std::string s(skipEnv);
+			size_t pos = 0;
+			while (pos < s.size())
+			{
+				size_t comma = s.find(',', pos);
+				std::string tok = (comma == std::string::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+				pos = (comma == std::string::npos) ? s.size() : comma + 1;
+				if (tok.empty())
+					continue;
+				bool zeroR3 = false;
+				size_t colon = tok.find(':');
+				if (colon != std::string::npos)
+				{
+					zeroR3 = (tok.substr(colon + 1) == "0");
+					tok = tok.substr(0, colon);
+				}
+				char* endp = nullptr;
+				uint32_t pc = static_cast<uint32_t>(std::strtoul(tok.c_str(), &endp, 0));
+				if (endp != tok.c_str() && RegisterResimSkipPc(pc, zeroR3))
+					envCount++;
+			}
+		}
+		if (profileCount > 0 || envCount > 0)
+			cemuLog_log(LogType::Force, "[Poyo] Installed {} resim-only leaf skip hook(s) ({} game profile, {} env)",
+				profileCount + envCount, profileCount, envCount);
+	}
+
+	void LogResimSkipStats()
+	{
+		if (g_resimSkipCount == 0)
+			return;
+		std::string msg;
+		for (uint32_t i = 0; i < g_resimSkipCount; ++i)
+		{
+			const auto& s = g_resimSkipSlots[i];
+			char buf[96];
+			std::snprintf(buf, sizeof(buf), "%s0x%08x(skip=%llu/norm=%llu)", i ? ", " : "", s.pc,
+				static_cast<unsigned long long>(s.skipHits), static_cast<unsigned long long>(s.normalHits));
+			msg += buf;
+		}
+		cemuLog_log(LogType::Force, "[Poyo] ResimSkipStats: {}", msg);
 	}
 
 	void Shutdown()

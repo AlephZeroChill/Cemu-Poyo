@@ -120,6 +120,8 @@ add_library(CemuCafe
   Rollback/Rollback.h
   Rollback/RollbackCow.cpp
   Rollback/RollbackCow.h
+  Rollback/RollbackGameOpt.cpp
+  Rollback/RollbackGameOpt.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
