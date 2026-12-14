@@ -146,6 +146,16 @@ target_sources(ih264d PRIVATE
 "decoder/x86/ih264d_function_selector_sse42.c"
 "decoder/x86/ih264d_function_selector_ssse3.c"
 )
+if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+  get_target_property(IH264D_SOURCES ih264d SOURCES)
+  foreach(source IN LISTS IH264D_SOURCES)
+    if(source MATCHES "^common/x86/.*_ssse3[.]c$")
+      set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS -mssse3)
+    elseif(source MATCHES "^common/x86/.*_sse42[.]c$")
+      set_property(SOURCE "${source}" APPEND PROPERTY COMPILE_OPTIONS -msse4.2)
+    endif()
+  endforeach()
+endif()
 elseif(IH264D_ARCHITECTURE STREQUAL "aarch64" OR IH264D_ARCHITECTURE STREQUAL "arm64")
 enable_language( C CXX ASM )
 set(LIBAVCDEC_ARM_INCLUDES "common/armv8" "decoder/arm")

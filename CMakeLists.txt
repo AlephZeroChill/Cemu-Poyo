@@ -75,6 +75,16 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 # enable link time optimization for release builds
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+	# Cemu and its vcpkg triplet use the static Windows CRT.
+	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	get_filename_component(CEMU_LINKER_NAME "${CMAKE_LINKER}" NAME_WE)
+	if(CEMU_LINKER_NAME STREQUAL "link")
+		# Microsoft's linker can consume MSVC /GL libraries, but cannot link Clang's LLVM bitcode.
+		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
+	endif()
+endif()
 
 if (MSVC)
 	set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT CemuBin)
