@@ -1,34 +1,30 @@
 # Cemu-Poyo
 
 > [!WARNING]
-> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork and is **not** ready for general daily use or public tournament play. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Only **Linux x86_64** has been tested so far (Windows x64 and macOS x64/ARM64 ports are untested on real hardware, and live WAN netplay has not yet been battle-tested). Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
+> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Only **Linux x86_64** has been tested so far (Windows x64 and macOS x64/ARM64 ports are untested on real hardware, and live WAN netplay has not yet been battle-tested). Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
 
-**Cemu-Poyo** is an experimental fork of [Cemu](https://github.com/cemu-project/Cemu) exploring low-latency, bit-exact **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
+**Cemu-Poyo** is an experimental fork of [Cemu](https://github.com/cemu-project/Cemu) exploring low-latency **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
 
 ## What Makes Cemu-Poyo Different
 
 - **Poyo Deterministic PowerPC JIT (`dependencies/poyo`):**
-  - Replaces Cemu's legacy recompiler in rollback mode with a clean-slate, very fast C++20 PowerPC 750CL/Espresso SSA-IR JIT supporting x86-64 and AArch64.
-  - Background ahead-of-time precompilation + on-demand JIT compilation with strict W^X, zero disk code-cache dependency, and bit-exact cross-architecture semantics.
+  - Replaces Cemu's recompiler with a very fast C++20 PowerPC 750CL/Espresso SSA-IR JIT supporting x86-64 and AArch64.
+  - Background ahead-of-time precompilation + on-demand JIT compilation with strict W^X, and cross-architecture semantics.
 - **Deterministic, Rollbackable Fibers (`src/util/Fiber/`):**
-  - Stock Cemu executes guest CafeOS threads on host OS fibers (`CreateFiber` / `ucontext_t`) whose stacks and control state live outside the emulator's rollback state.
-  - Cemu-Poyo replaces this with **snapshot-capable user-space fibers** across Linux, Windows x64, and macOS (x64/ARM64): each fiber runs on a tracked user-space stack with custom register/context switching so live fiber stacks, CPU contexts, and single-core CafeOS scheduling can be captured and rolled back deterministically without leaking host state.
+  - Stock Cemu executes guest CafeOS threads on host OS fibers whose stacks and control state live outside the emulator's rollback state.
+  - Cemu-Poyo replaces this with **snapshot-capable user-space fibers**: each fiber runs on a tracked user-space stack with custom register/context switching so live fiber stacks, CPU contexts, and single-core CafeOS scheduling can be captured and rolled back deterministically.
 - **Decoupled Vulkan Presentation:**
   - Renders to a 3-slot offscreen Vulkan ring handed off to a dedicated Present thread so display VBlank pacing never stalls rollback catch-up frames.
 - **BrawlOnline.net & GekkoNet Integration:**
-  - 2–4 player **GekkoNet** rollback networking (`dependencies/gekkonet/GekkoLib`) with subframe input suggestions and `'H'` v2 build-hash/patch handshakes.
-  - Vendored pinned ENet (`ENET_BRAWL_IPV6=1`) and `picojson` (`dependencies/brawlonline/`), `<User>/Online/` launcher handoff, decoupled ImGui netplay HUD, and v1 JSON-over-TCP automation harness (`--harness-port`).
-- **Verified Titles & Smash 4 Quality-of-Life:**
-  - Verified bit-exact rollback on **Super Smash Bros. for Wii U** (USA base v16 & v1.1.7/v304 + DLC), **Pokkén Tournament**, and **Tekken Tag Tournament 2**.
-  - Optional Smash 4 USA v1.1.7 fast-boot straight to Character Select (`--boot-to-css`) and competitive singles ruleset defaults (`--competitive-rules`).
+  - 2–4 player **GekkoNet** rollback networking (`dependencies/gekkonet/GekkoLib`) with subframe input suggestions.
 
-> **Platform Status:** Early testing has only been performed on **Linux x86_64** (headless and local loopback). Cross-platform rollback, fiber, and networking ports for **Windows x64** and **macOS (x64 / ARM64)** are implemented but uncompiled/untested on real hardware.
+**Early testing has only been performed on Linux x86_64**. Cross-platform rollback, fiber, and networking ports for Windows x64 and macOS (x64 / ARM64) are implemented but uncompiled/untested on real hardware. It should work, though, it just needs testing!
 
 ---
 
 ## Playing with Rollback
 
-### Recommended Flags (Smash 4 Wii U v1.1.7 + DLC)
+### Recommended Flags
 
 #### Direct 2-Player P2P Session (`--machine-session`)
 
@@ -86,7 +82,7 @@
 | `--mods-room <json>` | — | Host or join a BrawlOnline.net matchmaking room (`--user-dir` / `--online-dir` for launcher handoff) |
 | `--input-delay <0..9>` | `2` | Local input delay in frames |
 | `--resim-opt <0\|1\|2>` | `1` | Game-specific resim optimization (`0` = off / full-RAM checksums, `1` = exact visuals, `2` = aggressive visual skip during resim) |
-| `--boot-to-css` | off | Smash 4 USA v1.1.7 (`c80dd694`): skip intro movie & menus straight to 4P Smash CSS (also enables `--competitive-rules`) |
+| `--boot-to-css` | off | Smash 4 USA v1.1.7 (`c80dd694`): skip intro movie & menus straight to CSS (also enables `--competitive-rules`) |
 | `--competitive-rules` | follows `--boot-to-css` | Smash 4 USA v1.1.7: default to competitive singles (`2 Stock`, `6:00`, Items `None`/all `Off`, Pause `Off`, Team Attack `On`, Custom Fighters `Off`, `1.0x`, Damage Display `On`; pass `--competitive-rules=false` to keep vanilla rules) |
 | `--harness-port <port>` | off | Enable v1 JSON-over-TCP automation harness on `127.0.0.1:<port>` |
 | `--mute-audio` | off | Mute host audio output without affecting guest audio determinism |
