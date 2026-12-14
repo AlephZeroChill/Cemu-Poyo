@@ -240,6 +240,22 @@ namespace Rollback
 		bool g_hasActiveNetOp = false;
 		bool g_netFinishedLogged = false;
 
+		void EndNetSessionAtBoundary()
+		{
+			g_hasActiveNetOp = false;
+			g_netOps.clear();
+			g_netOpCursor = 0;
+			g_netFinishedLogged = false;
+			g_prevRenderedHostMarker = 0;
+			g_resimulating.store(false, std::memory_order_relaxed);
+			g_sessionRunning.store(false, std::memory_order_release);
+			g_simFrame = 0;
+			g_simFrameAtomic.store(0, std::memory_order_release);
+			ClearHistory();
+			g_cow.Shutdown();
+			g_net.EndSession();
+		}
+
 		// Self-test / fuzzer state machine (CEMU_ROLLBACK_TEST=1 or CEMU_ROLLBACK_FUZZ=1)
 		enum class TestPhase : uint8_t
 		{
@@ -339,12 +355,8 @@ namespace Rollback
 		TestState g_test;
 		FuzzState g_fuzz;
 
-		void InitConfigOnce()
+		void InitConfig()
 		{
-			static bool inited = false;
-			if (inited)
-				return;
-			inited = true;
 			if (g_net.InitFromEnv())
 				return;
 			const char* fuzzEnv = std::getenv("CEMU_ROLLBACK_FUZZ");
@@ -393,6 +405,12 @@ namespace Rollback
 				if (const char* sf = std::getenv("CEMU_ROLLBACK_START_FRAME"); sf && *sf)
 					g_test.startBootFrame = std::strtoull(sf, nullptr, 10);
 			}
+		}
+
+		void InitConfigOnce()
+		{
+			static std::once_flag initialized;
+			std::call_once(initialized, InitConfig);
 		}
 
 		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
@@ -805,21 +823,25 @@ namespace Rollback
 	void NotifyBrawlOnlineRoomMembers(int localSlot, const std::vector<BrawlOnline::RoomMember>& members,
 	                                  const std::string& mmHost, uint16_t mmPort, const std::string& token, bool probed)
 	{
+		InitConfigOnce();
 		g_net.UpdateRoomMembers(localSlot, members, mmHost, mmPort, token, probed);
 	}
 
 	void NotifyBrawlOnlineInputDelay(int delay)
 	{
+		InitConfigOnce();
 		g_net.SetInputDelay(delay);
 	}
 
 	void NotifyBrawlOnlineController(const std::string& controller)
 	{
+		InitConfigOnce();
 		g_net.SetControllerMode(controller);
 	}
 
 	void NotifyBrawlOnlineRoomLeft()
 	{
+		InitConfigOnce();
 		g_net.StopSession();
 	}
 
@@ -850,8 +872,6 @@ namespace Rollback
 	void HarnessNetplayLeave()
 	{
 		g_net.StopSession();
-		g_sessionRunning.store(false, std::memory_order_release);
-		g_hasActiveNetOp = false;
 	}
 
 	void FillHarnessNetplayStatus(picojson::object& out)
@@ -1079,18 +1099,28 @@ namespace Rollback
 		if (g_shuttingDown.load(std::memory_order_acquire))
 			return;
 
+		if (g_hasActiveNetOp && !g_net.IsConnected())
+		{
+			EndNetSessionAtBoundary();
+			return;
+		}
+
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
 			if (g_net.IsConfigured())
 			{
-				if (!g_net.ShouldAutoStartAtBoundary(g_bootSwapCount))
+				if (!g_net.BeginSessionAtBoundary(g_bootSwapCount))
 					return;
 				// Freeze GPU & precompile, arm 4KiB hot-shadow CoW, and run BrawlOnline/GekkoNet handshake!
 				TCL::Rollback_WaitGpuIdle();
 				if (PoyoBridge::IsEnabled())
 					PoyoBridge::WaitForPrecompile();
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
+				{
+					g_net.FailSession("Could not initialize the rollback memory tracker");
+					EndNetSessionAtBoundary();
 					return;
+				}
 				g_simFrame = 0;
 				g_simFrameAtomic.store(0, std::memory_order_release);
 				ClearHistory();
@@ -1100,8 +1130,10 @@ namespace Rollback
 				const uint64_t ramHash0 = g_cow.GetRamXorHash();
 				const uint64_t thrHash0 = coreinit::Rollback_HashThreads();
 				if (!g_net.StartSession(ramHash0, thrHash0))
+				{
+					EndNetSessionAtBoundary();
 					return;
-				g_sessionRunning.store(true, std::memory_order_release);
+				}
 
 				// GekkoNet emits its pre-frame-0 save during connection setup.
 				// Keep the corresponding machine snapshot available for rollback.
@@ -1130,12 +1162,15 @@ namespace Rollback
 				PadInput in0 = SampleLocalNetInput(0, 0.0);
 				if (g_net.StepSession(in0, onSave, onLoad, g_netOps))
 				{
+					g_sessionRunning.store(true, std::memory_order_release);
 					g_netOpCursor = 0;
 					g_activeNetOp = g_netOps[0];
 					g_hasActiveNetOp = true;
 					g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 					g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
 				}
+				else
+					EndNetSessionAtBoundary();
 				return;
 			}
 			if (g_test.phase == TestPhase::WaitingStart && g_bootSwapCount >= g_test.startBootFrame)
@@ -1204,7 +1239,7 @@ namespace Rollback
 		}
 
 		// ---- BrawlOnline / GekkoNet networked rollback loop ----
-		if (g_net.IsConnected())
+		if (g_hasActiveNetOp)
 		{
 			auto saveFrameSlot = [&](int32_t frame, uint32_t* checksumOut) {
 				const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
@@ -1230,7 +1265,7 @@ namespace Rollback
 			};
 
 			// Complete any SaveEvent deferred until after the just-finished AdvanceEvent.
-			if (g_hasActiveNetOp && g_activeNetOp.saveAfter)
+			if (g_activeNetOp.saveAfter)
 			{
 				saveFrameSlot(g_activeNetOp.saveFrame, g_activeNetOp.checksumOut);
 			}
@@ -1284,6 +1319,8 @@ namespace Rollback
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
 				g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
 			}
+			else
+				EndNetSessionAtBoundary();
 			return;
 		}
 

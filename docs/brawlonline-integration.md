@@ -89,7 +89,9 @@ When `--mods-room`, `--machine-session`, or `--rollback-netplay` is passed, Cemu
   - `titleId`, `rpxHashBase`, `rpxHashUpdated`
   - `optLevel` (`--resim-opt`)
   - `reserved` patch bitmask (`bit 0 = boot-to-css`, `bit 1 = competitive-rules`)
-  - `S0` pre-sync state before advancing past the barrier
+  - `S0` RAM and guest-thread hashes before syncing GekkoNet
+
+All peers must reach the start boundary with matching game state. A mismatch aborts startup and reports the local and remote hashes. The handshake, GekkoNet sync, and first input share a 30-second deadline. GameCube sessions wait for confirmed frame-0 input before advancing. Peer loss during startup fails the attempt, and leaving or quitting cancels it. To retry a direct session, request `netplay_start` again on each peer after cleanup. If their game states have diverged, restart from the same boot state before retrying.
 
 `build.hash` (reported in harness `status` and sent to `mm`) is computed deterministically as:
 ```text

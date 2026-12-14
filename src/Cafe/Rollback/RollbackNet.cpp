@@ -66,7 +66,7 @@ namespace Rollback
 #pragma pack(pop)
 
 		// Active instance pointer for GekkoNetAdapter C callbacks
-		RollbackNet* g_activeNet = nullptr;
+		std::atomic<RollbackNet*> g_activeNet{nullptr};
 
 		inline bool ParseIPv4(const std::string& host, uint32_t& outNetOrder)
 		{
@@ -320,7 +320,8 @@ namespace Rollback
 		if (wrongButtons)
 			cost += 100u;
 
-		const bool gcMode = g_activeNet ? g_activeNet->m_gcMode : false;
+		const auto* active = g_activeNet.load(std::memory_order_acquire);
+		const bool gcMode = active && active->IsGCMode();
 		auto checkAxis = [&](int16_t p, int16_t s, int16_t r) {
 			const int pb = gcMode ? StickBucketGC(p) : StickBucket(p);
 			const int sb = gcMode ? StickBucketGC(s) : StickBucket(s);
@@ -350,15 +351,14 @@ namespace Rollback
 	void RollbackNet::OnHardwareGCReport(uint32_t /*adapterIdx*/, uint32_t port,
 	                                     const GameCube::PadStatus& status, GameCube::Clock::time_point /*t*/)
 	{
-		RollbackNet* self = g_activeNet;
-		if (!self || !self->m_connected.load(std::memory_order_acquire) || !self->m_gcMode || !self->m_subframeEnabled)
+		RollbackNet* self = g_activeNet.load(std::memory_order_acquire);
+		if (!self || !self->IsConnected())
 			return;
-		if (port != self->m_gcLocalPort)
+		std::lock_guard _lk(self->m_ioMtx);
+		if (!self->IsConnected() || !self->IsGCMode() || port != self->m_gcLocalPort ||
+			!self->m_subframeActive || !self->m_script.empty())
 			return;
 		const WireInput cur = GCPadToWire(status);
-		std::lock_guard _lk(self->m_ioMtx);
-		if (!self->m_subframeActive || !self->m_script.empty())
-			return;
 		const int32_t targetFrame = self->m_subframeTargetGekkoFrame;
 		const bool crossed = MeaningfulChange(self->m_lastKnownByPeer, cur, true);
 		const uint64_t now = NowNs();
@@ -380,29 +380,31 @@ namespace Rollback
 
 	void RollbackNet::AdapterSend(::GekkoNetAddress* addr, const char* data, int length)
 	{
-		if (!g_activeNet || !data || length <= 0)
+		auto* active = g_activeNet.load(std::memory_order_acquire);
+		if (!active || !data || length <= 0)
 			return;
 		if (addr && addr->data && addr->size >= 1)
 		{
 			const int slot = static_cast<uint8_t>(reinterpret_cast<const uint8_t*>(addr->data)[0]);
-			g_activeNet->SendRawPacketToSlot(slot, data, static_cast<size_t>(length));
+			active->SendRawPacketToSlot(slot, data, static_cast<size_t>(length));
 		}
 		else
 		{
-			g_activeNet->SendRawPacketBroadcast(data, static_cast<size_t>(length));
+			active->SendRawPacketBroadcast(data, static_cast<size_t>(length));
 		}
 	}
 
 	::GekkoNetResult** RollbackNet::AdapterReceive(int* length)
 	{
-		if (!g_activeNet)
+		auto* active = g_activeNet.load(std::memory_order_acquire);
+		if (!active)
 		{
 			*length = 0;
 			return nullptr;
 		}
-		g_activeNet->DrainSocketIntoQueues();
-		g_activeNet->m_adapterResults.clear();
-		for (auto& pkt : g_activeNet->m_gekkoInbox)
+		active->DrainSocketIntoQueues();
+		active->m_adapterResults.clear();
+		for (auto& pkt : active->m_gekkoInbox)
 		{
 			if (pkt.fromSlot < 0 || pkt.fromSlot >= kMaxNetPlayers)
 				continue;
@@ -414,11 +416,11 @@ namespace Rollback
 			slotBuf[0] = static_cast<uint8_t>(pkt.fromSlot);
 			res->addr.data = slotBuf;
 			res->addr.size = 1;
-			g_activeNet->m_adapterResults.push_back(res);
+			active->m_adapterResults.push_back(res);
 		}
-		g_activeNet->m_gekkoInbox.clear();
-		*length = static_cast<int>(g_activeNet->m_adapterResults.size());
-		return g_activeNet->m_adapterResults.empty() ? nullptr : g_activeNet->m_adapterResults.data();
+		active->m_gekkoInbox.clear();
+		*length = static_cast<int>(active->m_adapterResults.size());
+		return active->m_adapterResults.empty() ? nullptr : active->m_adapterResults.data();
 	}
 
 	void RollbackNet::AdapterFree(void* dataPtr)
@@ -426,7 +428,7 @@ namespace Rollback
 		std::free(dataPtr);
 	}
 
-	bool RollbackNet::EnsureSocketBound()
+	bool RollbackNet::EnsureSocketBoundLocked()
 	{
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		if (m_sock != -1)
@@ -437,7 +439,6 @@ namespace Rollback
 			WSADATA wsaData{};
 			if (::WSAStartup(MAKEWORD(2, 2), &wsaData) != 0)
 			{
-				std::lock_guard lk(m_metaMtx);
 				m_lastError = "WSAStartup() failed";
 				return false;
 			}
@@ -447,7 +448,6 @@ namespace Rollback
 		const SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
 		if (s == INVALID_SOCKET)
 		{
-			std::lock_guard lk(m_metaMtx);
 			m_lastError = "socket() failed";
 			return false;
 		}
@@ -461,7 +461,6 @@ namespace Rollback
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] bind(port={}) failed", m_localPort);
 			::closesocket(s);
-			std::lock_guard lk(m_metaMtx);
 			m_lastError = fmt::format("UDP bind failed on port {}", m_localPort);
 			return false;
 		}
@@ -481,7 +480,19 @@ namespace Rollback
 		m_localLanHost = DetectLanIp();
 		return true;
 #else
+		m_lastError = "UDP sockets are unsupported on this platform";
 		return false;
+#endif
+	}
+
+	void RollbackNet::CloseSocketLocked()
+	{
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+		if (m_sock != -1)
+		{
+			::closesocket(static_cast<SOCKET>(m_sock));
+			m_sock = -1;
+		}
 #endif
 	}
 
@@ -489,13 +500,11 @@ namespace Rollback
 	{
 		if (token.empty() || mmHost.empty() || mmPort == 0)
 			return;
-		{
-			std::lock_guard lk(m_metaMtx);
-			if (m_lastProbeToken == token && m_probeState == "done")
-				return;
-			m_lastProbeToken = token;
-			m_probeState = "probing";
-		}
+		std::lock_guard lk(m_metaMtx);
+		if (!m_roomMode || !m_startRequested || m_sessionInProgress || (m_lastProbeToken == token && m_probeState == "done"))
+			return;
+		m_lastProbeToken = token;
+		m_probeState = "probing";
 
 		// Pick a deterministic UDP port in BrawlOnline's 41000..50999 range if none was forced.
 		if (m_localPort == 0)
@@ -506,15 +515,8 @@ namespace Rollback
 		if (m_localLanHost.empty())
 			m_localLanHost = DetectLanIp();
 
-		// Temporarily release m_sock if not yet connected so ENet can probe from the exact P2P port.
-		const bool wasConnected = m_connected.load(std::memory_order_acquire);
-		if (wasConnected)
-			return;
-		if (m_sock != -1)
-		{
-			::closesocket(static_cast<SOCKET>(m_sock));
-			m_sock = -1;
-		}
+		// ENet probes from the same port the session will use.
+		CloseSocketLocked();
 
 		ENetAddress bindAddr{};
 		bindAddr.host = ENET_HOST_ANY;
@@ -522,9 +524,8 @@ namespace Rollback
 		ENetHost* probeHost = enet_host_create(&bindAddr, 1, 2, 0, 0);
 		if (!probeHost)
 		{
-			std::lock_guard lk(m_metaMtx);
 			m_probeState = "failed: could not bind probe ENet host";
-			EnsureSocketBound();
+			EnsureSocketBoundLocked();
 			return;
 		}
 		ENetAddress mmAddr{};
@@ -532,9 +533,8 @@ namespace Rollback
 		if (enet_address_set_host(&mmAddr, mmHost.c_str()) != 0)
 		{
 			enet_host_destroy(probeHost);
-			std::lock_guard lk(m_metaMtx);
 			m_probeState = "failed: could not resolve mm host";
-			EnsureSocketBound();
+			EnsureSocketBoundLocked();
 			return;
 		}
 		ENetPeer* mmPeer = enet_host_connect(probeHost, &mmAddr, 2, 0);
@@ -546,7 +546,7 @@ namespace Rollback
 			while (NowNs() < deadline && !ok)
 			{
 				ENetEvent ev{};
-				while (enet_host_service(probeHost, &ev, 20) > 0)
+				while (NowNs() < deadline && !ok && enet_host_service(probeHost, &ev, 20) > 0)
 				{
 					if (ev.type == ENET_EVENT_TYPE_CONNECT && !sent)
 					{
@@ -579,17 +579,15 @@ namespace Rollback
 		}
 		enet_host_destroy(probeHost);
 
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_probeState = ok ? "done" : "failed: timeout";
-		}
+		m_probeState = ok ? "done" : "failed: timeout";
 		cemuLog_log(LogType::Force, "[RollbackNet] mm mods-endpoint probe on :{} (lan {}:{}) -> {}",
 			m_localPort, m_localLanHost, m_localPort, ok ? "OK" : "TIMEOUT");
-		EnsureSocketBound();
+		EnsureSocketBoundLocked();
 	}
 
 	bool RollbackNet::InitFromEnv()
 	{
+		std::lock_guard lk(m_metaMtx);
 		if (m_configured.load(std::memory_order_acquire))
 			return true;
 
@@ -643,11 +641,8 @@ namespace Rollback
 			m_gcLocalPort = static_cast<uint32_t>(roomCfg.localPad);
 			m_rtc = roomCfg.rtc;
 			m_startBootFrame = roomCfg.startBootFrame;
-			m_directStartRequested.store(true, std::memory_order_release);
-			{
-				std::lock_guard lk(m_metaMtx);
-				m_phase = "armed";
-			}
+			m_startRequested = true;
+			m_phase = "armed";
 			m_configured.store(true, std::memory_order_release);
 			cemuLog_log(LogType::Force,
 				"[RollbackNet] Armed BrawlOnline --mods-room ({}, build={}, ctrl={}, delay={}f, port={}, startFrame={})",
@@ -680,7 +675,6 @@ namespace Rollback
 				if (o.count("frames"))
 					m_sessionFrames = static_cast<uint64_t>(std::max(0.0, getNum("frames", 0.0)));
 
-				std::lock_guard lk(m_metaMtx);
 				m_peers = {};
 				m_peers[m_localPlayer].active = true;
 				m_peers[m_localPlayer].isLocal = true;
@@ -711,9 +705,9 @@ namespace Rollback
 				}
 				m_numPlayers = maxSlot + 1;
 				m_phase = "armed";
-				if (!EnsureSocketBound())
+				if (!EnsureSocketBoundLocked())
 					return false;
-				m_directStartRequested.store(true, std::memory_order_release);
+				m_startRequested = true;
 				m_configured.store(true, std::memory_order_release);
 				cemuLog_log(LogType::Force,
 					"[RollbackNet] Armed --machine-session P{}/{} local=:{} delay={}f gc={} startFrame={}",
@@ -750,27 +744,23 @@ namespace Rollback
 		if (const char* envGc = std::getenv("CEMU_NET_GC"); envGc && envGc[0])
 			m_gcMode = (envGc[0] != '0');
 
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_peers = {};
-			m_numPlayers = 2;
-			m_peers[m_localPlayer].active = true;
-			m_peers[m_localPlayer].isLocal = true;
-			m_peers[m_localPlayer].slot = m_localPlayer;
-			const int remoteSlot = 1 - m_localPlayer;
-			m_peers[remoteSlot].active = true;
-			m_peers[remoteSlot].isLocal = false;
-			m_peers[remoteSlot].slot = remoteSlot;
-			m_peers[remoteSlot].host = m_peerHost;
-			m_peers[remoteSlot].port = static_cast<uint16_t>(m_peerPort);
-			ParseIPv4(m_peerHost, m_peers[remoteSlot].ipv4Net);
-			m_phase = "armed";
-		}
+		m_peers = {};
+		m_numPlayers = 2;
+		m_peers[m_localPlayer].active = true;
+		m_peers[m_localPlayer].isLocal = true;
+		m_peers[m_localPlayer].slot = m_localPlayer;
+		const int remoteSlot = 1 - m_localPlayer;
+		m_peers[remoteSlot].active = true;
+		m_peers[remoteSlot].slot = remoteSlot;
+		m_peers[remoteSlot].host = m_peerHost;
+		m_peers[remoteSlot].port = static_cast<uint16_t>(m_peerPort);
+		ParseIPv4(m_peerHost, m_peers[remoteSlot].ipv4Net);
+		m_phase = "armed";
 
-		if (!EnsureSocketBound())
+		if (!EnsureSocketBoundLocked())
 			return false;
 
-		m_directStartRequested.store(true, std::memory_order_release);
+		m_startRequested = true;
 		m_configured.store(true, std::memory_order_release);
 		cemuLog_log(LogType::Force,
 			"[RollbackNet] BrawlOnline/GekkoNet P{} local=:{} peer={}:{} delay={}f maxRb={}f subframe={} gc={} simLat={}ms startFrame={}",
@@ -788,6 +778,8 @@ namespace Rollback
 			RunMmEndpointProbe(mmHost, mmPort, token);
 
 		std::lock_guard lk(m_metaMtx);
+		if (!m_roomMode || m_sessionInProgress)
+			return;
 		m_localPlayer = localSlot;
 		std::string myPublicHost;
 		for (const auto& m : members)
@@ -798,8 +790,7 @@ namespace Rollback
 		if (!myPublicHost.empty())
 			m_localPublicHost = myPublicHost;
 
-		// Update slots before session locks in
-		if (!m_connected.load(std::memory_order_acquire))
+		// Update slots before session locks in.
 		{
 			m_peers = {};
 			int maxSlot = localSlot;
@@ -836,10 +827,7 @@ namespace Rollback
 	void RollbackNet::SetInputDelay(int delay)
 	{
 		std::lock_guard lock(m_metaMtx);
-		const int clamped = std::clamp(delay, 0, 9);
-		m_inputDelay = clamped;
-		if (m_gekko && m_localHandle >= 0)
-			gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(clamped));
+		m_inputDelay = std::clamp(delay, 0, 9);
 	}
 
 	void RollbackNet::SetControllerMode(const std::string& controller)
@@ -850,115 +838,128 @@ namespace Rollback
 	std::optional<std::string> RollbackNet::ConfigureDirectHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
 	                                                            int delay, bool gcMode, uint64_t startBootFrame)
 	{
-		if (m_connected.load(std::memory_order_acquire))
-			return "netplay session already running";
-		if (peerHost.empty() || peerPort == 0)
-			return "peer host and port are required";
-		m_roomMode = false;
-		m_localPlayer = 0;
-		m_localPort = localPort;
-		m_peerHost = peerHost;
-		m_peerPort = peerPort;
-		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcMode = gcMode;
-		m_startBootFrame = startBootFrame;
-		m_sessionFrames = 0;
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_peers = {};
-			m_numPlayers = 2;
-			m_peers[0].active = true;
-			m_peers[0].isLocal = true;
-			m_peers[0].slot = 0;
-			m_peers[1].active = true;
-			m_peers[1].isLocal = false;
-			m_peers[1].slot = 1;
-			m_peers[1].host = peerHost;
-			m_peers[1].port = peerPort;
-			if (!ParseIPv4(peerHost, m_peers[1].ipv4Net))
-				return fmt::format("failed to resolve peer host '{}'", peerHost);
-			m_lastError.clear();
-			m_phase = "hosting";
-		}
-		if (!EnsureSocketBound())
-			return LastError();
-		m_directStartRequested.store(false, std::memory_order_release);
-		m_configured.store(true, std::memory_order_release);
-		return std::nullopt;
+		return ConfigureDirect(localPort, peerHost, peerPort, 0, delay, gcMode, startBootFrame);
 	}
 
 	std::optional<std::string> RollbackNet::ConfigureDirectJoin(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
 	                                                            int slot, int delay, bool gcMode, uint64_t startBootFrame)
 	{
-		if (m_connected.load(std::memory_order_acquire))
-			return "netplay session already running";
-		if (peerHost.empty() || peerPort == 0)
-			return "host and port are required";
 		if (slot < 1 || slot >= kMaxNetPlayers)
 			return "slot must be 1..3";
+		return ConfigureDirect(localPort, peerHost, peerPort, slot, delay, gcMode, startBootFrame);
+	}
+
+	std::optional<std::string> RollbackNet::ConfigureDirect(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+	                                                       int slot, int delay, bool gcMode, uint64_t startBootFrame)
+	{
+		std::lock_guard lk(m_metaMtx);
+		if (m_sessionInProgress)
+			return "netplay session already in progress";
+		if (peerHost.empty() || peerPort == 0)
+			return "peer host and port are required";
+		uint32_t peerAddress = 0;
+		if (!ParseIPv4(peerHost, peerAddress))
+			return fmt::format("failed to resolve peer host '{}'", peerHost);
+
+		const int previousPort = m_localPort;
+		if (previousPort != localPort)
+			CloseSocketLocked();
+		m_startRequested = false;
+		m_localPort = localPort;
+		if (!EnsureSocketBoundLocked())
+		{
+			m_localPort = previousPort;
+			m_phase = "error";
+			return m_lastError;
+		}
 		m_roomMode = false;
 		m_localPlayer = slot;
-		m_localPort = localPort;
-		m_peerHost = peerHost;
-		m_peerPort = peerPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
 		m_gcMode = gcMode;
 		m_startBootFrame = startBootFrame;
 		m_sessionFrames = 0;
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_peers = {};
-			m_numPlayers = slot + 1;
-			m_peers[slot].active = true;
-			m_peers[slot].isLocal = true;
-			m_peers[slot].slot = slot;
-			m_peers[0].active = true;
-			m_peers[0].isLocal = false;
-			m_peers[0].slot = 0;
-			m_peers[0].host = peerHost;
-			m_peers[0].port = peerPort;
-			if (!ParseIPv4(peerHost, m_peers[0].ipv4Net))
-				return fmt::format("failed to resolve host '{}'", peerHost);
-			m_lastError.clear();
-			m_phase = "joining";
-		}
-		if (!EnsureSocketBound())
-			return LastError();
-		m_directStartRequested.store(true, std::memory_order_release);
+		m_peers = {};
+		m_numPlayers = std::max(2, slot + 1);
+		m_peers[slot].active = true;
+		m_peers[slot].isLocal = true;
+		m_peers[slot].slot = slot;
+		const int remoteSlot = slot == 0 ? 1 : 0;
+		m_peers[remoteSlot].active = true;
+		m_peers[remoteSlot].slot = remoteSlot;
+		m_peers[remoteSlot].host = peerHost;
+		m_peers[remoteSlot].port = peerPort;
+		m_peers[remoteSlot].ipv4Net = peerAddress;
+		m_lastError.clear();
+		m_phase = slot == 0 ? "hosting" : "joining";
+		m_startRequested = slot != 0;
 		m_configured.store(true, std::memory_order_release);
 		return std::nullopt;
 	}
 
 	std::optional<std::string> RollbackNet::RequestDirectStart()
 	{
-		if (!m_configured.load(std::memory_order_acquire))
+		std::lock_guard lk(m_metaMtx);
+		if (!IsConfigured())
 			return "netplay session is not configured";
-		m_directStartRequested.store(true, std::memory_order_release);
+		if (m_sessionInProgress)
+		{
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return "netplay session is stopping";
+			return std::nullopt;
+		}
+		m_startRequested = true;
+		m_lastError.clear();
+		m_phase = "armed";
 		return std::nullopt;
 	}
 
-	bool RollbackNet::ShouldAutoStartAtBoundary(uint64_t bootSwapCount) const
+	bool RollbackNet::BeginSessionAtBoundary(uint64_t bootSwapCount)
 	{
-		if (!m_configured.load(std::memory_order_acquire))
+		std::lock_guard lk(m_metaMtx);
+		if (!IsConfigured() || !m_startRequested || m_sessionInProgress || bootSwapCount < m_startBootFrame ||
+			(m_roomMode && !m_roomReadyForStart))
 			return false;
-		if (bootSwapCount < m_startBootFrame)
-			return false;
-		if (!m_directStartRequested.load(std::memory_order_acquire))
-			return false;
-		if (m_roomMode)
-		{
-			std::lock_guard lk(m_metaMtx);
-			return m_roomReadyForStart;
-		}
+		m_startRequested = false;
+		m_sessionInProgress = true;
+		m_stopRequested.store(false, std::memory_order_release);
+		m_phase = "connecting";
+		m_lastError.clear();
+		m_stats = {};
+		m_publishedStats = {};
+		m_ioPacketsSent.store(0, std::memory_order_relaxed);
+		m_ioPacketsReceived.store(0, std::memory_order_relaxed);
+		m_ioSuggestionsSent.store(0, std::memory_order_relaxed);
 		return true;
 	}
 
 	void RollbackNet::StopSession()
 	{
+		std::lock_guard lk(m_metaMtx);
+		m_startRequested = false;
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
+		if (m_sessionInProgress)
+			m_phase = "stopping";
+		else
+		{
+			CloseSocketLocked();
+			m_phase = "stopped";
+			m_lastError.clear();
+		}
+	}
+
+	bool RollbackNet::FailSession(std::string error)
+	{
 		std::lock_guard lk(m_metaMtx);
-		m_phase = "stopped";
+		if (!m_stopRequested.load(std::memory_order_acquire))
+		{
+			cemuLog_log(LogType::Force, "[RollbackNet] P{} ABORTED: {}", m_localPlayer, error);
+			m_lastError = std::move(error);
+			m_phase = "stopping";
+			m_stopRequested.store(true, std::memory_order_release);
+			m_connected.store(false, std::memory_order_release);
+		}
+		return false;
 	}
 
 	int RollbackNet::MatchPeerSlotByAddr(uint32_t ipv4Net, uint16_t portHost) const
@@ -1068,7 +1069,7 @@ namespace Rollback
 			{
 				sockaddr_in src{};
 				socklen_t slen = sizeof(src);
-				while (true)
+				while (!m_ioStop.load(std::memory_order_acquire))
 				{
 					const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 						reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
@@ -1155,7 +1156,8 @@ namespace Rollback
 			uint8_t buf[2048];
 			sockaddr_in src{};
 			socklen_t slen = sizeof(src);
-			while (true)
+			while (!m_stopRequested.load(std::memory_order_acquire) &&
+			       (IsConnected() || NowNs() < m_startupDeadlineNs))
 			{
 				const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
@@ -1275,6 +1277,8 @@ namespace Rollback
 					std::lock_guard lk(m_metaMtx);
 					m_peers[slot].connected = false;
 				}
+				if (!IsConnected())
+					m_startupPeerDisconnected = true;
 				cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet remote actor {} (slot {}) disconnected",
 					m_localPlayer, ev->data.disconnected.handle, slot);
 				break;
@@ -1294,23 +1298,18 @@ namespace Rollback
 
 	bool RollbackNet::StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs)
 	{
-		if (!m_configured.load(std::memory_order_acquire))
+		if (m_stopRequested.load(std::memory_order_acquire))
 			return false;
-		if (!EnsureSocketBound())
-			return false;
-
-		m_stopRequested.store(false, std::memory_order_release);
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "connecting";
-			m_lastError.clear();
-		}
-		PushTelemetryToBridge();
+		m_startupDeadlineNs = NowNs() + timeoutMs * 1'000'000ULL;
+		m_startupPeerDisconnected = false;
 
 		// Build list of active slots (sorted 0..kMaxNetPlayers-1)
 		std::vector<int> remoteSlots;
+		std::string bindError;
 		{
 			std::lock_guard lk(m_metaMtx);
+			if (!EnsureSocketBoundLocked())
+				bindError = m_lastError;
 			for (int i = 0; i < kMaxNetPlayers; ++i)
 			{
 				m_peers[i].helloReceived = false;
@@ -1321,13 +1320,11 @@ namespace Rollback
 					remoteSlots.push_back(i);
 			}
 		}
+		if (!bindError.empty())
+			return FailSession(std::move(bindError));
 		if (remoteSlots.empty())
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "error";
-			m_lastError = "No remote peers configured";
-			return false;
-		}
+			return FailSession("No remote peers configured");
+		PushTelemetryToBridge();
 
 		// Phase A: S0 + content-hash pre-sync handshake across all remote slots
 		const uint64_t titleId = CafeSystem::GetForegroundTitleId();
@@ -1352,9 +1349,7 @@ namespace Rollback
 		hello.ramHash = localRamHash;
 		hello.thrHash = localThrHash;
 
-		const uint64_t deadline = NowNs() + timeoutMs * 1'000'000ULL;
 		uint64_t lastSend = 0;
-		std::string mismatchErr;
 
 		auto allHandshaked = [&]() {
 			std::lock_guard lk(m_metaMtx);
@@ -1366,8 +1361,10 @@ namespace Rollback
 			return true;
 		};
 
-		while (NowNs() < deadline && !allHandshaked() && mismatchErr.empty() && !m_stopRequested.load(std::memory_order_acquire))
+		while (!allHandshaked())
 		{
+			if (!CheckStartup("Peer handshake timed out"))
+				return false;
 			const uint64_t now = NowNs();
 			if (now - lastSend >= 20'000'000ULL)
 			{
@@ -1396,26 +1393,34 @@ namespace Rollback
 			int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 				reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 				reinterpret_cast<sockaddr*>(&src), &slen));
-			while (n > 0)
+			while (n > 0 && NowNs() < m_startupDeadlineNs && !m_stopRequested.load(std::memory_order_acquire))
 			{
 				if (n == static_cast<int>(sizeof(HelloDatagram)) && buf[0] == kHelloTag && buf[1] == kHelloVersion)
 				{
 					HelloDatagram pkt{};
 					std::memcpy(&pkt, buf, sizeof(pkt));
 					const int slot = static_cast<int>(pkt.playerSlot);
-					if (slot >= 0 && slot < kMaxNetPlayers && slot != m_localPlayer)
+					if (std::find(remoteSlots.begin(), remoteSlots.end(), slot) != remoteSlots.end())
 					{
 						if (pkt.titleId != titleId || pkt.rpxHashBase != rpxBase || pkt.rpxHashUpdated != rpxUpd)
 						{
-							mismatchErr = fmt::format(
+							return FailSession(fmt::format(
 								"Build mismatch with P{}: local title={:016x} rpx={:08x}/{:08x}, peer title={:016x} rpx={:08x}/{:08x}",
-								slot + 1, titleId, rpxBase, rpxUpd, pkt.titleId, pkt.rpxHashBase, pkt.rpxHashUpdated);
+								slot + 1, titleId, rpxBase, rpxUpd, pkt.titleId, pkt.rpxHashBase, pkt.rpxHashUpdated));
 						}
 						else if (pkt.optLevel != optLevel || pkt.reserved != patchFlags)
 						{
-							mismatchErr = fmt::format(
+							return FailSession(fmt::format(
 								"Patch/opt mismatch with P{}: local opt={} flags={}, peer opt={} flags={}",
-								slot + 1, optLevel, patchFlags, pkt.optLevel, pkt.reserved);
+								slot + 1, optLevel, patchFlags, pkt.optLevel, pkt.reserved));
+						}
+						else if (pkt.ramHash != localRamHash || pkt.thrHash != localThrHash)
+						{
+							// Give the other peer our hashes even if its socket missed our initial hello.
+							SendRawPacketToSlot(slot, &hello, sizeof(hello));
+							return FailSession(fmt::format(
+								"Initial state mismatch with P{}: local RAM={:016x} threads={:016x}, peer RAM={:016x} threads={:016x}",
+								slot + 1, localRamHash, localThrHash, pkt.ramHash, pkt.thrHash));
 						}
 						else
 						{
@@ -1436,10 +1441,8 @@ namespace Rollback
 							if (firstHello)
 							{
 								cemuLog_log(LogType::Force,
-									"[RollbackNet] P{} Hello from P{}: title={:016x} rpx={:08x} opt={} ram={} thr={}",
-									m_localPlayer, slot, pkt.titleId, pkt.rpxHashUpdated, pkt.optLevel,
-									(pkt.ramHash == localRamHash) ? "MATCH" : "DIFF",
-									(pkt.thrHash == localThrHash) ? "MATCH" : "DIFF");
+									"[RollbackNet] P{} Hello from P{}: title={:016x} rpx={:08x} opt={} ram=MATCH thr=MATCH",
+									m_localPlayer, slot, pkt.titleId, pkt.rpxHashUpdated, pkt.optLevel);
 							}
 						}
 					}
@@ -1459,28 +1462,8 @@ namespace Rollback
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
 
-		if (!mismatchErr.empty())
-		{
-			cemuLog_log(LogType::Force, "[RollbackNet] P{} ABORTED: {}", m_localPlayer, mismatchErr);
-			{
-				std::lock_guard lk(m_metaMtx);
-				m_phase = "error";
-				m_lastError = mismatchErr;
-			}
-			PushTelemetryToBridge();
+		if (!CheckStartup("Peer handshake timed out"))
 			return false;
-		}
-		if (!allHandshaked())
-		{
-			cemuLog_log(LogType::Force, "[RollbackNet] P{} S0 handshake TIMED OUT", m_localPlayer);
-			{
-				std::lock_guard lk(m_metaMtx);
-				m_phase = "error";
-				m_lastError = "Peer handshake timed out";
-			}
-			PushTelemetryToBridge();
-			return false;
-		}
 		HelloDatagram finalAck = hello;
 		finalAck.isAck = 1;
 		SendRawPacketBroadcast(&finalAck, sizeof(finalAck));
@@ -1488,18 +1471,15 @@ namespace Rollback
 		// Phase B: Create and sync BrawlOnline's GekkoNet session for all active slots (2-4P)
 		{
 			std::lock_guard lk(m_metaMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return false;
 			m_phase = "starting";
 		}
 		g_activeNet = this;
 		gekko_set_suggestion_judge(m_subframeEnabled ? SuggestionWorseCost : nullptr);
 
 		if (!gekko_create(&m_gekko, GekkoGameSession))
-		{
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "error";
-			m_lastError = "gekko_create() failed";
-			return false;
-		}
+			return FailSession("gekko_create() failed");
 
 		// Collect active slots in ascending slot order (0..3) so every peer adds Gekko actors in identical order!
 		std::vector<int> orderedSlots;
@@ -1510,8 +1490,9 @@ namespace Rollback
 				if (m_peers[i].active)
 					orderedSlots.push_back(i);
 			}
+			m_numPlayers = static_cast<int>(orderedSlots.size());
+			m_appliedInputDelay = m_inputDelay;
 		}
-		m_numPlayers = static_cast<int>(orderedSlots.size());
 
 		GekkoConfig cfg{};
 		cfg.num_players = static_cast<unsigned char>(m_numPlayers);
@@ -1538,6 +1519,8 @@ namespace Rollback
 			if (s == m_localPlayer)
 			{
 				m_localHandle = gekko_add_actor(m_gekko, GekkoLocalPlayer, nullptr);
+				if (m_localHandle < 0)
+					return FailSession("Could not register the local GekkoNet player");
 				std::lock_guard lk(m_metaMtx);
 				m_peers[s].gekkoHandle = m_localHandle;
 			}
@@ -1548,19 +1531,23 @@ namespace Rollback
 				peerAddr.data = &slotByte;
 				peerAddr.size = 1;
 				const int h = gekko_add_actor(m_gekko, GekkoRemotePlayer, &peerAddr);
+				if (h < 0)
+					return FailSession(fmt::format("Could not register P{} with GekkoNet", s + 1));
 				std::lock_guard lk(m_metaMtx);
 				m_peers[s].gekkoHandle = h;
 			}
 		}
-		gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(m_inputDelay));
+		gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(m_appliedInputDelay));
 		const WireInput neutral = PackInput(PadInput{});
 		gekko_set_local_delay_input(m_gekko, m_localHandle, &neutral);
 		gekko_set_disconnected_input(m_gekko, &neutral);
 		m_lastLocalSubmitFrame = -1;
 
 		m_sessionStarted = false;
-		while (NowNs() < deadline && !m_sessionStarted && !m_stopRequested.load(std::memory_order_acquire))
+		while (!m_sessionStarted)
 		{
+			if (!CheckStartup("GekkoNet sync timed out"))
+				return false;
 			gekko_network_poll(m_gekko);
 			int evCount = 0;
 			gekko_update_session(m_gekko, &evCount);
@@ -1569,24 +1556,40 @@ namespace Rollback
 				std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
 
-		if (!m_sessionStarted)
-		{
-			cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet sync TIMED OUT", m_localPlayer);
-			{
-				std::lock_guard lk(m_metaMtx);
-				m_phase = "error";
-				m_lastError = "GekkoNet sync timed out";
-			}
-			PushTelemetryToBridge();
+		if (!CheckStartup("GekkoNet sync timed out"))
 			return false;
-		}
 		{
 			std::lock_guard lk(m_metaMtx);
-			m_phase = "running";
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return false;
+			m_phase = "waiting_input";
 		}
-		m_connected.store(true, std::memory_order_release);
-		m_nextFrameWallNs = NowNs();
 		StartIoThread();
+		PushTelemetryToBridge();
+		return true;
+	}
+
+	bool RollbackNet::CheckStartup(const char* timeoutError)
+	{
+		if (m_stopRequested.load(std::memory_order_acquire))
+			return false;
+		if (m_startupPeerDisconnected)
+			return FailSession("Peer disconnected during startup");
+		if (NowNs() >= m_startupDeadlineNs)
+			return FailSession(timeoutError);
+		return true;
+	}
+
+	bool RollbackNet::MarkRunning()
+	{
+		{
+			std::lock_guard lk(m_metaMtx);
+			if (m_stopRequested.load(std::memory_order_acquire))
+				return false;
+			m_phase = "running";
+			m_connected.store(true, std::memory_order_release);
+		}
+		m_nextFrameWallNs = NowNs();
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (m_gcMode && m_subframeEnabled)
 		{
@@ -1597,24 +1600,7 @@ namespace Rollback
 			}
 		}
 #endif
-		PushTelemetryToBridge();
 		return true;
-	}
-
-	int32_t RollbackNet::CurrentGekkoFrame() const
-	{
-		return m_gekko ? gekko_current_frame(m_gekko) : 0;
-	}
-
-	int32_t RollbackNet::ConfirmedGekkoFrame() const
-	{
-		return m_gekko ? gekko_confirmed_frame(m_gekko) : -1;
-	}
-
-	std::string RollbackNet::LastError() const
-	{
-		std::lock_guard lk(m_metaMtx);
-		return m_lastError;
 	}
 
 	std::string RollbackNet::ProbeState() const
@@ -1648,8 +1634,18 @@ namespace Rollback
 		std::vector<GekkoAdvanceOp>& outOps)
 	{
 		outOps.clear();
-		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
+		if (!m_gekko || m_stopRequested.load(std::memory_order_acquire))
 			return false;
+		const bool starting = !IsConnected();
+		const char* firstInputTimeout = m_gcMode ? "First GameCube input timed out" : "First netplay frame timed out";
+		{
+			std::lock_guard lk(m_metaMtx);
+			if (m_inputDelay != m_appliedInputDelay)
+			{
+				m_appliedInputDelay = m_inputDelay;
+				gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(m_appliedInputDelay));
+			}
+		}
 
 		const int32_t currentFrame = gekko_current_frame(m_gekko);
 		if (currentFrame != m_lastLocalSubmitFrame)
@@ -1668,11 +1664,11 @@ namespace Rollback
 		}
 		// GekkoNet's initial prediction is all zero bytes. In GC mode those
 		// bytes represent fully deflected sticks, so start with real inputs.
-		if (m_gcMode && currentFrame == 0)
+		if (starting && m_gcMode)
 		{
 			while (gekko_confirmed_frame(m_gekko) < 0)
 			{
-				if (m_stopRequested.load(std::memory_order_acquire))
+				if (!CheckStartup(firstInputTimeout))
 					return false;
 				PollNetwork();
 				std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -1699,6 +1695,8 @@ namespace Rollback
 		GekkoGameEvent** events = nullptr;
 		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
+			if (starting && !CheckStartup(firstInputTimeout))
+				return false;
 			events = gekko_update_session(m_gekko, &count);
 			ProcessGekkoSessionEvents();
 			bool hasAdvance = false;
@@ -1725,6 +1723,8 @@ namespace Rollback
 		}
 		if (m_stopRequested.load(std::memory_order_acquire))
 			return false;
+		if (starting && !CheckStartup(firstInputTimeout))
+			return false;
 
 		bool sawLoad = false;
 		uint64_t rollbackCountInBatch = 0;
@@ -1749,15 +1749,7 @@ namespace Rollback
 			case GekkoLoadEvent:
 				sawLoad = true;
 				if (!onLoad(e.data.load.frame))
-				{
-					const auto error = fmt::format("Missing rollback snapshot for frame {}", e.data.load.frame);
-					cemuLog_log(LogType::Force, "[RollbackNet] P{} {}", m_localPlayer, error);
-					StopSession();
-					std::lock_guard lock(m_metaMtx);
-					m_phase = "error";
-					m_lastError = error;
-					return false;
-				}
+					return FailSession(fmt::format("Missing rollback snapshot for frame {}", e.data.load.frame));
 				break;
 
 			case GekkoAdvanceEvent:
@@ -1804,7 +1796,10 @@ namespace Rollback
 		// still blocks a new frame. Keep local input on that same frame.
 		if (gekko_current_frame(m_gekko) > currentFrame)
 			m_stats.framesSimulated++;
-		if ((m_stats.framesSimulated % 15) == 0 || sawLoad)
+		if (starting && !MarkRunning())
+			return false;
+		CacheGekkoTelemetry();
+		if (starting || (m_stats.framesSimulated % 15) == 0 || sawLoad)
 			PushTelemetryToBridge();
 		return !outOps.empty();
 	}
@@ -1859,24 +1854,41 @@ namespace Rollback
 		}
 	}
 
-	picojson::object RollbackNet::BuildSessionJson() const
+	void RollbackNet::CacheGekkoTelemetry()
 	{
 		std::lock_guard lk(m_metaMtx);
+		m_publishedStats = m_stats;
+		m_publishedFrame = gekko_current_frame(m_gekko);
+		m_publishedConfirmedFrame = gekko_confirmed_frame(m_gekko);
+		m_publishedFramesAhead = gekko_frames_ahead(m_gekko);
+		for (auto& peer : m_peers)
+		{
+			if (peer.active && !peer.isLocal && peer.gekkoHandle >= 0)
+			{
+				GekkoNetworkStats stats{};
+				gekko_network_stats(m_gekko, peer.gekkoHandle, &stats);
+				peer.rttMs = stats.avg_ping;
+			}
+		}
+	}
+
+	picojson::object RollbackNet::BuildSessionJsonLocked() const
+	{
 		picojson::object o;
 		o["phase"] = picojson::value(m_phase);
 		o["error"] = picojson::value(m_lastError);
 		o["players"] = picojson::value(static_cast<double>(m_numPlayers));
 		o["epoch"] = picojson::value(1.0);
-		o["frame"] = picojson::value(static_cast<double>(CurrentGekkoFrame()));
-		o["confirmed_frame"] = picojson::value(static_cast<double>(ConfirmedGekkoFrame()));
+		o["frame"] = picojson::value(static_cast<double>(m_publishedFrame));
+		o["confirmed_frame"] = picojson::value(static_cast<double>(m_publishedConfirmedFrame));
 		o["slot"] = picojson::value(static_cast<double>(m_localPlayer));
 		o["delay"] = picojson::value(static_cast<double>(m_inputDelay));
-		o["stall_polls"] = picojson::value(static_cast<double>(m_stats.stallWaits));
-		o["frames_ahead"] = picojson::value(static_cast<double>(m_gekko ? gekko_frames_ahead(m_gekko) : 0.0f));
-		o["rollbacks"] = picojson::value(static_cast<double>(m_stats.rollbacksTriggered));
-		o["frames_resimulated"] = picojson::value(static_cast<double>(m_stats.rollbackFramesTotal));
-		o["max_rollback_depth"] = picojson::value(static_cast<double>(m_stats.maxRollbackDepth));
-		o["desyncs"] = picojson::value(static_cast<double>(m_stats.desyncsDetected));
+		o["stall_polls"] = picojson::value(static_cast<double>(m_publishedStats.stallWaits));
+		o["frames_ahead"] = picojson::value(static_cast<double>(m_publishedFramesAhead));
+		o["rollbacks"] = picojson::value(static_cast<double>(m_publishedStats.rollbacksTriggered));
+		o["frames_resimulated"] = picojson::value(static_cast<double>(m_publishedStats.rollbackFramesTotal));
+		o["max_rollback_depth"] = picojson::value(static_cast<double>(m_publishedStats.maxRollbackDepth));
+		o["desyncs"] = picojson::value(static_cast<double>(m_publishedStats.desyncsDetected));
 
 		picojson::array peers;
 		for (int i = 0; i < kMaxNetPlayers; ++i)
@@ -1884,17 +1896,10 @@ namespace Rollback
 			const auto& p = m_peers[i];
 			if (!p.active || p.isLocal)
 				continue;
-			double rtt = -1.0;
-			if (m_gekko && p.gekkoHandle >= 0)
-			{
-				GekkoNetworkStats ns{};
-				gekko_network_stats(m_gekko, p.gekkoHandle, &ns);
-				rtt = ns.avg_ping;
-			}
 			picojson::object po;
 			po["slot"] = picojson::value(static_cast<double>(i + 1));
 			po["connected"] = picojson::value(p.connected);
-			po["rttMs"] = picojson::value(rtt);
+			po["rttMs"] = picojson::value(p.rttMs);
 			peers.emplace_back(po);
 		}
 		o["peers"] = picojson::value(peers);
@@ -1903,34 +1908,34 @@ namespace Rollback
 
 	picojson::object RollbackNet::BuildNetplayStatusJson() const
 	{
-		picojson::object o = BuildSessionJson();
+		std::lock_guard lk(m_metaMtx);
+		picojson::object o = BuildSessionJsonLocked();
 		o["configured"] = picojson::value(m_configured.load(std::memory_order_acquire));
 		o["connected"] = picojson::value(m_connected.load(std::memory_order_acquire));
 		o["local_port"] = picojson::value(static_cast<double>(m_localPort));
 		o["subframe"] = picojson::value(m_subframeEnabled);
-		o["gc_mode"] = picojson::value(m_gcMode);
+		o["gc_mode"] = picojson::value(IsGCMode());
 		o["packets_sent"] = picojson::value(static_cast<double>(m_ioPacketsSent.load(std::memory_order_relaxed)));
 		o["packets_received"] = picojson::value(static_cast<double>(m_ioPacketsReceived.load(std::memory_order_relaxed)));
 
 		picojson::object rb;
-		rb["count"] = picojson::value(static_cast<double>(m_stats.rollbacksTriggered));
-		rb["frames"] = picojson::value(static_cast<double>(m_stats.rollbackFramesTotal));
-		rb["max_depth"] = picojson::value(static_cast<double>(m_stats.maxRollbackDepth));
-		rb["desyncs"] = picojson::value(static_cast<double>(m_stats.desyncsDetected));
+		rb["count"] = picojson::value(static_cast<double>(m_publishedStats.rollbacksTriggered));
+		rb["frames"] = picojson::value(static_cast<double>(m_publishedStats.rollbackFramesTotal));
+		rb["max_depth"] = picojson::value(static_cast<double>(m_publishedStats.maxRollbackDepth));
+		rb["desyncs"] = picojson::value(static_cast<double>(m_publishedStats.desyncsDetected));
 		picojson::object byDepth;
 		for (int d = 1; d <= kMaxTrackedRollbackDepth; ++d)
 		{
-			if (m_stats.byDepth[d] > 0)
-				byDepth[std::to_string(d)] = picojson::value(static_cast<double>(m_stats.byDepth[d]));
+			if (m_publishedStats.byDepth[d] > 0)
+				byDepth[std::to_string(d)] = picojson::value(static_cast<double>(m_publishedStats.byDepth[d]));
 		}
 		rb["by_depth"] = picojson::value(byDepth);
 		o["rollback"] = picojson::value(rb);
 		return o;
 	}
 
-	BrawlOnline::HudSnapshot RollbackNet::BuildHudSnapshot() const
+	BrawlOnline::HudSnapshot RollbackNet::BuildHudSnapshotLocked() const
 	{
-		std::lock_guard lk(m_metaMtx);
 		BrawlOnline::HudSnapshot h{};
 		h.active = m_configured.load(std::memory_order_acquire);
 		h.connected = m_connected.load(std::memory_order_acquire);
@@ -1939,10 +1944,10 @@ namespace Rollback
 		h.localSlot = m_localPlayer;
 		h.numPlayers = m_numPlayers;
 		h.inputDelay = m_inputDelay;
-		h.rollbacks = m_stats.rollbacksTriggered;
-		h.maxRollbackDepth = m_stats.maxRollbackDepth;
-		h.desyncs = m_stats.desyncsDetected;
-		h.gekkoFrame = CurrentGekkoFrame();
+		h.rollbacks = m_publishedStats.rollbacksTriggered;
+		h.maxRollbackDepth = m_publishedStats.maxRollbackDepth;
+		h.desyncs = m_publishedStats.desyncsDetected;
+		h.gekkoFrame = m_publishedFrame;
 		double maxRtt = -1.0;
 		for (int i = 0; i < kMaxNetPlayers; ++i)
 		{
@@ -1953,14 +1958,8 @@ namespace Rollback
 			h.slots[i].connected = p.connected;
 			h.slots[i].name = p.name.empty() ? fmt::format("P{}", i + 1) : p.name;
 			h.slots[i].code = p.code;
-			if (!p.isLocal && m_gekko && p.gekkoHandle >= 0)
-			{
-				GekkoNetworkStats ns{};
-				gekko_network_stats(m_gekko, p.gekkoHandle, &ns);
-				h.slots[i].rttMs = ns.avg_ping;
-				if (ns.avg_ping >= 0.0)
-					maxRtt = std::max(maxRtt, static_cast<double>(ns.avg_ping));
-			}
+			h.slots[i].rttMs = p.rttMs;
+			maxRtt = std::max(maxRtt, p.rttMs);
 		}
 		h.peerRttMs = maxRtt;
 		return h;
@@ -1968,7 +1967,14 @@ namespace Rollback
 
 	void RollbackNet::PushTelemetryToBridge() const
 	{
-		BrawlOnline::UpdateSessionTelemetry(BuildSessionJson(), BuildHudSnapshot());
+		picojson::object session;
+		BrawlOnline::HudSnapshot hud;
+		{
+			std::lock_guard lk(m_metaMtx);
+			session = BuildSessionJsonLocked();
+			hud = BuildHudSnapshotLocked();
+		}
+		BrawlOnline::UpdateSessionTelemetry(session, hud);
 	}
 
 	void RollbackNet::LogSummary() const
@@ -1998,7 +2004,7 @@ namespace Rollback
 		const double avgDepth = m_stats.rollbacksTriggered ? (double)m_stats.rollbackFramesTotal / m_stats.rollbacksTriggered : 0.0;
 		cemuLog_log(LogType::Force,
 			"[RollbackNet] P{} SUMMARY (BrawlOnline/GekkoNet {}P): frames={} confirmed={} rollbacks={} (avgDepth={:.2f} maxDepth={}) stalls={} desyncs={} ping={:.1f}ms tx={} rx={}",
-			m_localPlayer, m_numPlayers, m_stats.framesSimulated, ConfirmedGekkoFrame(),
+			m_localPlayer, m_numPlayers, m_stats.framesSimulated, m_gekko ? gekko_confirmed_frame(m_gekko) : -1,
 			m_stats.rollbacksTriggered, avgDepth, m_stats.maxRollbackDepth,
 			m_stats.stallWaits, m_stats.desyncsDetected, avgPing,
 			m_ioPacketsSent.load(std::memory_order_relaxed), m_ioPacketsReceived.load(std::memory_order_relaxed));
@@ -2008,8 +2014,9 @@ namespace Rollback
 			ss.received, ss.stale, ss.changed, ss.checked, ss.wrong, ss.helped, ss.hurt, ss.shown_wrong, ss.worse, ss.ignored);
 	}
 
-	void RollbackNet::Shutdown()
+	void RollbackNet::EndSession()
 	{
+		m_connected.store(false, std::memory_order_release);
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
@@ -2017,30 +2024,55 @@ namespace Rollback
 			prov->set_report_hook(nullptr);
 		}
 #endif
-		m_stopRequested.store(true, std::memory_order_release);
-		m_connected.store(false, std::memory_order_release);
 		StopIoThread();
-		std::lock_guard lock(m_metaMtx);
+		{
+			std::lock_guard lk(m_ioMtx);
+			m_subframeActive = false;
+			m_delayQueue.clear();
+			m_readyPackets.clear();
+			m_suggestSeq = 0;
+			m_lastSuggestFrame = -1;
+			m_hwCrossFrame = -1;
+			m_lastHwSuggestNs = 0;
+			m_curFramePeriodNs = 16'666'667ULL;
+		}
 		if (m_gekko)
-		{
 			gekko_destroy(&m_gekko);
-			m_gekko = nullptr;
-		}
-		if (g_activeNet == this)
-			g_activeNet = nullptr;
-#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
-		if (m_sock != -1)
+		m_gekko = nullptr;
+		auto* active = this;
+		g_activeNet.compare_exchange_strong(active, nullptr, std::memory_order_acq_rel);
+		m_gekkoInbox.clear();
+		m_adapterResults.clear();
+		m_localHandle = -1;
 		{
-			::closesocket(static_cast<SOCKET>(m_sock));
-			m_sock = -1;
+			std::lock_guard lk(m_metaMtx);
+			CloseSocketLocked();
+			for (auto& peer : m_peers)
+			{
+				peer.gekkoHandle = -1;
+				peer.connected = false;
+				peer.rttMs = -1.0;
+			}
+			m_publishedStats = m_stats;
+			m_publishedFrame = 0;
+			m_publishedConfirmedFrame = -1;
+			m_publishedFramesAhead = 0.0f;
+			m_sessionInProgress = false;
+			m_phase = m_lastError.empty() ? "stopped" : "error";
 		}
+		PushTelemetryToBridge();
+	}
+
+	void RollbackNet::Shutdown()
+	{
+		EndSession();
 #if defined(_WIN32)
+		std::lock_guard lk(m_metaMtx);
 		if (m_wsaStarted)
 		{
-			::WSACleanup();
 			m_wsaStarted = false;
+			::WSACleanup();
 		}
-#endif
 #endif
 	}
 }
