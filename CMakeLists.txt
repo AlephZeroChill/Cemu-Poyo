@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.21.1)
 option(ENABLE_VCPKG "Enable the vcpkg package manager" ON)
 option(MACOS_BUNDLE "The executable when built on macOS will be created as an application bundle" OFF)
 option(ALLOW_PORTABLE "Allow Cemu to be run in portable mode" ON)
+option(CEMU_BUILD_TESTS "Build Cemu regression tests" OFF)
 
 # used by CI script to set version:
 set(EMULATOR_VERSION_MAJOR "0" CACHE STRING "")
@@ -287,6 +288,13 @@ set(POYO_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(POYO_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
+
+if(CEMU_BUILD_TESTS AND WIN32)
+	enable_testing()
+	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
+	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
+	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
+endif()
 
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
