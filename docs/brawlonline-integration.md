@@ -156,6 +156,9 @@ gamescope --backend headless -W 1280 -H 720 -- \
 | Core rollback determinism (Smash 4, Pokkén, TTT2) | Verified (Linux x86_64) | 0 desyncs / 100% bit-exact across 7,200+ frames & 700+ chained rollbacks |
 | Smash 4 v1.1.7 + DLC fast-boot & competitive rules | Verified (Linux x86_64) | 2-instance loopback netplay (`503/503` frames, `0` desyncs), all rules visually verified |
 | `<User>/Online/` handoff & `--harness-port` | Verified (Linux x86_64) | File handoff + loopback 2P sessions verified |
-| Windows x64 & macOS (x64 / ARM64) builds | Ported, needs CI | Compile & cross-OS (`Linux ↔ Windows ↔ macOS`) determinism check pending |
-| Live `mm.brawlonline.net` WAN & 3–4P sessions | Ready to test | Needs two-network NAT hole-punching + full human set playtest (Results → Rematch) |
+| Smash 4 USA v1.1.7 two-peer loopback | Verified locally (Windows x64) | `clang-cl` Release build (source tree at `d827a263`) passed all 13 [loopback cases](../tests/windows_loopback/README.md) (9 startup, 4 gameplay) and the guest-memory CTest. Full-checksum runs reported `0` desyncs at 0 ms and 40 ms of simulated latency. |
+| macOS (x64 / ARM64) builds | Pending | Build & smoke test on both architectures |
+| Cross-OS rollback determinism | Pending | Determinism checks across `Linux ↔ Windows ↔ macOS` |
+| Live `mm.brawlonline.net` WAN matchmaking | Pending | Live matchmaking + two-network NAT hole-punching |
+| 3–4P sessions | Pending | Full human set playtest (Results → Rematch) |
 | Cold Vulkan shader cache policy | Pending launcher decision | Recommend async pipeline compilation or shipping a pre-warmed Smash 4 pipeline cache |

@@ -1,7 +1,7 @@
 # Cemu-Poyo
 
 > [!WARNING]
-> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Only **Linux x86_64** has been tested so far (Windows x64 and macOS x64/ARM64 ports are untested on real hardware, and live WAN netplay has not yet been battle-tested). Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
+> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Early testing covers **Linux x86_64** and **Windows x64 two-peer loopback**. macOS (x64 / ARM64), cross-OS determinism, live WAN matchmaking, and 3–4 player sessions still need testing. Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
 
 **Cemu-Poyo** is an experimental fork of [Cemu](https://github.com/cemu-project/Cemu) exploring low-latency **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
 
@@ -18,7 +18,7 @@
 - **BrawlOnline.net & GekkoNet Integration:**
   - 2–4 player **GekkoNet** rollback networking (`dependencies/gekkonet/GekkoLib`) with subframe input suggestions.
 
-**Early testing has only been performed on Linux x86_64**. Cross-platform rollback, fiber, and networking ports for Windows x64 and macOS (x64 / ARM64) are implemented but uncompiled/untested on real hardware. It should work, though, it just needs testing!
+A Windows x64 `clang-cl` Release build passed all 13 [two-peer loopback cases](tests/windows_loopback/README.md) for Smash 4 USA v1.1.7 and the guest-memory CTest. The full-checksum runs reported **0 desyncs** at 0 ms and 40 ms of simulated latency.
 
 ---
 
