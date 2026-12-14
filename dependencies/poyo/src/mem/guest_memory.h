@@ -46,6 +46,11 @@ public:
         // Tests: pretend the host maps at this granularity (e.g. 16 KiB or 64 KiB) so a layout that only works with
         // 4 KiB pages fails here even on a 4 KiB host. 0 = the host's own granularity.
         uint64_t simulatedGranule = 0;
+#if POYO_WIIU && defined(_WIN32)
+        // Back the guest window with an ordinary reservation for an embedder that commits and decommits its own
+        // pages. The embedder reports changes through NotifyRegionMapped and NotifyRegionUnmapped.
+        bool reserveGuestWindowForEmbedder = false;
+#endif
     };
 
     // Null (and *error set, when error is non-null) if the OS refuses any part of the layout.
