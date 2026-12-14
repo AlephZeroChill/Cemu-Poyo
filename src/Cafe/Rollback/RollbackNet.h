@@ -233,6 +233,7 @@ namespace Rollback
 
 		GekkoSession* m_gekko = nullptr;
 		int m_localHandle = -1;
+		int32_t m_lastLocalSubmitFrame = -1;
 		bool m_sessionStarted = false;
 
 		// Subframe suggestion sender state (mirrors BrawlOnline InputSuggest.cpp)

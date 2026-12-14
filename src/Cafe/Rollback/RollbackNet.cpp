@@ -835,6 +835,7 @@ namespace Rollback
 
 	void RollbackNet::SetInputDelay(int delay)
 	{
+		std::lock_guard lock(m_metaMtx);
 		const int clamped = std::clamp(delay, 0, 9);
 		m_inputDelay = clamped;
 		if (m_gekko && m_localHandle >= 0)
@@ -1461,18 +1462,22 @@ namespace Rollback
 		if (!mismatchErr.empty())
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] P{} ABORTED: {}", m_localPlayer, mismatchErr);
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "error";
-			m_lastError = mismatchErr;
+			{
+				std::lock_guard lk(m_metaMtx);
+				m_phase = "error";
+				m_lastError = mismatchErr;
+			}
 			PushTelemetryToBridge();
 			return false;
 		}
 		if (!allHandshaked())
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] P{} S0 handshake TIMED OUT", m_localPlayer);
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "error";
-			m_lastError = "Peer handshake timed out";
+			{
+				std::lock_guard lk(m_metaMtx);
+				m_phase = "error";
+				m_lastError = "Peer handshake timed out";
+			}
 			PushTelemetryToBridge();
 			return false;
 		}
@@ -1521,6 +1526,8 @@ namespace Rollback
 		cfg.desync_detection = !skipDsp || (forceChk && forceChk[0] && forceChk[0] != '0');
 		cfg.check_distance = 15;
 		gekko_start(m_gekko, &cfg);
+		cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet checksum comparison {}",
+			m_localPlayer, cfg.desync_detection ? "enabled" : "disabled");
 
 		static GekkoNetAdapter adapter{AdapterSend, AdapterReceive, AdapterFree};
 		gekko_net_adapter_set(m_gekko, &adapter);
@@ -1546,6 +1553,10 @@ namespace Rollback
 			}
 		}
 		gekko_set_local_delay(m_gekko, m_localHandle, static_cast<unsigned char>(m_inputDelay));
+		const WireInput neutral = PackInput(PadInput{});
+		gekko_set_local_delay_input(m_gekko, m_localHandle, &neutral);
+		gekko_set_disconnected_input(m_gekko, &neutral);
+		m_lastLocalSubmitFrame = -1;
 
 		m_sessionStarted = false;
 		while (NowNs() < deadline && !m_sessionStarted && !m_stopRequested.load(std::memory_order_acquire))
@@ -1561,9 +1572,11 @@ namespace Rollback
 		if (!m_sessionStarted)
 		{
 			cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet sync TIMED OUT", m_localPlayer);
-			std::lock_guard lk(m_metaMtx);
-			m_phase = "error";
-			m_lastError = "GekkoNet sync timed out";
+			{
+				std::lock_guard lk(m_metaMtx);
+				m_phase = "error";
+				m_lastError = "GekkoNet sync timed out";
+			}
 			PushTelemetryToBridge();
 			return false;
 		}
@@ -1638,17 +1651,32 @@ namespace Rollback
 		if (!m_gekko || !m_connected.load(std::memory_order_acquire))
 			return false;
 
-		WireInput localWire = PackInput(localInput);
-		gekko_add_local_input(m_gekko, m_localHandle, &localWire);
-		gekko_send_local_inputs(m_gekko);
+		const int32_t currentFrame = gekko_current_frame(m_gekko);
+		if (currentFrame != m_lastLocalSubmitFrame)
 		{
-			std::lock_guard _lk(m_ioMtx);
+			WireInput localWire = PackInput(localInput);
+			gekko_add_local_input(m_gekko, m_localHandle, &localWire);
+			gekko_send_local_inputs(m_gekko);
+			m_lastLocalSubmitFrame = currentFrame;
+			std::lock_guard lock(m_ioMtx);
 			m_lastSentLocal = localWire;
 			m_lastKnownByPeer = localWire;
 			m_curFrameStartNs = NowNs();
 			m_subframeTargetGekkoFrame = gekko_local_input_frame(m_gekko, m_localHandle) + 1;
 			m_subframeScriptIdx = m_stats.framesSimulated;
 			m_subframeActive = true;
+		}
+		// GekkoNet's initial prediction is all zero bytes. In GC mode those
+		// bytes represent fully deflected sticks, so start with real inputs.
+		if (m_gcMode && currentFrame == 0)
+		{
+			while (gekko_confirmed_frame(m_gekko) < 0)
+			{
+				if (m_stopRequested.load(std::memory_order_acquire))
+					return false;
+				PollNetwork();
+				std::this_thread::sleep_for(std::chrono::microseconds(500));
+			}
 		}
 
 		// Collect active slot order matching Gekko actor handles
@@ -1720,7 +1748,16 @@ namespace Rollback
 
 			case GekkoLoadEvent:
 				sawLoad = true;
-				onLoad(e.data.load.frame);
+				if (!onLoad(e.data.load.frame))
+				{
+					const auto error = fmt::format("Missing rollback snapshot for frame {}", e.data.load.frame);
+					cemuLog_log(LogType::Force, "[RollbackNet] P{} {}", m_localPlayer, error);
+					StopSession();
+					std::lock_guard lock(m_metaMtx);
+					m_phase = "error";
+					m_lastError = error;
+					return false;
+				}
 				break;
 
 			case GekkoAdvanceEvent:
@@ -1763,7 +1800,10 @@ namespace Rollback
 			const size_t bucket = static_cast<size_t>(std::min<uint64_t>(depth, kMaxTrackedRollbackDepth));
 			m_stats.byDepth[bucket]++;
 		}
-		m_stats.framesSimulated++;
+		// GekkoNet can return replay advances while its prediction window
+		// still blocks a new frame. Keep local input on that same frame.
+		if (gekko_current_frame(m_gekko) > currentFrame)
+			m_stats.framesSimulated++;
 		if ((m_stats.framesSimulated % 15) == 0 || sawLoad)
 			PushTelemetryToBridge();
 		return !outOps.empty();
@@ -1980,6 +2020,7 @@ namespace Rollback
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
 		StopIoThread();
+		std::lock_guard lock(m_metaMtx);
 		if (m_gekko)
 		{
 			gekko_destroy(&m_gekko);

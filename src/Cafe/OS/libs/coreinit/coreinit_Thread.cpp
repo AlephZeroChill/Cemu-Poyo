@@ -94,7 +94,7 @@ namespace coreinit
 		struct Entry
 		{
 			OSThread_t* thread = nullptr;
-			OSHostThread* hostThread = nullptr;
+			std::shared_ptr<OSHostThread> hostThread;
 			std::shared_ptr<const ThreadFiberBlob> blob;
 		};
 
@@ -140,8 +140,8 @@ namespace coreinit
 		std::shared_ptr<const ThreadFiberBlob> cachedBlob;
 	};
 
-	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
-	std::vector<OSHostThread*> s_rollbackThreadGraveyard;
+	std::unordered_map<OSThread_t*, std::shared_ptr<OSHostThread>> s_threadToFiber;
+	std::shared_ptr<OSHostThread> s_deferredThreadDeletion;
 
 	bool __CemuIsMulticoreMode()
 	{
@@ -155,38 +155,21 @@ namespace coreinit
 		cemu_assert_debug(__OSHasSchedulerLock());
 		cemu_assert_debug(s_threadToFiber.find(thread) == s_threadToFiber.end());
 
-		OSHostThread* hostThread = new OSHostThread(thread);
-		s_threadToFiber.emplace(thread, hostThread);
+		s_threadToFiber.emplace(thread, std::make_shared<OSHostThread>(thread));
 	}
 
 	// delete host thread
 	void __OSDeleteHostThread(OSThread_t* thread)
 	{
-		static OSHostThread* _deleteQueue = nullptr;
 		cemu_assert_debug(__OSHasSchedulerLock());
 
 		auto it = s_threadToFiber.find(thread);
 		if (it == s_threadToFiber.end())
 			return;
-		OSHostThread* hostThread = it->second;
+		// The terminating fiber may still be executing here. Retain it until
+		// the next deletion. Rollback snapshots retain any older fibers they need.
+		s_deferredThreadDeletion = std::move(it->second);
 		s_threadToFiber.erase(it);
-
-		if (Rollback::IsEnabled())
-		{
-			// Defer freeing so earlier rollback snapshots retain exact fiber stack addresses.
-			s_rollbackThreadGraveyard.push_back(hostThread);
-			return;
-		}
-
-		if (_deleteQueue)
-		{
-			delete _deleteQueue;
-			_deleteQueue = nullptr;
-		}
-
-		// delete with a delay (using queue of length 1)
-		// since the fiber might still be in use right now we have to delay the deletion
-		_deleteQueue = hostThread;
 	}
 
 
@@ -1090,7 +1073,7 @@ namespace coreinit
 		cemu_assert_debug(__OSHasSchedulerLock());
 		cemu_assert_debug(s_threadToFiber.find(thread) != s_threadToFiber.end());
 
-		OSHostThread* hostThread = s_threadToFiber.find(thread)->second;
+		OSHostThread* hostThread = s_threadToFiber.find(thread)->second.get();
 		hostThread->selectedCore = coreIndex;
 		hostThread->runGen = s_nextFiberGen++;
 		Fiber::Switch(hostThread->m_fiber);
@@ -1538,12 +1521,8 @@ namespace coreinit
 			delete it;
 			it = nullptr;
 		}
-		for (auto& it : s_threadToFiber)
-		{
-			OSHostThread* hostThread = it.second;
-			delete hostThread;
-		}
 		s_threadToFiber.clear();
+		s_deferredThreadDeletion.reset();
 	}
 
 	bool OSIsSchedulerActive()
@@ -1785,12 +1764,12 @@ namespace coreinit
 		for (OSThread_t* t : s_activeThreads)
 		{
 			auto it = s_threadToFiber.find(t);
-			OSHostThread* ht = (it != s_threadToFiber.end()) ? it->second : nullptr;
 			RollbackThreadsSnapshot::Entry entry;
 			entry.thread = t;
-			entry.hostThread = ht;
-			if (ht)
+			if (it != s_threadToFiber.end())
 			{
+				entry.hostThread = it->second;
+				OSHostThread* ht = entry.hostThread.get();
 				if (ht->cachedGen == ht->runGen && ht->cachedBlob)
 				{
 					// Sleeping/untouched thread since last snapshot: zero-copy reuse!
@@ -1843,10 +1822,10 @@ namespace coreinit
 		for (const auto& entry : snap.entries)
 		{
 			s_activeThreads.push_back(entry.thread);
-			OSHostThread* ht = entry.hostThread;
+			OSHostThread* ht = entry.hostThread.get();
 			if (!ht || !entry.blob)
 				continue;
-			s_threadToFiber.emplace(entry.thread, ht);
+			s_threadToFiber.emplace(entry.thread, entry.hostThread);
 			const ThreadFiberBlob& blob = *entry.blob;
 			if (ht->runGen != blob.gen)
 			{

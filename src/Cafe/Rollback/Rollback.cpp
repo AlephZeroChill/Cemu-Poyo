@@ -232,6 +232,8 @@ namespace Rollback
 
 		// BrawlOnline / GekkoNet networked rollback state
 		RollbackNet g_net;
+		std::mutex g_netFrameMtx;
+		std::atomic<bool> g_shuttingDown{false};
 		std::vector<GekkoAdvanceOp> g_netOps;
 		size_t g_netOpCursor = 0;
 		GekkoAdvanceOp g_activeNetOp{};
@@ -873,7 +875,14 @@ namespace Rollback
 
 	void ShutdownAll()
 	{
-		g_net.Shutdown();
+		g_shuttingDown.store(true, std::memory_order_release);
+		g_net.StopSession();
+		{
+			// A pending save still holds a checksum pointer into GekkoNet.
+			// Wait for the scheduler to leave the frame boundary before freeing it.
+			std::lock_guard lock(g_netFrameMtx);
+			g_net.Shutdown();
+		}
 		RollbackHarness::Shutdown();
 		BrawlOnline::Shutdown();
 	}
@@ -1066,6 +1075,10 @@ namespace Rollback
 			}
 		}
 
+		std::lock_guard netFrameLock(g_netFrameMtx);
+		if (g_shuttingDown.load(std::memory_order_acquire))
+			return;
+
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
 			if (g_net.IsConfigured())
@@ -1090,7 +1103,8 @@ namespace Rollback
 					return;
 				g_sessionRunning.store(true, std::memory_order_release);
 
-				// Drive the very first GekkoNet step (Save(0) + Advance(0)) before leaving HandleBoundary!
+				// GekkoNet emits its pre-frame-0 save during connection setup.
+				// Keep the corresponding machine snapshot available for rollback.
 				auto onSave = [&](int32_t frame, uint32_t* checksumOut) {
 					const uint64_t fKey = static_cast<uint64_t>(static_cast<int64_t>(frame));
 					g_simFrame = fKey;
@@ -1112,6 +1126,7 @@ namespace Rollback
 				auto onLoad = [&](int32_t frame) -> bool {
 					return RestoreToFrame(static_cast<uint64_t>(static_cast<int64_t>(frame)), coreIndex, true);
 				};
+				onSave(-1, nullptr);
 				PadInput in0 = SampleLocalNetInput(0, 0.0);
 				if (g_net.StepSession(in0, onSave, onLoad, g_netOps))
 				{

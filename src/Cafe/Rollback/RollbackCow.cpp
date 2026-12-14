@@ -480,7 +480,7 @@ namespace Rollback
 		struct PageBackup
 		{
 			uint32_t pageIdx;
-			uint8_t* data; // 4096 bytes from m_faultFree (zero malloc in SIGSEGV!)
+			uint8_t* data; // Pre-write page bytes from the fault pool or Windows overflow blocks.
 		};
 
 		struct EpochDelta
@@ -491,8 +491,38 @@ namespace Rollback
 			std::array<WorkerBucket, kMaxParts> parts;
 			uint32_t activeParts = 0;
 
+#if defined(_WIN32)
+			static constexpr size_t kOverflowBlockPages = 128;
+			std::vector<uint8_t*> overflowBlocks;
+
+			uint8_t* AllocateOverflowPage() noexcept
+			{
+				const size_t index = faultEntries.size() - kFaultReservePages;
+				if (index % kOverflowBlockPages == 0)
+				{
+					auto* block = static_cast<uint8_t*>(::VirtualAlloc(nullptr,
+						kOverflowBlockPages * CowTracker::kPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+					if (!block)
+						return nullptr;
+					overflowBlocks.push_back(block);
+				}
+				return overflowBlocks.back() + (index % kOverflowBlockPages) * CowTracker::kPageSize;
+			}
+
+			~EpochDelta()
+			{
+				for (auto* block : overflowBlocks)
+					::VirtualFree(block, 0, MEM_RELEASE);
+			}
+#endif
+
 			void Reset(uint64_t newId, uint64_t ramHash = 0) noexcept
 			{
+#if defined(_WIN32)
+				for (auto* block : overflowBlocks)
+					::VirtualFree(block, 0, MEM_RELEASE);
+				overflowBlocks.clear();
+#endif
 				id = newId;
 				savedRamXorHash = ramHash;
 				faultEntries.clear();
@@ -1148,6 +1178,9 @@ namespace Rollback
 		std::vector<ShadowEntry> hotPages;
 		std::vector<uint32_t> openUnshadowed;
 		std::vector<uint32_t> coldScratch;
+#if defined(_WIN32)
+		size_t trackedPageCount = 0;
+#endif
 
 		// Snapshot undo log ring & recycled pools (zero per-frame heap churn!)
 		std::deque<std::unique_ptr<EpochDelta>> logs;
@@ -1283,7 +1316,13 @@ namespace Rollback
 			else
 			{
 				log = std::make_unique<EpochDelta>();
+#if defined(_WIN32)
+				log->faultEntries.reserve(trackedPageCount);
+				log->overflowBlocks.reserve((trackedPageCount + EpochDelta::kOverflowBlockPages - 1) /
+					EpochDelta::kOverflowBlockPages);
+#else
 				log->faultEntries.reserve(kFaultReservePages);
+#endif
 			}
 			log->Reset(id, ramHash);
 			if (log->faultEntries.capacity() < kFaultReservePages)
@@ -1291,12 +1330,18 @@ namespace Rollback
 			return log;
 		}
 
+		void RecycleFaultBuffers(const EpochDelta& log)
+		{
+			const size_t pooledCount = std::min(log.faultEntries.size(), kFaultReservePages);
+			for (size_t i = 0; i < pooledCount; ++i)
+				faultFree.push_back(log.faultEntries[i].data);
+		}
+
 		void RecycleLog(std::unique_ptr<EpochDelta> log)
 		{
 			if (!log)
 				return;
-			for (const PageBackup& fe : log->faultEntries)
-				faultFree.push_back(fe.data);
+			RecycleFaultBuffers(*log);
 			log->Reset(0, 0);
 			freeLogs.push_back(std::move(log));
 		}
@@ -1401,11 +1446,30 @@ namespace Rollback
 				{
 					if (!IsTracked(p) || IsOpen(p) || shadowPtr[p] != nullptr)
 						continue;
-					if (faultRecordedIn[p] != newest.id && !faultFree.empty() &&
-						newest.faultEntries.size() < newest.faultEntries.capacity())
+					if (faultRecordedIn[p] != newest.id)
 					{
-						uint8_t* buf = faultFree.back();
-						faultFree.pop_back();
+						uint8_t* buf;
+						if (newest.faultEntries.size() < kFaultReservePages && !faultFree.empty())
+						{
+							buf = faultFree.back();
+							faultFree.pop_back();
+						}
+#if defined(_WIN32)
+						else if (newest.faultEntries.size() < newest.faultEntries.capacity() &&
+						         newest.faultEntries.size() >= kFaultReservePages)
+							buf = newest.AllocateOverflowPage();
+#endif
+						else
+							buf = nullptr;
+						if (!buf)
+						{
+#if defined(_WIN32)
+							UnlockFault();
+							return false;
+#else
+							continue;
+#endif
+						}
 						std::memcpy(buf, memBase + (static_cast<size_t>(p) << 12), kPageSize);
 						newest.faultEntries.push_back(PageBackup{p, buf});
 						faultRecordedIn[p] = newest.id;
@@ -1712,6 +1776,10 @@ namespace Rollback
 			}
 		}
 
+#if defined(_WIN32)
+		t.trackedPageCount = trackedPages;
+		t.openUnshadowed.reserve(trackedPages);
+#endif
 		// Parallel S0 resident RAM hash (NO 609 MiB mirror copy!)
 		t.ramXorHash = HashResidentRam();
 
@@ -2386,8 +2454,7 @@ namespace Rollback
 			t.logs.pop_back();
 		}
 		t.ClearFaultRecordedMarks(*t.logs.back());
-		for (const PageBackup& fe : t.logs.back()->faultEntries)
-			t.faultFree.push_back(fe.data);
+		t.RecycleFaultBuffers(*t.logs.back());
 		t.logs.back()->Reset(targetSnapId, targetRamHash);
 		t.ReserveFaultBuffers(kFaultReservePages);
 		t.PromoteOpenUnshadowed(t.heatAfterFault);
