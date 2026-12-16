@@ -138,10 +138,28 @@ namespace coreinit
 		uint64_t runGen = 0;
 		uint64_t cachedGen = 0;
 		std::shared_ptr<const ThreadFiberBlob> cachedBlob;
+		uint64_t createEpoch = 0;
+		uint64_t destroyEpoch = std::numeric_limits<uint64_t>::max();
+		bool inGraveyard = false;
 	};
 
+	extern OSThread_t* __currentCoreThread[3];
 	std::unordered_map<OSThread_t*, OSHostThread*> s_threadToFiber;
 	std::vector<OSHostThread*> s_rollbackThreadGraveyard;
+	OSHostThread* s_deferredDeleteHostThread = nullptr;
+	uint64_t s_threadCaptureEpoch = 0;
+
+	static bool IsHostThreadRunningOnAnyCore(const OSHostThread* ht)
+	{
+		if (!ht)
+			return false;
+		for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
+		{
+			if (__currentCoreThread[c] == ht->m_thread)
+				return true;
+		}
+		return false;
+	}
 
 	bool __CemuIsMulticoreMode()
 	{
@@ -156,13 +174,14 @@ namespace coreinit
 		cemu_assert_debug(s_threadToFiber.find(thread) == s_threadToFiber.end());
 
 		OSHostThread* hostThread = new OSHostThread(thread);
+		hostThread->createEpoch = s_threadCaptureEpoch;
+		hostThread->destroyEpoch = std::numeric_limits<uint64_t>::max();
 		s_threadToFiber.emplace(thread, hostThread);
 	}
 
 	// delete host thread
 	void __OSDeleteHostThread(OSThread_t* thread)
 	{
-		static OSHostThread* _deleteQueue = nullptr;
 		cemu_assert_debug(__OSHasSchedulerLock());
 
 		auto it = s_threadToFiber.find(thread);
@@ -171,22 +190,37 @@ namespace coreinit
 		OSHostThread* hostThread = it->second;
 		s_threadToFiber.erase(it);
 
-		if (Rollback::IsEnabled())
+		if (Rollback::IsEnabled() && (hostThread->createEpoch != s_threadCaptureEpoch || hostThread->inGraveyard))
 		{
-			// Defer freeing so earlier rollback snapshots retain exact fiber stack addresses.
-			s_rollbackThreadGraveyard.push_back(hostThread);
+			// Defer freeing until all rollback snapshots that could restore this fiber are dropped.
+			hostThread->destroyEpoch = s_threadCaptureEpoch;
+			if (!hostThread->inGraveyard)
+			{
+				hostThread->inGraveyard = true;
+				s_rollbackThreadGraveyard.push_back(hostThread);
+			}
 			return;
 		}
 
-		if (_deleteQueue)
+		if (s_deferredDeleteHostThread && s_deferredDeleteHostThread != hostThread && !IsHostThreadRunningOnAnyCore(s_deferredDeleteHostThread))
 		{
-			delete _deleteQueue;
-			_deleteQueue = nullptr;
+			delete s_deferredDeleteHostThread;
+			s_deferredDeleteHostThread = nullptr;
 		}
 
 		// delete with a delay (using queue of length 1)
 		// since the fiber might still be in use right now we have to delay the deletion
-		_deleteQueue = hostThread;
+		if (!s_deferredDeleteHostThread)
+		{
+			s_deferredDeleteHostThread = hostThread;
+		}
+		else if (s_deferredDeleteHostThread != hostThread)
+		{
+			// Previous deferred slot was still active on another core; park in graveyard to prune safely.
+			hostThread->destroyEpoch = s_threadCaptureEpoch;
+			hostThread->inGraveyard = true;
+			s_rollbackThreadGraveyard.push_back(hostThread);
+		}
 	}
 
 
@@ -1544,6 +1578,15 @@ namespace coreinit
 			delete hostThread;
 		}
 		s_threadToFiber.clear();
+		if (s_deferredDeleteHostThread)
+		{
+			delete s_deferredDeleteHostThread;
+			s_deferredDeleteHostThread = nullptr;
+		}
+		for (OSHostThread* ht : s_rollbackThreadGraveyard)
+			delete ht;
+		s_rollbackThreadGraveyard.clear();
+		s_threadCaptureEpoch = 0;
 	}
 
 	bool OSIsSchedulerActive()
@@ -1764,7 +1807,7 @@ namespace coreinit
 		return in ? in->totalBytes : 0;
 	}
 
-	void Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out)
+	uint64_t Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out)
 	{
 		if (!out || out.use_count() > 1)
 			out = std::make_shared<RollbackThreadsSnapshot>();
@@ -1773,6 +1816,12 @@ namespace coreinit
 		snap.totalBytes = 0;
 
 		__OSLockScheduler();
+		const uint64_t captureEpoch = ++s_threadCaptureEpoch;
+		if (s_deferredDeleteHostThread && !IsHostThreadRunningOnAnyCore(s_deferredDeleteHostThread))
+		{
+			delete s_deferredDeleteHostThread;
+			s_deferredDeleteHostThread = nullptr;
+		}
 
 		for (int i = 0; i < PPC_CORE_COUNT; ++i)
 			snap.lehmerLcg[i] = s_lehmer_lcg[i];
@@ -1819,6 +1868,7 @@ namespace coreinit
 		}
 
 		__OSUnlockScheduler();
+		return captureEpoch;
 	}
 
 	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in)
@@ -1847,6 +1897,7 @@ namespace coreinit
 			if (!ht || !entry.blob)
 				continue;
 			s_threadToFiber.emplace(entry.thread, ht);
+			ht->destroyEpoch = std::numeric_limits<uint64_t>::max();
 			const ThreadFiberBlob& blob = *entry.blob;
 			if (ht->runGen != blob.gen)
 			{
@@ -1882,6 +1933,37 @@ namespace coreinit
 		if (PoyoBridge::IsEnabled())
 			PoyoBridge::RebuildActivations(livePoyoStates.data(), livePoyoStates.size());
 
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch)
+	{
+		if (s_rollbackThreadGraveyard.empty() && !s_deferredDeleteHostThread)
+			return;
+		__OSLockScheduler();
+		if (s_deferredDeleteHostThread && !IsHostThreadRunningOnAnyCore(s_deferredDeleteHostThread))
+		{
+			delete s_deferredDeleteHostThread;
+			s_deferredDeleteHostThread = nullptr;
+		}
+		if (oldestRetainedEpoch > 0)
+		{
+			size_t i = 0;
+			while (i < s_rollbackThreadGraveyard.size())
+			{
+				OSHostThread* ht = s_rollbackThreadGraveyard[i];
+				if (ht->destroyEpoch < oldestRetainedEpoch && !IsHostThreadRunningOnAnyCore(ht))
+				{
+					s_rollbackThreadGraveyard[i] = s_rollbackThreadGraveyard.back();
+					s_rollbackThreadGraveyard.pop_back();
+					delete ht;
+				}
+				else
+				{
+					++i;
+				}
+			}
+		}
 		__OSUnlockScheduler();
 	}
 

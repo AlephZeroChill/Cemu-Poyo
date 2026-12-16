@@ -115,6 +115,13 @@ namespace coreinit
 		void (*getCallback() const)(uint64, void*) { return m_callbackFunc; }
 		void* getContext() const { return m_context; }
 
+		uint64_t createEpoch() const { return m_createEpoch; }
+		void setCreateEpoch(uint64_t e) { m_createEpoch = e; }
+		uint64_t destroyEpoch() const { return m_destroyEpoch; }
+		void setDestroyEpoch(uint64_t e) { m_destroyEpoch = e; }
+		bool isInGraveyard() const { return m_inGraveyard; }
+		void setInGraveyard(bool v) { m_inGraveyard = v; }
+
 		void unlinkForRollback()
 		{
 			if (m_isActive)
@@ -188,6 +195,10 @@ namespace coreinit
 		void (*m_callbackFunc)(uint64 currentTick, void* context);
 		void* m_context;
 
+		uint64_t m_createEpoch{ 0 };
+		uint64_t m_destroyEpoch{ std::numeric_limits<uint64_t>::max() };
+		bool m_inGraveyard{ false };
+
 		static std::set<class OSHostAlarm*, ComparatorFireTime> g_activeAlarmList;
 		static std::atomic_uint64_t g_soonestAlarm;
 	};
@@ -196,21 +207,55 @@ namespace coreinit
 	std::set<class OSHostAlarm*, OSHostAlarm::ComparatorFireTime> OSHostAlarm::g_activeAlarmList;
 	std::atomic_uint64_t OSHostAlarm::g_soonestAlarm{};
 
+	static std::vector<OSHostAlarm*> s_liveHostAlarms;
+	static std::vector<OSHostAlarm*> s_rollbackAlarmGraveyard;
+	static uint64_t s_alarmCaptureEpoch = 0;
+
+	static void UnregisterLiveHostAlarm(OSHostAlarm* hostAlarm)
+	{
+		for (size_t i = 0; i < s_liveHostAlarms.size(); ++i)
+		{
+			if (s_liveHostAlarms[i] == hostAlarm)
+			{
+				s_liveHostAlarms[i] = s_liveHostAlarms.back();
+				s_liveHostAlarms.pop_back();
+				return;
+			}
+		}
+	}
+
 	OSHostAlarm* OSHostAlarmCreate(uint64 nextFire, uint64 period, void(*callbackFunc)(uint64 currentTick, void* context), void* context)
 	{
 		OSHostAlarm* hostAlarm = new OSHostAlarm(nextFire, period, callbackFunc, context);
+		if (Rollback::IsEnabled())
+		{
+			hostAlarm->setCreateEpoch(s_alarmCaptureEpoch);
+			hostAlarm->setDestroyEpoch(std::numeric_limits<uint64_t>::max());
+			s_liveHostAlarms.push_back(hostAlarm);
+		}
 		return hostAlarm;
 	}
-
-	static std::vector<OSHostAlarm*> s_rollbackAlarmGraveyard;
 
 	void OSHostAlarmDestroy(OSHostAlarm* hostAlarm)
 	{
 		if (Rollback::IsEnabled())
 		{
-			if (hostAlarm)
+			if (!hostAlarm)
+				return;
+			hostAlarm->unlinkForRollback();
+			UnregisterLiveHostAlarm(hostAlarm);
+			// If no rollback snapshot was captured since this alarm was created (and it was
+			// never previously retired into the graveyard), no retained snapshot or sleeping
+			// thread state can reference it, so it is safe to delete immediately.
+			if (hostAlarm->createEpoch() == s_alarmCaptureEpoch && !hostAlarm->isInGraveyard())
 			{
-				hostAlarm->unlinkForRollback();
+				delete hostAlarm;
+				return;
+			}
+			hostAlarm->setDestroyEpoch(s_alarmCaptureEpoch);
+			if (!hostAlarm->isInGraveyard())
+			{
+				hostAlarm->setInGraveyard(true);
 				s_rollbackAlarmGraveyard.push_back(hostAlarm);
 			}
 			return;
@@ -501,6 +546,14 @@ namespace coreinit
         }
         g_activeAlarms.clear();
         OSHostAlarm::Reset();
+        s_liveHostAlarms.clear();
+        for (OSHostAlarm* ha : s_rollbackAlarmGraveyard)
+        {
+            ha->unlinkForRollback();
+            delete ha;
+        }
+        s_rollbackAlarmGraveyard.clear();
+        s_alarmCaptureEpoch = 0;
         __OSUnlockScheduler();
 	}
 
@@ -613,14 +666,23 @@ namespace coreinit
 		return OSHostAlarm::getSoonestTick();
 	}
 
-	void Rollback_CaptureAlarms(std::vector<uint8_t>& out)
+	uint64_t Rollback_CaptureAlarms(std::vector<uint8_t>& out)
 	{
 		__OSLockScheduler();
+		const uint64_t captureEpoch = ++s_alarmCaptureEpoch;
 		std::vector<OSHostAlarm*> activePtrs;
 		OSHostAlarm::CaptureAllActive(activePtrs);
 
-		// Collect union of all active OSHostAlarms + all mapped g_activeAlarms entries.
-		std::vector<OSHostAlarm*> allPtrs = activePtrs;
+		// Collect union of all live (not-yet-destroyed) OSHostAlarms, active alarms, and
+		// mapped g_activeAlarms entries. Including s_liveHostAlarms ensures alarms that fired
+		// just before a snapshot (whose waking thread has not yet reached OSHostAlarmDestroy)
+		// are tracked across rollbacks and never prematurely reclaimed.
+		std::vector<OSHostAlarm*> allPtrs = s_liveHostAlarms;
+		for (OSHostAlarm* ha : activePtrs)
+		{
+			if (ha && std::find(allPtrs.begin(), allPtrs.end(), ha) == allPtrs.end())
+				allPtrs.push_back(ha);
+		}
 		for (const auto& [aPtr, ha] : g_activeAlarms)
 		{
 			if (ha && std::find(allPtrs.begin(), allPtrs.end(), ha) == allPtrs.end())
@@ -651,6 +713,7 @@ namespace coreinit
 		std::memcpy(p, &nMap, sizeof(uint32_t)); p += sizeof(uint32_t);
 		if (nHost) { std::memcpy(p, hostEntries.data(), nHost * sizeof(SavedHostAlarm)); p += nHost * sizeof(SavedHostAlarm); }
 		if (nMap) { std::memcpy(p, mapEntries.data(), nMap * sizeof(SavedMapEntry)); }
+		return captureEpoch;
 	}
 
 	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in)
@@ -660,18 +723,24 @@ namespace coreinit
 		__OSLockScheduler();
 		OSHostAlarm::ClearActiveListForRollback();
 		g_activeAlarms.clear();
+		s_liveHostAlarms.clear();
 
 		const uint8_t* p = in.data();
 		uint32_t nHost = 0, nMap = 0;
 		std::memcpy(&nHost, p, sizeof(uint32_t)); p += sizeof(uint32_t);
 		std::memcpy(&nMap, p, sizeof(uint32_t)); p += sizeof(uint32_t);
 
+		s_liveHostAlarms.reserve(nHost);
 		for (uint32_t i = 0; i < nHost; ++i)
 		{
 			SavedHostAlarm e;
 			std::memcpy(&e, p, sizeof(SavedHostAlarm)); p += sizeof(SavedHostAlarm);
 			if (e.hostAlarm)
+			{
 				e.hostAlarm->restoreForRollback(e.nextFire, e.period, e.isActive != 0, e.callback, e.context);
+				e.hostAlarm->setDestroyEpoch(std::numeric_limits<uint64_t>::max());
+				s_liveHostAlarms.push_back(e.hostAlarm);
+			}
 		}
 		for (uint32_t i = 0; i < nMap; ++i)
 		{
@@ -680,6 +749,29 @@ namespace coreinit
 			g_activeAlarms.emplace(m.alarm, m.hostAlarm);
 		}
 		OSHostAlarm::updateEarliestAlarmAtomic();
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch)
+	{
+		if (s_rollbackAlarmGraveyard.empty() || oldestRetainedEpoch == 0)
+			return;
+		__OSLockScheduler();
+		size_t i = 0;
+		while (i < s_rollbackAlarmGraveyard.size())
+		{
+			OSHostAlarm* ha = s_rollbackAlarmGraveyard[i];
+			if (ha->destroyEpoch() < oldestRetainedEpoch)
+			{
+				s_rollbackAlarmGraveyard[i] = s_rollbackAlarmGraveyard.back();
+				s_rollbackAlarmGraveyard.pop_back();
+				delete ha;
+			}
+			else
+			{
+				++i;
+			}
+		}
 		__OSUnlockScheduler();
 	}
 }
