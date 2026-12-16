@@ -71,7 +71,7 @@ Cemu_release \
 | `--mm-port <port>` | `CEMU_MM_PORT` | Override `43113` |
 | `--use-dev-server` | — | Point `mm` to `127.0.0.1:43113` |
 | `--input-delay <0..9>` | `CEMU_NET_DELAY` | Override local GekkoNet input delay |
-| `--resim-opt <0\|1\|2>` | `CEMU_ROLLBACK_GAME_OPT` | `0` = off (full-RAM GekkoNet checksums), `1` = pixel-exact default (auto-enables `SKIP_DSP`), `2` = aggressive `ResimHide` |
+| `--resim-opt <0\|1\|2>` | `CEMU_ROLLBACK_GAME_OPT` | **`1` (recommended default)** = 0-byte pixel-exact render skips (21 verified hooks on Smash 4 v1.1.7 + stall-safe `SKIP_DSP`, capturing most of Level 2's speedup without visual drift); `0` = off (full-RAM GekkoNet checksums); `2` = optional aggressive `ResimHide` (also skips `EffectManager` / `CameraManager` during resim, causing minor transient particle/camera visual drift for a small extra gain) |
 | `--rollback-netplay` | `CEMU_ROLLBACK=1` | Arm deterministic rollback + Poyo JIT + single-core scheduler |
 | `--boot-to-css` | `CEMU_SMASH4_BOOT_CSS=1` | Gecko-style RPX boot patch for Smash 4 USA v1.1.7 (`c80dd694`) skipping intro movie, title screen, and main menus straight to 4-player Smash CSS (auto-enables `--competitive-rules` unless `--competitive-rules=false`) |
 | `--competitive-rules` | `CEMU_SMASH4_COMPETITIVE_RULES=1` | Default Smash 4 USA v1.1.7 match rules to standard competitive singles (`2 Stock`, `6:00` time limit, Items `None`/all `Off`, Pause `Off`, Team Attack `On`, Custom Fighters `Off`, Launch Rate `1.0x`, Damage Display `On`, SD Penalty `-1`) |
@@ -100,7 +100,7 @@ SHA256("cemu-wiiu-v1:{titleId:016x}:{baseRpx:08x}:{updRpx:08x}:opt={opt}:css={cs
 
 For a consistent experience across all players (and matching `build.hash` / `'H'` v2 handshakes), every player **must** supply all three Smash 4 Wii U components for the same region:
 1. **Base game** — USA `00050000-10144F00` (base RPX `df40dcd0`)
-2. **Latest update (v304 / v1.1.7)** — USA `0005000E-10144F00` (updated RPX `c80dd694`), required for balance patches, DLC fighter/stage compatibility, verified `RollbackGameOpt` Level 1/2 hooks, and `--boot-to-css` / `--competitive-rules`
+2. **Latest update (v304 / v1.1.7)** — USA `0005000E-10144F00` (updated RPX `c80dd694`), required for balance patches, DLC fighter/stage compatibility, verified `RollbackGameOpt` hooks (`--resim-opt 1` recommended, 21 pixel-exact hooks), and `--boot-to-css` / `--competitive-rules`
 3. **DLC package** — USA `0005000C-10144F00`, required so DLC fighters, stages, and CSS layouts match identically across peers
 
 The launcher should also provision a consistent **canonical save** inside `-m <mlc01>` (100% fighters/stages unlocked, one-time DLC unlock popups already dismissed) so all peers boot into identical menus and CSS states. Cemu natively mounts NUS update/DLC directories without decryption once placed in `<GamePaths>` or installed under `mlc01/usr/title/`.
