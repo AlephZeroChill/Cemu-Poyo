@@ -26,7 +26,7 @@
     {
       "upstream": "dolphin/Source/Core/Core/Brawlback/include/gekkonet/GekkoLib",
       "local": "dependencies/gekkonet/GekkoLib",
-      "notes": "Verified bit-identical to brawlonline.net GekkoLib"
+      "notes": "Backported 528bb7181bdcf63d355d2e5603d58acb87a143a7 (src/backend.cpp only) to reserve session magic 0."
     }
   ]
 }
