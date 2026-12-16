@@ -65,7 +65,7 @@ namespace Rollback
 		constexpr size_t kBitWords = kTotalPages / 64; // 16384 uint64_t = 128 KiB
 		constexpr size_t kMaxParts = 9;                // caller + up to 8 helpers
 		constexpr size_t kMinParallelPages = 128;
-		constexpr size_t kFaultReservePages = 4096;
+		constexpr size_t kFaultReservePages = 32768; // 128 MiB per frame (virtual mmap, zero RSS until touched)
 
 		inline uint64_t NowNs() noexcept
 		{
@@ -1160,6 +1160,7 @@ namespace Rollback
 		uint64_t nextSnapId = 1;
 		uint64_t ramXorHash = 0;
 		std::atomic<uint32_t> faultsSincePrev{0};
+		std::atomic<uint32_t> faultOverflowCount{0};
 		bool dirtySinceSnapshot = true;
 		CowCounters counters{};
 
@@ -1401,15 +1402,21 @@ namespace Rollback
 				{
 					if (!IsTracked(p) || IsOpen(p) || shadowPtr[p] != nullptr)
 						continue;
-					if (faultRecordedIn[p] != newest.id && !faultFree.empty() &&
-						newest.faultEntries.size() < newest.faultEntries.capacity())
+					if (faultRecordedIn[p] != newest.id)
 					{
-						uint8_t* buf = faultFree.back();
-						faultFree.pop_back();
-						std::memcpy(buf, memBase + (static_cast<size_t>(p) << 12), kPageSize);
-						newest.faultEntries.push_back(PageBackup{p, buf});
-						faultRecordedIn[p] = newest.id;
-						faultRecordedPtr[p] = buf;
+						if (!faultFree.empty() && newest.faultEntries.size() < newest.faultEntries.capacity())
+						{
+							uint8_t* buf = faultFree.back();
+							faultFree.pop_back();
+							std::memcpy(buf, memBase + (static_cast<size_t>(p) << 12), kPageSize);
+							newest.faultEntries.push_back(PageBackup{p, buf});
+							faultRecordedIn[p] = newest.id;
+							faultRecordedPtr[p] = buf;
+						}
+						else
+						{
+							faultOverflowCount.fetch_add(1, std::memory_order_relaxed);
+						}
 					}
 				}
 			}
@@ -1425,6 +1432,8 @@ namespace Rollback
 					heat[p] = heatAfterFault;
 					if (openUnshadowed.size() < openUnshadowed.capacity())
 						openUnshadowed.push_back(p);
+					else
+						faultOverflowCount.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 			dirtySinceSnapshot = true;
@@ -1695,10 +1704,11 @@ namespace Rollback
 		t.hotPages.clear();
 		t.hotPages.reserve(4096);
 		t.openUnshadowed.clear();
-		t.openUnshadowed.reserve(16384);
+		t.openUnshadowed.reserve(kFaultReservePages);
 		t.coldScratch.clear();
 		t.coldScratch.reserve(4096);
 		t.ReserveFaultBuffers(kFaultReservePages);
+		t.faultOverflowCount.store(0, std::memory_order_relaxed);
 
 		size_t trackedPages = 0;
 		for (const auto& sp : t.spans)
@@ -1859,6 +1869,24 @@ namespace Rollback
 		const uintptr_t end = std::min<uintptr_t>(addr + size, base + 0x100000000ULL);
 		const uint32_t firstPg = static_cast<uint32_t>((addr - base) >> 12);
 		const uint32_t lastPg = static_cast<uint32_t>(((end - 1) - base) >> 12);
+		// EnsureWritableRange runs in normal host-thread context (e.g. FSReadFile), never inside a signal handler,
+		// so dynamically top up fault backup buffers if a single large read exceeds the pre-reserved pool.
+		const size_t needPages = static_cast<size_t>(lastPg - firstPg + 1) * t.pagesPerHostPage;
+		if (needPages > 64)
+		{
+			t.LockFault();
+			if (t.faultFree.size() < needPages)
+				t.ReserveFaultBuffers(needPages);
+			if (!t.logs.empty())
+			{
+				auto& fe = t.logs.back()->faultEntries;
+				if (fe.capacity() < fe.size() + needPages)
+					fe.reserve(fe.size() + needPages);
+			}
+			if (t.openUnshadowed.capacity() < t.openUnshadowed.size() + needPages)
+				t.openUnshadowed.reserve(t.openUnshadowed.size() + needPages);
+			t.UnlockFault();
+		}
 		for (uint32_t pg = firstPg; pg <= lastPg; ++pg)
 		{
 			if (!t.IsOpen(pg) && t.IsTracked(pg))
@@ -2016,6 +2044,12 @@ namespace Rollback
 			t.counters.bytesLogged += un * kPageSize;
 		}
 		prof.unshadowedHashMs = static_cast<double>(NowNs() - tUnsh0) / 1e6;
+		if (const uint32_t overflows = t.faultOverflowCount.exchange(0, std::memory_order_relaxed); overflows > 0)
+		{
+			cemuLog_log(LogType::Force, "[RollbackCow] WARNING: {} cold page fault(s) exceeded reserve buffer ({} pages); recomputing full RAM hash",
+				overflows, kFaultReservePages);
+			t.ramXorHash = HashResidentRam();
+		}
 
 		if (t.heatmapEnabled && !t.logs.empty())
 		{
