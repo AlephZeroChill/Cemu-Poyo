@@ -47,6 +47,11 @@ namespace Rollback
 		constexpr uint64_t kTimerDiv = 20ULL;
 		constexpr uint64_t kVsyncPeriodCycles = kCoreClock / 60ULL;           // 20,718,750
 		constexpr uint64_t kAxPeriodCycles = (kCoreClock * 3ULL) / 1000ULL;   // 3,729,375
+		// Max virtual cycles to suppress AX/DSP ticks within a single resimulated frame.
+		// Normal 60 Hz frames reach HandleBoundary() right at the 1st VSync (~16.67 ms);
+		// exceeding 1 VSync + 1 AX tick (~19.7 ms) means the guest is blocked waiting on an
+		// audio/AX event (e.g. Smash 4's CRIWARE/NUS3 sound stop/fence loop at 0x033EBCC8).
+		constexpr uint64_t kResimSkipAxMaxCycles = kVsyncPeriodCycles + kAxPeriodCycles;
 		constexpr size_t kPageSize = 4096;
 		constexpr size_t kMaxHistoryFrames = 24;
 
@@ -190,6 +195,9 @@ namespace Rollback
 		std::atomic<uint64_t> g_virtualCycles{0};
 		uint64_t g_nextVsyncCycle = 0;
 		uint64_t g_nextAxCycle = 0;
+		uint64_t g_resimFrameStartCycle = 0;
+		bool g_resimAxFallbackLoggedThisFrame = false;
+		uint64_t g_resimAxFallbackCount = 0;
 		uint64_t g_simFrame = 0;
 		uint64_t g_bootSwapCount = 0;
 		std::atomic<uint64_t> g_simFrameAtomic{0};
@@ -672,6 +680,8 @@ namespace Rollback
 		g_virtualCycles.store(kBootStartCycles, std::memory_order_relaxed);
 		g_nextVsyncCycle = kBootStartCycles + kVsyncPeriodCycles;
 		g_nextAxCycle = kBootStartCycles + kAxPeriodCycles;
+		g_resimFrameStartCycle = kBootStartCycles;
+		g_resimAxFallbackLoggedThisFrame = false;
 		g_active.store(true, std::memory_order_seq_cst);
 		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 		cemuLog_log(LogType::Force, "[RollbackNet] Deterministic boot clock armed from frame 0 (startBootFrame={})",
@@ -718,13 +728,31 @@ namespace Rollback
 		g_virtualCycles.fetch_add(coreCycles, std::memory_order_relaxed);
 	}
 
+	namespace
+	{
+		inline bool ShouldSkipAxNow(uint64_t cur)
+		{
+			if (!IsSkipDspOnResimEnabled() || !g_resimulating.load(std::memory_order_relaxed))
+				return false;
+			if (cur > g_resimFrameStartCycle && (cur - g_resimFrameStartCycle) >= kResimSkipAxMaxCycles)
+				return false;
+			return true;
+		}
+	}
+
 	void AdvanceIdleToNextEvent(uint64_t soonestAlarmTimerTick)
 	{
 		if (!g_active.load(std::memory_order_relaxed))
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
-		const bool skipAx = IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed);
+		const bool skipAx = ShouldSkipAxNow(cur);
 		uint64_t target = skipAx ? g_nextVsyncCycle : std::min(g_nextVsyncCycle, g_nextAxCycle);
+		if (skipAx)
+		{
+			const uint64_t axFallbackCycle = g_resimFrameStartCycle + kResimSkipAxMaxCycles;
+			if (axFallbackCycle > cur && axFallbackCycle < target)
+				target = axFallbackCycle;
+		}
 		const uint64_t hidCycle = nsyshid::Rollback_GetSoonestEventCycle();
 		if (hidCycle < target)
 			target = hidCycle;
@@ -749,7 +777,9 @@ namespace Rollback
 		if (!g_active.load(std::memory_order_relaxed))
 			return;
 		const uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
-		if (IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed))
+		const bool wantSkipAx = IsSkipDspOnResimEnabled() && g_resimulating.load(std::memory_order_relaxed);
+		const bool skipAx = ShouldSkipAxNow(cur);
+		if (skipAx)
 		{
 			// Keep AX schedule aligned with virtual time without queueing AX/DSP work during silent resim.
 			while (cur >= g_nextAxCycle)
@@ -757,6 +787,25 @@ namespace Rollback
 		}
 		else if (cur >= g_nextAxCycle)
 		{
+			if (wantSkipAx)
+			{
+				// Stall-breaker tripped: avoid firing a multi-tick catch-up burst on the first fallback tick.
+				while (g_nextAxCycle + kAxPeriodCycles <= cur)
+					g_nextAxCycle += kAxPeriodCycles;
+				if (!g_resimAxFallbackLoggedThisFrame)
+				{
+					g_resimAxFallbackLoggedThisFrame = true;
+					g_resimAxFallbackCount++;
+					if (g_resimAxFallbackCount <= 8 || (g_resimAxFallbackCount & (g_resimAxFallbackCount - 1)) == 0)
+					{
+						cemuLog_log(LogType::Force,
+							"[Rollback] SKIP_DSP stall breaker triggered on simFrame={} (elapsed={:.1f}ms, count={}); yielding AX tick to unblock audio wait",
+							g_simFrame,
+							static_cast<double>(cur - g_resimFrameStartCycle) * 1000.0 / static_cast<double>(kCoreClock),
+							g_resimAxFallbackCount);
+					}
+				}
+			}
 			g_nextAxCycle += kAxPeriodCycles;
 			snd_core::AXOut_updateDeterministic();
 		}
@@ -1056,6 +1105,15 @@ namespace Rollback
 
 	void HandleBoundary(int32_t& coreIndex)
 	{
+		struct FrameStartResetGuard
+		{
+			~FrameStartResetGuard()
+			{
+				g_resimFrameStartCycle = g_virtualCycles.load(std::memory_order_relaxed);
+				g_resimAxFallbackLoggedThisFrame = false;
+			}
+		} frameStartResetGuard;
+
 		g_pendingBoundary.store(false, std::memory_order_relaxed);
 		InitConfigOnce();
 		g_bootSwapCount++;
