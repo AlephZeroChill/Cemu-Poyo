@@ -52,6 +52,8 @@ namespace RollbackGameOpt
 		};
 
 		// ---- USA Update v304 / v1.1.7 (cross_f.rpx hash 0xc80dd694) ----
+		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (including the 4 verified
+		// pixel-exact sub-calls split out of BattleApp::updateGraphicsAndEffects).
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level1[] = {
 			// The scene render and flush functions also maintain draw command
 			// queues across scene transitions. Run them during resimulation.
@@ -67,6 +69,10 @@ namespace RollbackGameOpt
 			{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB" },
 			{ 0x02fbd46cu, false, "BattleApp::preRenderUi" },
 			{ 0x02d88b28u, false, "EffectPreRenderPass1" },
+			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals" },
+			{ 0x028fa184u, false, "BattleUiManager::update" },
+			{ 0x02fca150u, false, "BattleApp::updateVisualList" },
+			{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks" },
 		};
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level2Extra[] = {
 			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects" },

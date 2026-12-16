@@ -141,7 +141,7 @@ namespace coreinit
 	};
 
 	std::unordered_map<OSThread_t*, std::shared_ptr<OSHostThread>> s_threadToFiber;
-	std::shared_ptr<OSHostThread> s_deferredThreadDeletion;
+	std::array<std::shared_ptr<OSHostThread>, Espresso::CORE_COUNT> s_deferredThreadDeletions;
 
 	bool __CemuIsMulticoreMode()
 	{
@@ -166,9 +166,11 @@ namespace coreinit
 		auto it = s_threadToFiber.find(thread);
 		if (it == s_threadToFiber.end())
 			return;
-		// The terminating fiber may still be executing here. Retain it until
-		// the next deletion. Rollback snapshots retain any older fibers they need.
-		s_deferredThreadDeletion = std::move(it->second);
+		// The exiting fiber still owns the stack we're on. Defer releasing it on this
+		// scheduler thread until it returns to idle or another fiber exits here.
+		// Rollback snapshots keep their own references to the fibers they can restore.
+		if (thread == OSGetCurrentThread())
+			s_deferredThreadDeletions[t_assignedCoreIndex] = std::move(it->second);
 		s_threadToFiber.erase(it);
 	}
 
@@ -1279,6 +1281,7 @@ namespace coreinit
 					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
 					FrameTelemetry::CoreBusyBegin(coreIndex);
 					__OSSwitchToThreadFiber(nextThread, coreIndex);
+					s_deferredThreadDeletions[t_assignedCoreIndex].reset();
 					FrameTelemetry::CoreBusyEnd(coreIndex);
 				}
 				__OSUnlockScheduler();
@@ -1522,7 +1525,8 @@ namespace coreinit
 			it = nullptr;
 		}
 		s_threadToFiber.clear();
-		s_deferredThreadDeletion.reset();
+		for (auto& thread : s_deferredThreadDeletions)
+			thread.reset();
 	}
 
 	bool OSIsSchedulerActive()

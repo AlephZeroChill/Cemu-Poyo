@@ -81,7 +81,7 @@ A Windows x64 `clang-cl` Release build passed all 13 [two-peer loopback cases](t
 | `--machine-session <json>` | — | Start a direct 2–4P GekkoNet P2P rollback session |
 | `--mods-room <json>` | — | Host or join a BrawlOnline.net matchmaking room (`--user-dir` / `--online-dir` for launcher handoff) |
 | `--input-delay <0..9>` | `2` | Local input delay in frames |
-| `--resim-opt <0\|1\|2>` | `1` | Game-specific resim optimization (`0` = off / full-RAM checksums, `1` = exact visuals, `2` = aggressive visual skip during resim) |
+| `--resim-opt <0\|1\|2>` | `1` *(recommended)* | `1` enables 16 render skip hooks and stall-safe `SKIP_DSP` on Smash 4 USA v1.1.7. Scene rendering and flushing still run during replay to maintain draw queues. `0` disables the optimization and uses full-RAM GekkoNet checksums. `2` also skips `BattleApp::updateGraphicsAndEffects`, which can cause transient particle and camera differences. |
 | `--boot-to-css` | off | Smash 4 USA v1.1.7 (`c80dd694`): skip intro movie & menus straight to CSS (also enables `--competitive-rules`) |
 | `--competitive-rules` | follows `--boot-to-css` | Smash 4 USA v1.1.7: default to competitive singles (`2 Stock`, `6:00`, Items `None`/all `Off`, Pause `Off`, Team Attack `On`, Custom Fighters `Off`, `1.0x`, Damage Display `On`; pass `--competitive-rules=false` to keep vanilla rules) |
 | `--harness-port <port>` | off | Enable v1 JSON-over-TCP automation harness on `127.0.0.1:<port>` |
