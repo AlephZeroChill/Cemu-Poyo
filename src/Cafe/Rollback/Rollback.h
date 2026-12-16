@@ -137,12 +137,14 @@ namespace Rollback
 namespace coreinit
 {
 	struct RollbackThreadsSnapshot;
-	void Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out);
+	uint64_t Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out);
 	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in);
+	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch);
 	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	uint64_t Rollback_HashThreads();
-	void Rollback_CaptureAlarms(std::vector<uint8_t>& out);
+	uint64_t Rollback_CaptureAlarms(std::vector<uint8_t>& out);
 	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
+	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch);
 	uint64_t Rollback_GetSoonestAlarmTick();
 }
 

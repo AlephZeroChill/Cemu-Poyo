@@ -65,6 +65,8 @@ namespace Rollback
 		{
 			uint64_t simFrame = 0;
 			uint64_t cowSnapId = 0;
+			uint64_t threadEpoch = 0;
+			uint64_t alarmEpoch = 0;
 			int32_t coreIndex = 0;
 			uint64_t virtualCycles = 0;
 			uint64_t nextVsyncCycle = 0;
@@ -227,6 +229,23 @@ namespace Rollback
 			{
 				RecycleSnapshotSlot(std::move(g_history.back()));
 				g_history.pop_back();
+			}
+		}
+
+		void TrimHistory()
+		{
+			bool dropped = false;
+			while (g_history.size() > kMaxHistoryFrames)
+			{
+				RecycleSnapshotSlot(std::move(g_history.front()));
+				g_history.pop_front();
+				g_cow.DropOldest();
+				dropped = true;
+			}
+			if (dropped && !g_history.empty())
+			{
+				coreinit::Rollback_PruneThreads(g_history.front().threadEpoch);
+				coreinit::Rollback_PruneAlarms(g_history.front().alarmEpoch);
 			}
 		}
 
@@ -432,8 +451,8 @@ namespace Rollback
 
 		void CaptureHleBlobs(FrameSnapshot& snap)
 		{
-			coreinit::Rollback_CaptureThreads(snap.threadsSnap);
-			coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
+			snap.threadEpoch = coreinit::Rollback_CaptureThreads(snap.threadsSnap);
+			snap.alarmEpoch = coreinit::Rollback_CaptureAlarms(snap.alarmsBlob);
 			GX2::Rollback_CaptureState(snap.gx2Blob);
 			TCL::Rollback_CaptureState(snap.tclBlob);
 			snd_core::Rollback_CaptureState(snap.audioBlob);
@@ -1099,12 +1118,7 @@ namespace Rollback
 						FrameSnapshot snap = TakeSnapshotSlot();
 						CaptureSnapshot(snap, coreIndex, !g_history.empty());
 						g_history.push_back(std::move(snap));
-						while (g_history.size() > kMaxHistoryFrames)
-						{
-							RecycleSnapshotSlot(std::move(g_history.front()));
-							g_history.pop_front();
-							g_cow.DropOldest();
-						}
+						TrimHistory();
 					}
 					if (checksumOut)
 						*checksumOut = FoldHash64(g_cow.GetRamXorHash() ^ coreinit::Rollback_HashThreads());
@@ -1199,12 +1213,7 @@ namespace Rollback
 					FrameSnapshot snap = TakeSnapshotSlot();
 					CaptureSnapshot(snap, coreIndex, true);
 					g_history.push_back(std::move(snap));
-					while (g_history.size() > kMaxHistoryFrames)
-					{
-						RecycleSnapshotSlot(std::move(g_history.front()));
-						g_history.pop_front();
-						g_cow.DropOldest();
-					}
+					TrimHistory();
 				}
 				if (checksumOut)
 				{
@@ -1277,12 +1286,7 @@ namespace Rollback
 		FrameSnapshot snap = TakeSnapshotSlot();
 		CaptureSnapshot(snap, coreIndex, true);
 		g_history.push_back(std::move(snap));
-		while (g_history.size() > kMaxHistoryFrames)
-		{
-			RecycleSnapshotSlot(std::move(g_history.front()));
-			g_history.pop_front();
-			g_cow.DropOldest();
-		}
+		TrimHistory();
 
 		// Drive automated self-rollback verification & stress test if enabled.
 		switch (g_test.phase)
