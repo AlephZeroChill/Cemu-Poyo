@@ -105,6 +105,23 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 		GX2::GX2WaitForFlip();
 	}
 
+	if (GX2::sGX2MainCoreIndex == coreIndex && GX2::LoopTopPacingEnabled() && GX2::ConsumeLoopTopSwap())
+	{
+		// the game's main loop paces itself (it waits for vsync right before reading input)
+		if (!rollbackBoundary)
+			GX2::GX2Command_Flush(0x100, false);
+	}
+	else if (GX2::sGX2MainCoreIndex == coreIndex && GX2::EarlySwapEnabled())
+	{
+		// early swap: make sure the GPU sees the copy+swap right away (rollback already flushed above),
+		// then pay the guest's next vsync wait now. In rollback mode the frame boundary below thus lands on
+		// the vsync, i.e. input is sampled right before the game reads it and the next frame is presented
+		// as soon as it is rendered instead of after the rest of the frame's simulation
+		if (!rollbackBoundary)
+			GX2::GX2Command_Flush(0x100, false);
+		GX2::GX2WaitForVsyncAfterSwap();
+	}
+
 	osLib_returnFromFunction(hCPU, 0);
 
 	if (rollbackBoundary)

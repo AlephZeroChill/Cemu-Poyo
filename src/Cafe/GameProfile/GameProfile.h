@@ -35,6 +35,8 @@ public:
 	[[nodiscard]] PositionInvariance GetPositionInvariance() const { return m_positionInvariance; }
 #endif
 	[[nodiscard]] const std::optional<PrecompiledShaderOption>& GetPrecompiledShadersState() const { return m_precompiledShaders; }
+	// latency hack: perform the guest's pre-swap vsync wait right after GX2SwapScanBuffers instead (see GX2::EarlySwapEnabled)
+	[[nodiscard]] bool GetEarlySwap() const { return m_earlySwap; }
 
 	[[nodiscard]] uint32 GetThreadQuantum() const { return m_threadQuantum; }
 	[[nodiscard]] const std::optional<CPUMode>& GetCPUMode() const { return m_cpuMode; }
@@ -63,6 +65,7 @@ private:
 	PositionInvariance m_positionInvariance = PositionInvariance::Auto;
 #endif
 	std::optional<PrecompiledShaderOption> m_precompiledShaders{};
+	bool m_earlySwap = false;
 	// cpu settings
 	uint32 m_threadQuantum = kThreadQuantumDefault; // values: 20000 45000 60000 80000 100000
 	std::optional<CPUMode> m_cpuMode{}; // = CPUModeOption::kSingleCoreRecompiler;

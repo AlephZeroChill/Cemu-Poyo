@@ -10,7 +10,9 @@
 #include "config/ActiveSettings.h"
 #include "util/helpers/ConcurrentQueue.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/GameProfile/GameProfile.h"
 #include <cstring>
+#include <cstdlib>
 
 namespace GX2
 {
@@ -221,11 +223,80 @@ namespace GX2
 		osLib_returnFromFunction(hCPU, 0);
 	}
 
-	void GX2WaitForVsync()
+	// Early swap (latency hack, enabled per title via the game profile option [Graphics] earlySwap = true).
+	// Some games (e.g. Smash 4) wait for vsync right *before* calling GX2SwapScanBuffers, so every finished frame
+	// sits idle for most of a refresh before Cemu gets to present it. With early swap the swap goes out immediately
+	// and the vsync wait is performed right *after* it instead; the thread's next GX2WaitForVsync() is then already
+	// "paid for" and returns at once. The guest still sees exactly one vsync per swap, so its pacing is unchanged.
+	// Changes guest timing, so all rollback netplay peers must agree on it (checked in the session handshake).
+	// CEMU_EARLY_SWAP=0/1 overrides the game profile.
+	static MPTR s_prepaidVsyncThread = MPTR_NULL;
+
+	// Loop-top pacing (set by a game-specific main loop patch): the game's main thread waits for vsync itself
+	// right before reading input. Each swap requested by that loop bumps a counter in guest memory; the swap thread
+	// then skips its pre-swap vsync wait (it would hold up rendering). Swaps from anywhere else stay vsync paced.
+	// The guest counter is only ever written by guest code; the host just remembers how far it consumed it
+	static MPTR s_loopTopToken = MPTR_NULL;
+	static uint32 s_loopTopConsumed = 0;
+	static MPTR s_swapThread = MPTR_NULL;
+	static bool s_loopTopSwapPending = false; // the swap thread skipped its vsync wait for a loop-top paced swap
+	void SetLoopTopPacing(MPTR swapTokenAddr) { s_loopTopToken = swapTokenAddr; }
+	bool LoopTopPacingEnabled() { return s_loopTopToken != MPTR_NULL; }
+	bool ConsumeLoopTopSwap()
+	{
+		s_swapThread = memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread());
+		const bool r = s_loopTopSwapPending;
+		s_loopTopSwapPending = false;
+		return r;
+	}
+
+	bool EarlySwapEnabled()
+	{
+		static const int s_envOverride = [] {
+			const char* e = std::getenv("CEMU_EARLY_SWAP");
+			if (!e || !e[0])
+				return -1;
+			return e[0] != '0' ? 1 : 0;
+		}();
+		if (s_envOverride >= 0)
+			return s_envOverride != 0;
+		return g_current_game_profile && g_current_game_profile->GetEarlySwap();
+	}
+
+	void GX2WaitForVsyncAfterSwap()
 	{
 		__OSLockScheduler();
 		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
 		__OSUnlockScheduler();
+		s_prepaidVsyncThread = memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread());
+	}
+
+	void GX2WaitForVsync()
+	{
+		if (s_loopTopToken != MPTR_NULL && s_swapThread != MPTR_NULL && s_swapThread == memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread()) && memory_readU32(s_loopTopToken) != s_loopTopConsumed)
+		{
+			s_loopTopConsumed = memory_readU32(s_loopTopToken);
+			s_loopTopSwapPending = true;
+			s_prepaidVsyncThread = MPTR_NULL;
+			return;
+		}
+		if (s_prepaidVsyncThread != MPTR_NULL && s_prepaidVsyncThread == memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread()))
+		{
+			s_prepaidVsyncThread = MPTR_NULL;
+			return;
+		}
+		__OSLockScheduler();
+		g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
+		__OSUnlockScheduler();
+		// loop-top paced main thread: if the swap thread has not even picked up the frame requested before this
+		// wait, it is a whole frame behind (a finished frame is queued behind a pending flip). Skip a vsync to drain
+		// that queue instead of carrying the extra frame of latency forever
+		if (s_loopTopToken != MPTR_NULL && s_swapThread != MPTR_NULL && s_swapThread != memory_getVirtualOffsetFromPointer(coreinit::OSGetCurrentThread()) && memory_readU32(s_loopTopToken) != s_loopTopConsumed)
+		{
+			__OSLockScheduler();
+			g_vsyncThreadQueue.GetPtr()->queueAndWait(coreinit::OSGetCurrentThread());
+			__OSUnlockScheduler();
+		}
 	}
 
 	void GX2WaitForFlip()
@@ -293,6 +364,10 @@ namespace GX2
     {
         s_eventCbQueue.clear();
         s_callbackThreadLaunched = false;
+        s_prepaidVsyncThread = MPTR_NULL;
+        s_swapThread = MPTR_NULL;
+        s_loopTopSwapPending = false;
+        s_loopTopConsumed = s_loopTopToken != MPTR_NULL ? memory_readU32(s_loopTopToken) : 0;
         for(auto& it : s_eventCallback)
         {
             it.callbackFuncPtr = nullptr;
@@ -325,6 +400,10 @@ namespace GX2
 			std::memcpy(dst, &ev, sizeof(uint32_t));
 			dst += sizeof(uint32_t);
 		}
+		const uint32_t prepaid = s_prepaidVsyncThread;
+		out.insert(out.end(), (const uint8_t*)&prepaid, (const uint8_t*)&prepaid + sizeof(prepaid));
+		const uint32_t loopTop[3] = { s_loopTopSwapPending ? 1u : 0u, s_loopTopConsumed, s_swapThread };
+		out.insert(out.end(), (const uint8_t*)loopTop, (const uint8_t*)loopTop + sizeof(loopTop));
 	}
 
 	void Rollback_RestoreEventState(const uint8_t*& p, const uint8_t* end)
@@ -344,5 +423,21 @@ namespace GX2
 			p += sizeof(uint32_t);
 			s_eventCbQueue.push(GX2EventQueueEntry((GX2CallbackEventType)ev));
 		}
+		uint32_t prepaid = MPTR_NULL;
+		if ((size_t)(end - p) >= sizeof(prepaid))
+		{
+			std::memcpy(&prepaid, p, sizeof(prepaid));
+			p += sizeof(prepaid);
+		}
+		s_prepaidVsyncThread = prepaid;
+		uint32_t loopTop[3] = { 0, 0, MPTR_NULL };
+		if ((size_t)(end - p) >= sizeof(loopTop))
+		{
+			std::memcpy(loopTop, p, sizeof(loopTop));
+			p += sizeof(loopTop);
+		}
+		s_loopTopSwapPending = loopTop[0] != 0;
+		s_loopTopConsumed = loopTop[1];
+		s_swapThread = loopTop[2];
 	}
 }
