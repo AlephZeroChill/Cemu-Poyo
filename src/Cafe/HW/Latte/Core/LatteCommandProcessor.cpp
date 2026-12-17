@@ -1172,6 +1172,12 @@ void LatteCP_processCommandBuffer_continuousDrawPass(DrawPassContext& drawPassCt
 				}
 				case IT_DRAW_INDEX_2:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+					{
+						drawPassCtx.endDrawPass();
+						drawPassCtx.PushCurrentCommandQueuePos(cmd, cmdStart, cmdEnd);
+						return;
+					}
 					LatteCP_itDrawIndex2(cmdData, nWords, drawPassCtx);
 					break;
 				}
@@ -1315,6 +1321,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				break;
 				case IT_DRAW_INDEX_2:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+						break;
 					drawPassCtx.beginDrawPass();
 					LatteCP_itDrawIndex2(cmdData, nWords, drawPassCtx);
 					// enter fast draw mode
@@ -1327,6 +1335,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				break;
 				case IT_DRAW_INDEX_AUTO:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+						break;
 					drawPassCtx.beginDrawPass();
 					//cemuLog_log(LogType::Force, "[CmdBuf] DrawIndexAuto");
 					LatteCP_itDrawIndexAuto(cmdData, nWords, drawPassCtx);
@@ -1340,6 +1350,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				break;
 				case IT_DRAW_INDEX_IMMD:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+						break;
 					DrawPassContext drawPassCtx;
 					drawPassCtx.beginDrawPass();
 					//cemuLog_log(LogType::Force, "[CmdBuf] DrawIndexImm");
@@ -1406,11 +1418,18 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				}
 				case IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+						break;
 					LatteCP_itHLECopyColorBufferToScanBuffer(cmdData, nWords);
 					break;
 				}
 				case IT_HLE_TRIGGER_SCANBUFFER_SWAP:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+					{
+						LatteQuery_CancelActiveGPU7Queries();
+						break;
+					}
 					LatteCP_signalEnterWait();
 					LatteCP_itHLESwapScanBuffer(cmdData, nWords);
 					break;
@@ -1428,6 +1447,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				}
 				case IT_HLE_CLEAR_COLOR_DEPTH_STENCIL:
 				{
+					if (TCL::Rollback_ShouldAbortDraws())
+						break;
 					LatteCP_itHLEClearColorDepthStencil(cmdData, nWords);
 					break;
 				}
@@ -1598,6 +1619,8 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_DRAW_INDEX_2:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+					break;
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
 				LatteCP_itDrawIndex2(cmd, nWords, drawPassCtx);
@@ -1607,6 +1630,8 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_DRAW_INDEX_AUTO:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+					break;
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
 				LatteCP_itDrawIndexAuto(cmd, nWords, drawPassCtx);
@@ -1616,6 +1641,8 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_DRAW_INDEX_IMMD:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+					break;
 				DrawPassContext drawPassCtx;
 				drawPassCtx.beginDrawPass();
 				LatteCP_itDrawImmediate(cmd, nWords, drawPassCtx);
@@ -1701,12 +1728,19 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+					break;
 				LatteCP_itHLECopyColorBufferToScanBuffer(cmd, nWords);
 				timerRecheck += CP_TIMER_RECHECK / 64;
 				break;
 			}
 			case IT_HLE_TRIGGER_SCANBUFFER_SWAP:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+				{
+					LatteQuery_CancelActiveGPU7Queries();
+					break;
+				}
 				LatteCP_signalEnterWait();
 				LatteCP_itHLESwapScanBuffer(cmd, nWords);
 				timerRecheck += CP_TIMER_RECHECK / 64;
@@ -1727,6 +1761,8 @@ void LatteCP_ProcessRingbuffer()
 			}
 			case IT_HLE_CLEAR_COLOR_DEPTH_STENCIL:
 			{
+				if (TCL::Rollback_ShouldAbortDraws())
+					break;
 				LatteCP_itHLEClearColorDepthStencil(cmd, nWords);
 				timerRecheck += CP_TIMER_RECHECK / 128;
 				break;
