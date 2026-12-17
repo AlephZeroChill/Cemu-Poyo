@@ -578,8 +578,9 @@ namespace Rollback
 				return false;
 
 			// Ensure async GPU execution is fully idle before rewinding guest RAM.
+			// Abort remaining unexecuted draws/present of the abandoned frame so LatteThread drains immediately.
 			const uint64_t tgpu0 = NowNs();
-			TCL::Rollback_WaitGpuIdle();
+			TCL::Rollback_WaitGpuIdle(true);
 			const double preRestoreGpuMs = static_cast<double>(NowNs() - tgpu0) / 1e6;
 			g_prevRenderedHostMarker = 0;
 

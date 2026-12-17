@@ -5,8 +5,26 @@
 #include "Common/CafeStaticVar.h"
 #include "Cafe/Rollback/Rollback.h"
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
+namespace
+{
+	inline void TclCpuPause() noexcept
+	{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+		_mm_pause();
+#elif defined(__aarch64__)
+		asm volatile("yield" ::: "memory");
+#elif defined(_M_ARM64)
+		__yield();
+#endif
+	}
+}
 
 namespace TCL
 {
@@ -16,6 +34,7 @@ namespace TCL
 	uint64 s_currentRetireMarker = 0;
 	std::atomic<uint64> s_hostSubmittedMarker{0}; // strictly monotonic host GPU submission counter (never rewound on rollback)
 	std::atomic<uint64> s_hostCompletedMarker{0}; // updated by Latte GPU thread on host-only EOP markers
+	std::atomic<uint64> s_hostAbortUntilMarker{0}; // non-zero while RestoreToFrame is aborting an abandoned frame's draws
 	std::atomic<bool> s_frameHasGpuGuestWrite{false}; // true if frame submitted a GPU->guest-RAM write (e.g. occlusion query)
 
 	struct TCLStatePPC // mapped into PPC space
@@ -239,6 +258,7 @@ namespace TCL
 				s_currentRetireMarker = 0;
 				s_hostSubmittedMarker.store(0, std::memory_order_relaxed);
 				s_hostCompletedMarker.store(0, std::memory_order_relaxed);
+				s_hostAbortUntilMarker.store(0, std::memory_order_relaxed);
 				s_frameHasGpuGuestWrite.store(false, std::memory_order_relaxed);
 				s_tclStatePPC->gpuRetireMarker = 0;
 				coreinit::OSInitEvent(s_updateRetirementEvent.GetPtr(), coreinit::OSEvent::EVENT_STATE::STATE_NOT_SIGNALED, coreinit::OSEvent::EVENT_MODE::MODE_AUTO);
@@ -248,6 +268,7 @@ namespace TCL
 				s_currentRetireMarker = 0;
 				s_hostSubmittedMarker.store(0, std::memory_order_relaxed);
 				s_hostCompletedMarker.store(0, std::memory_order_relaxed);
+				s_hostAbortUntilMarker.store(0, std::memory_order_relaxed);
 				s_frameHasGpuGuestWrite.store(false, std::memory_order_relaxed);
 				s_tclStatePPC->gpuRetireMarker = 0;
 			}
@@ -298,26 +319,48 @@ namespace TCL
 		}
 	}
 
-	void Rollback_WaitGpuIdle()
+	bool Rollback_ShouldAbortDraws()
+	{
+		const uint64 abortTarget = s_hostAbortUntilMarker.load(std::memory_order_acquire);
+		if (abortTarget == 0) [[likely]]
+			return false;
+		return s_hostCompletedMarker.load(std::memory_order_relaxed) < abortTarget;
+	}
+
+	void Rollback_WaitGpuIdle(bool abortPendingDraws)
 	{
 		if (!s_tclStatePPC.IsAllocated())
 			return;
+		static const bool allowAbortDraws = [] {
+			const char* v = std::getenv("CEMU_ROLLBACK_ABORT_GPU");
+			return !(v && v[0] == '0');
+		}();
 		const uint64 hostTarget = s_hostSubmittedMarker.load(std::memory_order_acquire);
 		const uint64 guestTarget = s_currentRetireMarker;
 		stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);
+		const bool armedAbort = abortPendingDraws && allowAbortDraws && hostTarget > 0 &&
+			s_hostCompletedMarker.load(std::memory_order_acquire) < hostTarget;
+		if (armedAbort)
+			s_hostAbortUntilMarker.store(hostTarget, std::memory_order_release);
 		uint32 spins = 0;
 		while ((hostTarget > 0 ? (s_hostCompletedMarker.load(std::memory_order_acquire) < hostTarget) : (retireTimestamp.load() < guestTarget)) ||
 			tclRingBufferA_readIndex.load(std::memory_order::acquire) != tclRingBufferA_writeIndex.load(std::memory_order::acquire))
 		{
-			if (++spins < 2000)
+			if (++spins < 4000)
+			{
+				TclCpuPause();
+			}
+			else if (spins < 6000)
 			{
 				std::this_thread::yield();
 			}
 			else
 			{
-				std::this_thread::sleep_for(std::chrono::microseconds(25));
+				std::this_thread::sleep_for(std::chrono::microseconds(15));
 			}
 		}
+		if (armedAbort)
+			s_hostAbortUntilMarker.store(0, std::memory_order_release);
 	}
 
 	void Rollback_CaptureState(std::vector<uint8_t>& out)

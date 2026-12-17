@@ -159,7 +159,8 @@ namespace TCL
 	void Rollback_CaptureState(std::vector<uint8_t>& out);
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
 	void Rollback_AdvanceRetireMarkerFake(void* timestampOutBe64);
-	void Rollback_WaitGpuIdle();
+	void Rollback_WaitGpuIdle(bool abortPendingDraws = false);
+	bool Rollback_ShouldAbortDraws();
 	void Rollback_WaitGpuMarker(uint64_t targetHostSeq);
 	uint64_t Rollback_GetHostSubmittedMarker();
 	void Rollback_MarkFrameHasGpuGuestWrite();
