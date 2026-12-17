@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/CafeSystem.h"
+#include "Cafe/OS/libs/gx2/GX2_Event.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/LaunchSettings.h"
 #include "input/InputManager.h"
@@ -1333,7 +1334,9 @@ namespace Rollback
 		const uint8_t optLevel = static_cast<uint8_t>(RollbackGameOpt::GetActiveOptLevel());
 		const uint16_t patchFlags =
 			(RollbackGameOpt::IsBootToCssApplied() ? 1u : 0u) |
-			(RollbackGameOpt::IsCompetitiveRulesApplied() ? 2u : 0u);
+			(RollbackGameOpt::IsCompetitiveRulesApplied() ? 2u : 0u) |
+			(GX2::EarlySwapEnabled() ? 4u : 0u) | // changes guest frame timing
+			(GX2::LoopTopPacingEnabled() ? 8u : 0u); // Smash 4 loop-top render reorder + pacing
 
 		HelloDatagram hello{};
 		hello.tag = kHelloTag;

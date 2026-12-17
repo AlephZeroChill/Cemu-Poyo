@@ -4,6 +4,8 @@
 #include "Cafe/OS/RPL/rpl.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/LaunchSettings.h"
+#include "Cafe/OS/libs/gx2/GX2_Event.h"
+#include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 
 #include <atomic>
 #include <cstdlib>
@@ -176,8 +178,159 @@ namespace RollbackGameOpt
 		return g_optLevel.load(std::memory_order_relaxed);
 	}
 
+	// Smash 4 low-latency main loop. Stock main loop iteration:
+	//   wait(render done) + endRender(swap req) -> prepare(S[j-1]) -> signal render -> update j (pad read + sim)
+	// so a simulated state is drawn one iteration later and swapped two iterations later.
+	// Patched (gated to active matches via BattleUiManager::update):
+	//   prepare(S[j-1]) -> signal render -> wait(render done) + endRender + submit -> GX2WaitForVsync -> update j
+	// i.e. each state is drawn and swapped right after it is simulated, and the frame is paced right before the pad read.
+	// Enabled by default when earlySwap is active; override via CEMU_SMASH_LOOPTOP=0 (off), 1 (loop-top), 2 (reorder only).
+	static void ApplySmash4LoopTopPatch()
+	{
+		GX2::SetLoopTopPacing(MPTR_NULL);
+		int mode = GX2::EarlySwapEnabled() ? 1 : 0;
+		if (const char* env = std::getenv("CEMU_SMASH_LOOPTOP"); env && env[0])
+		{
+			if (env[0] == '0')
+				mode = 0;
+			else if (env[0] == '1')
+				mode = 1;
+			else if (env[0] == '2')
+				mode = 2;
+		}
+		if (mode == 0)
+			return;
+		const bool pacedHere = (mode == 1); // 2 = reorder only, keep the game's own (early swap) vsync pacing
+		if (CafeSystem::GetForegroundTitleId() != kSmash4UsaTitleId || CafeSystem::GetRPXHashUpdated() != kSmash4UsaV304RpxHash)
+			return;
+		constexpr uint32_t kSignalSite = 0x033fa7bcu;    // main loop: bl 0x03302e88 (signal render)
+		constexpr uint32_t kWaitEndRender = 0x033026e0u; // wait(render done) + endRender; the only main-side consumer of the render-done event
+		constexpr uint32_t kSubmitFrame = 0x03302840u;   // hands the ended frame to NU::CommandManager; always called right after kWaitEndRender
+		constexpr uint32_t kSignalRender = 0x03302e88u;
+		constexpr uint32_t kSceneMgrInstance = 0x03302104u;
+		constexpr uint32_t kMeleeSceneUpdateSlot = 0x100b1d74u; // BattleUiManager vtable slot -> BattleUiManager::update (runs only while a match is live, not during its loading screen)
+		constexpr uint32_t kMeleeSceneUpdate = 0x028fa184u;
+		auto blTo = [](uint32_t from, uint32_t to) { return 0x48000001u | ((to - from) & 0x03fffffcu); };
+		auto bTo = [](uint32_t from, uint32_t to) { return 0x48000000u | ((to - from) & 0x03fffffcu); };
+		if (memory_readU32(kSignalSite) != blTo(kSignalSite, kSignalRender) || memory_readU32(kWaitEndRender) != 0x7c0802a6u || memory_readU32(kWaitEndRender + 4) != 0x90010004u ||
+			memory_readU32(kSubmitFrame) != 0x3c601042u || memory_readU32(kSubmitFrame + 4) != 0x80633dccu ||
+			memory_readU32(kMeleeSceneUpdateSlot) != kMeleeSceneUpdate)
+		{
+			cemuLog_log(LogType::Force, "[Smash4LoopTop] signature mismatch; not applied");
+			return;
+		}
+		const uint32_t gx2Handle = RPLLoader_GetHandleByModuleName("gx2");
+		const uint32_t gx2WaitForVsync = gx2Handle != RPL_INVALID_HANDLE ? RPLLoader_FindModuleOrHLEExport(gx2Handle, false, "GX2WaitForVsync") : 0;
+		if (gx2Handle == RPL_INVALID_HANDLE || gx2WaitForVsync == 0)
+		{
+			cemuLog_log(LogType::Force, "[Smash4LoopTop] GX2WaitForVsync export not found; not applied");
+			return;
+		}
+		MEMPTR<void> caveMem = RPLLoader_AllocateCodeCaveMem(64, 512);
+		// the state words live in regular guest memory (the code cave is not part of rollback snapshots)
+		const MPTR state = coreinit_allocFromSysArea(16, 16);
+		if (!caveMem || state == MPTR_NULL)
+			return;
+		const uint32_t base = state;
+		const uint32_t done = base;      // 1 = the render was already waited for + endRender'ed early by the main loop
+		const uint32_t token = base + 4; // bumped right before the main loop requests a swap: lets that swap skip its vsync wait
+		const uint32_t inMelee = base + 8; // set whenever a MeleeScene frame update ran; the reorder is only used in a match
+		memory_writeU32(done, 0);
+		memory_writeU32(token, 0);
+		memory_writeU32(inMelee, 0);
+		uint32_t pc = caveMem.GetMPTR();
+		auto emit = [&pc](uint32_t insn) { memory_writeU32(pc, insn); pc += 4; };
+		// the cave can be >32MB away from the game code, so use absolute calls through ctr
+		auto emitLoadCtr = [&emit](uint32_t target) {
+			emit(0x3d800000u | (target >> 16));     // lis   r12, target@h
+			emit(0x618c0000u | (target & 0xffff));  // ori   r12, r12, target@l
+			emit(0x7d8903a6u);                      // mtctr r12
+		};
+		auto emitCall = [&](uint32_t target) { emitLoadCtr(target); emit(0x4e800421u); }; // bctrl
+		auto emitJump = [&](uint32_t target) { emitLoadCtr(target); emit(0x4e800420u); }; // bctr
+		const uint16_t ha = (uint16_t)((done + 0x8000) >> 16);
+		const uint16_t doneLo = (uint16_t)(done & 0xffff);
+		const uint16_t tokenLo = (uint16_t)(token & 0xffff);
+		const uint16_t meleeLo = (uint16_t)(inMelee & 0xffff);
+		// caveMelee: wraps the MeleeScene per-frame update (vtable slot) to note that a match is running
+		const uint32_t caveMelee = pc;
+		emit(0x3d600000u | ha);              // lis   r11, inMelee@ha
+		emit(0x39800001u);                   // li    r12, 1
+		emit(0x918b0000u | meleeLo);         // stw   r12, inMelee@l(r11)
+		emitJump(kMeleeSceneUpdate);
+		// caveEntry: new entry of waitEndRender. If the main loop already did it (and the submit) for the outstanding render, skip it
+		const uint32_t caveEntry = pc;
+		emit(0x3d600000u | ha);              // lis   r11, done@ha
+		emit(0x818b0000u | doneLo);          // lwz   r12, done@l(r11)
+		emit(0x2c0c0000u);                   // cmpwi r12, 0
+		emit(0x4c820020u);                   // bnelr
+		const uint32_t caveReal = pc;        // real: original waitEndRender
+		emit(0x7c0802a6u);                   // mflr  r0 (displaced instruction)
+		emitJump(kWaitEndRender + 4);
+		// caveSubmitEntry: new entry of submitFrame (follows every waitEndRender call). Skip + clear done the same way
+		const uint32_t caveSubmitEntry = pc;
+		emit(0x3d600000u | ha);              // lis   r11, done@ha
+		emit(0x818b0000u | doneLo);          // lwz   r12, done@l(r11)
+		emit(0x2c0c0000u);                   // cmpwi r12, 0
+		emit(0x41820010u);                   // beq   real (+4 instructions)
+		emit(0x39800000u);                   // li    r12, 0
+		emit(0x918b0000u | doneLo);          // stw   r12, done@l(r11)
+		emit(0x4e800020u);                   // blr
+		const uint32_t caveSubmitReal = pc;
+		emit(0x3c601042u);                   // lis   r3, 0x1042 (displaced instruction)
+		emitJump(kSubmitFrame + 4);
+		// caveSignal: replaces the main loop's signal-render call
+		const uint32_t caveSignal = pc;
+		// not in a match (no MeleeScene update since the last frame): behave like the original code
+		emit(0x3d600000u | ha);              // lis   r11, inMelee@ha
+		emit(0x818b0000u | meleeLo);         // lwz   r12, inMelee@l(r11)
+		emit(0x2c0c0000u);                   // cmpwi r12, 0
+		emit(0x40820014u);                   // bne   reorder (+5 instructions)
+		emitJump(kSignalRender);
+		emit(0x39800000u);                   // reorder: li r12, 0
+		emit(0x918b0000u | meleeLo);         // stw   r12, inMelee@l(r11)
+		emit(0x7c0802a6u);                   // mflr  r0
+		emit(0x90010004u);                   // stw   r0, 4(r1)
+		emit(0x9421fff0u);                   // stwu  r1, -16(r1)
+		emitCall(kSignalRender);             // signal render thread (r3 = SceneManager)
+		if (pacedHere)
+		{
+			emit(0x3d600000u | ha);          // lis   r11, token@ha
+			emit(0x818b0000u | tokenLo);     // lwz   r12, token@l(r11)
+			emit(0x398c0001u);               // addi  r12, r12, 1
+			emit(0x918b0000u | tokenLo);     // stw   r12, token@l(r11)
+		}
+		emitCall(kSceneMgrInstance);         // r3 = SceneManager
+		emitCall(caveReal);                  // wait for the draw, endRender
+		emit(0x38800000u);                   // li    r4, 0
+		emit(0x38a00000u);                   // li    r5, 0
+		emitCall(caveSubmitReal);            // hand it to CommandManager (-> swap)
+		emit(0x3d600000u | ha);              // lis   r11, done@ha
+		emit(0x39800001u);                   // li    r12, 1
+		emit(0x918b0000u | doneLo);          // stw   r12, done@l(r11)
+		if (pacedHere)
+			emitCall(gx2WaitForVsync);  // pace here, right before the pad read
+		emit(0x80010014u);                   // lwz   r0, 20(r1)
+		emit(0x7c0803a6u);                   // mtlr  r0
+		emit(0x38210010u);                   // addi  r1, r1, 16
+		emit(0x4e800020u);                   // blr
+		if ((int64_t)caveSignal - (int64_t)kSignalSite < -0x2000000 || (int64_t)caveEntry - (int64_t)kWaitEndRender < -0x2000000 || (int64_t)caveSubmitEntry - (int64_t)kSubmitFrame < -0x2000000)
+		{
+			cemuLog_log(LogType::Force, "[Smash4LoopTop] code cave out of branch range; not applied");
+			return;
+		}
+		memory_writeU32(kWaitEndRender, bTo(kWaitEndRender, caveEntry));
+		memory_writeU32(kSubmitFrame, bTo(kSubmitFrame, caveSubmitEntry));
+		memory_writeU32(kSignalSite, blTo(kSignalSite, caveSignal));
+		memory_writeU32(kMeleeSceneUpdateSlot, caveMelee);
+		if (pacedHere)
+			GX2::SetLoopTopPacing(token);
+		cemuLog_log(LogType::Force, "[Smash4LoopTop] applied (cave=0x{:08x}, state=0x{:08x}, mode={})", caveMem.GetMPTR(), base, pacedHere ? "loop-top pacing" : "reorder only");
+	}
+
 	void ApplyBootPatches()
 	{
+		ApplySmash4LoopTopPatch();
 		g_bootToCssApplied.store(false, std::memory_order_relaxed);
 		g_competitiveRulesApplied.store(false, std::memory_order_relaxed);
 

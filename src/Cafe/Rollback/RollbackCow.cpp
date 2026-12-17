@@ -65,7 +65,7 @@ namespace Rollback
 		constexpr size_t kBitWords = kTotalPages / 64; // 16384 uint64_t = 128 KiB
 		constexpr size_t kMaxParts = 9;                // caller + up to 8 helpers
 		constexpr size_t kMinParallelPages = 128;
-		constexpr size_t kFaultReservePages = 4096;
+		constexpr size_t kFaultReservePages = 32768; // 128 MiB per frame (virtual mmap, zero RSS until touched)
 
 		inline uint64_t NowNs() noexcept
 		{
@@ -490,6 +490,17 @@ namespace Rollback
 			std::vector<PageBackup> faultEntries;
 			std::array<WorkerBucket, kMaxParts> parts;
 			uint32_t activeParts = 0;
+
+			size_t PooledPageLimit() const noexcept
+			{
+#if defined(_WIN32)
+				// Entries beyond the reserve belong to this epoch's overflow blocks.
+				return kFaultReservePages;
+#else
+				// EnsureWritableRange can grow the pool and entry capacity for large reads.
+				return faultEntries.capacity();
+#endif
+			}
 
 #if defined(_WIN32)
 			static constexpr size_t kOverflowBlockPages = 128;
@@ -1193,6 +1204,7 @@ namespace Rollback
 		uint64_t nextSnapId = 1;
 		uint64_t ramXorHash = 0;
 		std::atomic<uint32_t> faultsSincePrev{0};
+		std::atomic<uint32_t> faultOverflowCount{0};
 		bool dirtySinceSnapshot = true;
 		CowCounters counters{};
 
@@ -1332,7 +1344,7 @@ namespace Rollback
 
 		void RecycleFaultBuffers(const EpochDelta& log)
 		{
-			const size_t pooledCount = std::min(log.faultEntries.size(), kFaultReservePages);
+			const size_t pooledCount = std::min(log.faultEntries.size(), log.PooledPageLimit());
 			for (size_t i = 0; i < pooledCount; ++i)
 				faultFree.push_back(log.faultEntries[i].data);
 		}
@@ -1449,7 +1461,7 @@ namespace Rollback
 					if (faultRecordedIn[p] != newest.id)
 					{
 						uint8_t* buf;
-						if (newest.faultEntries.size() < kFaultReservePages && !faultFree.empty())
+						if (newest.faultEntries.size() < newest.PooledPageLimit() && !faultFree.empty())
 						{
 							buf = faultFree.back();
 							faultFree.pop_back();
@@ -1463,6 +1475,7 @@ namespace Rollback
 							buf = nullptr;
 						if (!buf)
 						{
+							faultOverflowCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
 							UnlockFault();
 							return false;
@@ -1489,6 +1502,8 @@ namespace Rollback
 					heat[p] = heatAfterFault;
 					if (openUnshadowed.size() < openUnshadowed.capacity())
 						openUnshadowed.push_back(p);
+					else
+						faultOverflowCount.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
 			dirtySinceSnapshot = true;
@@ -1759,10 +1774,11 @@ namespace Rollback
 		t.hotPages.clear();
 		t.hotPages.reserve(4096);
 		t.openUnshadowed.clear();
-		t.openUnshadowed.reserve(16384);
+		t.openUnshadowed.reserve(kFaultReservePages);
 		t.coldScratch.clear();
 		t.coldScratch.reserve(4096);
 		t.ReserveFaultBuffers(kFaultReservePages);
+		t.faultOverflowCount.store(0, std::memory_order_relaxed);
 
 		size_t trackedPages = 0;
 		for (const auto& sp : t.spans)
@@ -1927,6 +1943,24 @@ namespace Rollback
 		const uintptr_t end = std::min<uintptr_t>(addr + size, base + 0x100000000ULL);
 		const uint32_t firstPg = static_cast<uint32_t>((addr - base) >> 12);
 		const uint32_t lastPg = static_cast<uint32_t>(((end - 1) - base) >> 12);
+		// EnsureWritableRange runs in normal host-thread context (e.g. FSReadFile), never inside a signal handler,
+		// so dynamically top up fault backup buffers if a single large read exceeds the pre-reserved pool.
+		const size_t needPages = static_cast<size_t>(lastPg - firstPg + 1) * t.pagesPerHostPage;
+		if (needPages > 64)
+		{
+			t.LockFault();
+			if (t.faultFree.size() < needPages)
+				t.ReserveFaultBuffers(needPages);
+			if (!t.logs.empty())
+			{
+				auto& fe = t.logs.back()->faultEntries;
+				if (fe.capacity() < fe.size() + needPages)
+					fe.reserve(fe.size() + needPages);
+			}
+			if (t.openUnshadowed.capacity() < t.openUnshadowed.size() + needPages)
+				t.openUnshadowed.reserve(t.openUnshadowed.size() + needPages);
+			t.UnlockFault();
+		}
 		for (uint32_t pg = firstPg; pg <= lastPg; ++pg)
 		{
 			if (!t.IsOpen(pg) && t.IsTracked(pg))
@@ -2084,6 +2118,12 @@ namespace Rollback
 			t.counters.bytesLogged += un * kPageSize;
 		}
 		prof.unshadowedHashMs = static_cast<double>(NowNs() - tUnsh0) / 1e6;
+		if (const uint32_t overflows = t.faultOverflowCount.exchange(0, std::memory_order_relaxed); overflows > 0)
+		{
+			cemuLog_log(LogType::Force, "[RollbackCow] WARNING: {} cold page fault(s) exceeded reserve buffer ({} pages); recomputing full RAM hash",
+				overflows, kFaultReservePages);
+			t.ramXorHash = HashResidentRam();
+		}
 
 		if (t.heatmapEnabled && !t.logs.empty())
 		{

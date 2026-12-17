@@ -10,6 +10,12 @@ namespace GX2
 	void GX2WaitForFlip();
 	bool GX2DrawDone();
 
+	bool EarlySwapEnabled();
+	void SetLoopTopPacing(MPTR swapTokenAddr);
+	bool LoopTopPacingEnabled();
+	bool ConsumeLoopTopSwap();
+	void GX2WaitForVsyncAfterSwap();
+
 	enum class GX2CallbackEventType
 	{
 		TIMESTAMP_TOP = 0,

@@ -1,6 +1,7 @@
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/OS/libs/gx2/GX2_Event.h"
 #include "Cafe/CafeSystem.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/ActiveSettings.h"
@@ -1289,8 +1290,12 @@ namespace BrawlOnline
 		const int optLevel = RollbackGameOpt::GetActiveOptLevel();
 		const int bootCss = RollbackGameOpt::IsBootToCssApplied() ? 1 : 0;
 		const int compRules = RollbackGameOpt::IsCompetitiveRulesApplied() ? 1 : 0;
-		const std::string material = fmt::format("cemu-wiiu-v1:{:016x}:{:08x}:{:08x}:opt={}:css={}:rules={}",
+		std::string material = fmt::format("cemu-wiiu-v1:{:016x}:{:08x}:{:08x}:opt={}:css={}:rules={}",
 			titleId, baseRpx, updRpx, optLevel, bootCss, compRules);
+		if (GX2::EarlySwapEnabled())
+			material += ":earlyswap=1"; // changes guest frame timing; only appended when on so other hashes stay unchanged
+		if (GX2::LoopTopPacingEnabled())
+			material += ":looptop=1";
 		unsigned char digest[SHA256_DIGEST_LENGTH]{};
 		SHA256(reinterpret_cast<const unsigned char*>(material.data()), material.size(), digest);
 		std::string hex;
