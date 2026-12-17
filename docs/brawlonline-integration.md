@@ -71,7 +71,7 @@ Cemu_release \
 | `--mm-port <port>` | `CEMU_MM_PORT` | Override `43113` |
 | `--use-dev-server` | — | Point `mm` to `127.0.0.1:43113` |
 | `--input-delay <0..9>` | `CEMU_NET_DELAY` | Override local GekkoNet input delay |
-| `--resim-opt <0\|1\|2>` | `CEMU_ROLLBACK_GAME_OPT` | **`1` (recommended default)** = 0-byte pixel-exact render skips (21 verified hooks on Smash 4 v1.1.7 + stall-safe `SKIP_DSP`, capturing most of Level 2's speedup without visual drift); `0` = off (full-RAM GekkoNet checksums); `2` = optional aggressive `ResimHide` (also skips `EffectManager` / `CameraManager` during resim, causing minor transient particle/camera visual drift for a small extra gain) |
+| `--resim-opt <0\|1\|2>` | `CEMU_ROLLBACK_GAME_OPT` | **`1` (recommended default)** enables 16 render skip hooks and stall-safe `SKIP_DSP` on Smash 4 USA v1.1.7. Scene rendering and flushing still run during replay to maintain draw queues. `0` disables the optimization and uses full-RAM GekkoNet checksums. `2` also skips effects and camera updates during replay, which can cause transient visual differences. |
 | `--rollback-netplay` | `CEMU_ROLLBACK=1` | Arm deterministic rollback + Poyo JIT + single-core scheduler |
 | `--boot-to-css` | `CEMU_SMASH4_BOOT_CSS=1` | Gecko-style RPX boot patch for Smash 4 USA v1.1.7 (`c80dd694`) skipping intro movie, title screen, and main menus straight to 4-player Smash CSS (auto-enables `--competitive-rules` unless `--competitive-rules=false`) |
 | `--competitive-rules` | `CEMU_SMASH4_COMPETITIVE_RULES=1` | Default Smash 4 USA v1.1.7 match rules to standard competitive singles (`2 Stock`, `6:00` time limit, Items `None`/all `Off`, Pause `Off`, Team Attack `On`, Custom Fighters `Off`, Launch Rate `1.0x`, Damage Display `On`, SD Penalty `-1`) |
@@ -89,7 +89,9 @@ When `--mods-room`, `--machine-session`, or `--rollback-netplay` is passed, Cemu
   - `titleId`, `rpxHashBase`, `rpxHashUpdated`
   - `optLevel` (`--resim-opt`)
   - `reserved` patch bitmask (`bit 0 = boot-to-css`, `bit 1 = competitive-rules`)
-  - `S0` pre-sync state before advancing past the barrier
+  - `S0` RAM and guest-thread hashes before syncing GekkoNet
+
+All peers must reach the start boundary with matching game state. A mismatch aborts startup and reports the local and remote hashes. The handshake, GekkoNet sync, and first input share a 30-second deadline. GameCube sessions wait for confirmed frame-0 input before advancing. Peer loss during startup fails the attempt, and leaving or quitting cancels it. To retry a direct session, request `netplay_start` again on each peer after cleanup. If their game states have diverged, restart from the same boot state before retrying.
 
 `build.hash` (reported in harness `status` and sent to `mm`) is computed deterministically as:
 ```text
@@ -100,7 +102,7 @@ SHA256("cemu-wiiu-v1:{titleId:016x}:{baseRpx:08x}:{updRpx:08x}:opt={opt}:css={cs
 
 For a consistent experience across all players (and matching `build.hash` / `'H'` v2 handshakes), every player **must** supply all three Smash 4 Wii U components for the same region:
 1. **Base game** — USA `00050000-10144F00` (base RPX `df40dcd0`)
-2. **Latest update (v304 / v1.1.7)** — USA `0005000E-10144F00` (updated RPX `c80dd694`), required for balance patches, DLC fighter/stage compatibility, verified `RollbackGameOpt` hooks (`--resim-opt 1` recommended, 21 pixel-exact hooks), and `--boot-to-css` / `--competitive-rules`
+2. **Latest update (v304 / v1.1.7)** — USA `0005000E-10144F00` (updated RPX `c80dd694`), required for balance patches, DLC fighter/stage compatibility, the `RollbackGameOpt` hooks (`--resim-opt 1` recommended), and `--boot-to-css` / `--competitive-rules`
 3. **DLC package** — USA `0005000C-10144F00`, required so DLC fighters, stages, and CSS layouts match identically across peers
 
 The launcher should also provision a consistent **canonical save** inside `-m <mlc01>` (100% fighters/stages unlocked, one-time DLC unlock popups already dismissed) so all peers boot into identical menus and CSS states. Cemu natively mounts NUS update/DLC directories without decryption once placed in `<GamePaths>` or installed under `mlc01/usr/title/`.
@@ -154,6 +156,9 @@ gamescope --backend headless -W 1280 -H 720 -- \
 | Core rollback determinism (Smash 4, Pokkén, TTT2) | Verified (Linux x86_64) | 0 desyncs / 100% bit-exact across 7,200+ frames & 700+ chained rollbacks |
 | Smash 4 v1.1.7 + DLC fast-boot & competitive rules | Verified (Linux x86_64) | 2-instance loopback netplay (`503/503` frames, `0` desyncs), all rules visually verified |
 | `<User>/Online/` handoff & `--harness-port` | Verified (Linux x86_64) | File handoff + loopback 2P sessions verified |
-| Windows x64 & macOS (x64 / ARM64) builds | Ported, needs CI | Compile & cross-OS (`Linux ↔ Windows ↔ macOS`) determinism check pending |
-| Live `mm.brawlonline.net` WAN & 3–4P sessions | Ready to test | Needs two-network NAT hole-punching + full human set playtest (Results → Rematch) |
+| Smash 4 USA v1.1.7 two-peer loopback | Verified locally (Windows x64) | `clang-cl` Release build (source tree at `d827a263`) passed all 13 [loopback cases](../tests/windows_loopback/README.md) (9 startup, 4 gameplay) and the guest-memory CTest. Full-checksum runs reported `0` desyncs at 0 ms and 40 ms of simulated latency. |
+| macOS (x64 / ARM64) builds | Pending | Build & smoke test on both architectures |
+| Cross-OS rollback determinism | Pending | Determinism checks across `Linux ↔ Windows ↔ macOS` |
+| Live `mm.brawlonline.net` WAN matchmaking | Pending | Live matchmaking + two-network NAT hole-punching |
+| 3–4P sessions | Pending | Full human set playtest (Results → Rematch) |
 | Cold Vulkan shader cache policy | Pending launcher decision | Recommend async pipeline compilation or shipping a pre-warmed Smash 4 pipeline cache |

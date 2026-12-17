@@ -68,14 +68,10 @@ namespace Rollback
 		bool IsGCMode() const { return m_gcMode; }
 		int LocalPlayer() const { return m_localPlayer; }
 		int NumPlayers() const { return m_numPlayers; }
-		int InputDelay() const { return m_inputDelay; }
 		int MaxRollback() const { return m_maxRollback; }
 		uint64_t StartBootFrame() const { return m_startBootFrame; }
 		uint64_t SessionFrames() const { return m_sessionFrames; }
 		uint64_t SessionRtc() const { return m_rtc; }
-		int32_t CurrentGekkoFrame() const;
-		int32_t ConfirmedGekkoFrame() const;
-		std::string LastError() const;
 		std::string ProbeState() const;
 
 		// Live updates from BrawlOnlineBridge (any thread)
@@ -90,8 +86,11 @@ namespace Rollback
 		std::optional<std::string> ConfigureDirectJoin(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
 		                                               int slot, int delay, bool gcMode, uint64_t startBootFrame = 0);
 		std::optional<std::string> RequestDirectStart();
-		bool ShouldAutoStartAtBoundary(uint64_t bootSwapCount) const;
+		bool BeginSessionAtBoundary(uint64_t bootSwapCount);
 		void StopSession();
+		// Called at a frame boundary after the scheduler has discarded pending GekkoNet ops.
+		void EndSession();
+		bool FailSession(std::string error);
 
 		// Starts the GekkoNet session and runs S0 + content-hash handshake across all peers.
 		bool StartSession(uint64_t localRamHash, uint64_t localThrHash, uint64_t timeoutMs = 30000);
@@ -114,10 +113,7 @@ namespace Rollback
 		void PaceAndSampleSubframe(uint64_t nextInputFrame, const std::function<PadInput(double phase)>& sampleLocal);
 
 		// Telemetry snapshots for BrawlOnline mods-room.json, --harness-port, and ImGui HUD.
-		picojson::object BuildSessionJson() const;
 		picojson::object BuildNetplayStatusJson() const;
-		BrawlOnline::HudSnapshot BuildHudSnapshot() const;
-		void PushTelemetryToBridge() const;
 
 		const NetStats& Stats() const { return m_stats; }
 		void LogSummary() const;
@@ -156,6 +152,7 @@ namespace Rollback
 			bool connected = false;
 			bool helloReceived = false;
 			bool helloAcked = false;
+			double rttMs = -1.0;
 			std::string name;
 			std::string code;
 		};
@@ -166,7 +163,10 @@ namespace Rollback
 			std::vector<uint8_t> bytes;
 		};
 
-		bool EnsureSocketBound();
+		bool EnsureSocketBoundLocked();
+		void CloseSocketLocked();
+		std::optional<std::string> ConfigureDirect(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
+		                                           int slot, int delay, bool gcMode, uint64_t startBootFrame);
 		void RunMmEndpointProbe(const std::string& mmHost, uint16_t mmPort, const std::string& token);
 		int MatchPeerSlotByAddr(uint32_t ipv4Net, uint16_t portHost) const;
 		int FindPeerSlotByGekkoHandle(int handle) const;
@@ -190,6 +190,12 @@ namespace Rollback
 		void IoThreadMain();
 		void StartIoThread();
 		void StopIoThread();
+		bool CheckStartup(const char* timeoutError);
+		bool MarkRunning();
+		void CacheGekkoTelemetry();
+		picojson::object BuildSessionJsonLocked() const;
+		BrawlOnline::HudSnapshot BuildHudSnapshotLocked() const;
+		void PushTelemetryToBridge() const;
 
 		// GekkoNetAdapter static trampoline hooks
 		static void AdapterSend(::GekkoNetAddress* addr, const char* data, int length);
@@ -198,11 +204,10 @@ namespace Rollback
 
 		std::atomic<bool> m_configured{ false };
 		std::atomic<bool> m_connected{ false };
-		std::atomic<bool> m_directStartRequested{ true };
 		std::atomic<bool> m_stopRequested{ false };
 		bool m_roomMode = false;
 		bool m_subframeEnabled = true;
-		bool m_gcMode = false;
+		std::atomic<bool> m_gcMode{false};
 		uint32_t m_gcLocalPort = 0;
 		uint64_t m_lastHwSuggestNs = 0;
 		int32_t m_hwCrossFrame = -1;
@@ -230,10 +235,21 @@ namespace Rollback
 		std::string m_localPublicHost;
 		std::string m_localLanHost;
 		bool m_roomReadyForStart = false;
+		bool m_startRequested = false;
+		bool m_sessionInProgress = false;
+		// The scheduler publishes these snapshots for the harness and room bridge.
+		NetStats m_publishedStats{};
+		int32_t m_publishedFrame = 0;
+		int32_t m_publishedConfirmedFrame = -1;
+		float m_publishedFramesAhead = 0.0f;
 
 		GekkoSession* m_gekko = nullptr;
 		int m_localHandle = -1;
+		int m_appliedInputDelay = 0;
+		int32_t m_lastLocalSubmitFrame = -1;
 		bool m_sessionStarted = false;
+		bool m_startupPeerDisconnected = false;
+		uint64_t m_startupDeadlineNs = 0;
 
 		// Subframe suggestion sender state (mirrors BrawlOnline InputSuggest.cpp)
 		WireInput m_lastSentLocal{};

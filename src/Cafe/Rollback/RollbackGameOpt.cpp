@@ -57,11 +57,8 @@ namespace RollbackGameOpt
 		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (including the 4 verified
 		// pixel-exact sub-calls split out of BattleApp::updateGraphicsAndEffects).
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level1[] = {
-			{ 0x03333a48u, false, "core0_scene_render" },
-			{ 0x03333060u, false, "RenderManager::renderMainCore1" },
-			{ 0x03302748u, false, "SceneManager::prepareRender1" },
-			{ 0x033027b4u, false, "SceneManager::prepareRender2" },
-			{ 0x0333100cu, false, "endRenderWait_gx2Flush" },
+			// The scene render and flush functions also maintain draw command
+			// queues across scene transitions. Run them during resimulation.
 			{ 0x037173ecu, false, "NU::CommandDrawModel::execute" },
 			{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute" },
 			{ 0x036decc4u, false, "NU3G::drawSubmitA" },

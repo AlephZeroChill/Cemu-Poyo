@@ -53,6 +53,24 @@ uint32 _quickStochasticHash(void* texData, uint32 memRange, bool is16ByteFormat)
 	return (uint32)hashVal ^ (uint32)(hashVal >> 32);
 }
 
+#if BOOST_OS_WINDOWS && defined(ARCH_X86_64)
+ATTRIBUTE_AVX2
+static uint32 HashLargeTextureAVX2(const uint32* textureData, uint32 memoryRange)
+{
+	const auto* scan = reinterpret_cast<const __m256i*>(textureData);
+	__m256i hash = _mm256_setzero_si256();
+	for (uint32 samples = memoryRange / 288; samples; --samples, scan += 288 / sizeof(__m256i))
+		hash = _mm256_xor_si256(hash, _mm256_load_si256(scan));
+
+	uint32 lanes[8];
+	std::memcpy(lanes, &hash, sizeof(lanes));
+	uint32 result = 0;
+	for (uint32 lane : lanes)
+		result += lane;
+	return result;
+}
+#endif
+
 uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
 {
 	if( hostTexture->texDataPtrHigh == hostTexture->texDataPtrLow )
@@ -165,28 +183,11 @@ uint32 LatteTexture_CalculateTextureDataHash(LatteTexture* hostTexture)
 		bool isCompressedFormat = hostTexture->IsCompressedFormat();
 		if( isCompressedFormat == false )
 		{
-#if BOOST_OS_WINDOWS
+#if BOOST_OS_WINDOWS && defined(ARCH_X86_64)
 			if (g_CPUFeatures.x86.avx2)
-			{
-				__m256i h256 = { 0 };
-				__m256i* readPtr = (__m256i*)texDataU32;
-				memRange /= (288);
-				while (memRange--)
-				{
-					__m256i temp = _mm256_load_si256(readPtr);
-					readPtr += (288 / 32);
-					h256 = _mm256_xor_si256(h256, temp);
-				}
-#ifdef __clang__
-				hashVal = h256[0] + h256[1] + h256[2] + h256[3] + h256[4] + h256[5] + h256[6] + h256[7];
-#else
-				hashVal = h256.m256i_u32[0] + h256.m256i_u32[1] + h256.m256i_u32[2] + h256.m256i_u32[3] + h256.m256i_u32[4] + h256.m256i_u32[5] + h256.m256i_u32[6] + h256.m256i_u32[7];
-#endif
-			}
-#else
-			if( false ) {}
-#endif
+				hashVal = HashLargeTextureAVX2(texDataU32, memRange);
 			else
+#endif
 			{
 				memRange /= (32 * sizeof(uint64));
 				uint64 h64 = 0;

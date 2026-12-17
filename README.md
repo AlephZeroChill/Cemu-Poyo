@@ -1,7 +1,7 @@
 # Cemu-Poyo
 
 > [!WARNING]
-> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Only **Linux x86_64** has been tested so far (Windows x64 and macOS x64/ARM64 ports are untested on real hardware, and live WAN netplay has not yet been battle-tested). Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
+> **Extremely Experimental Prototype:** Cemu-Poyo is an early, rapidly moving research fork. Expect rough edges, breaking CLI/protocol changes, unverified edge cases, and potential desyncs or crashes. Early testing covers **Linux x86_64** and **Windows x64 two-peer loopback**. macOS (x64 / ARM64), cross-OS determinism, live WAN matchmaking, and 3–4 player sessions still need testing. Please do **not** report Cemu-Poyo issues to the upstream Cemu project.
 
 **Cemu-Poyo** is an experimental fork of [Cemu](https://github.com/cemu-project/Cemu) exploring low-latency **whole-machine rollback netplay** and **BrawlOnline.net** integration, powered by the brand-new **Poyo** PowerPC JIT.
 
@@ -18,7 +18,7 @@
 - **BrawlOnline.net & GekkoNet Integration:**
   - 2–4 player **GekkoNet** rollback networking (`dependencies/gekkonet/GekkoLib`) with subframe input suggestions.
 
-**Early testing has only been performed on Linux x86_64**. Cross-platform rollback, fiber, and networking ports for Windows x64 and macOS (x64 / ARM64) are implemented but uncompiled/untested on real hardware. It should work, though, it just needs testing!
+A Windows x64 `clang-cl` Release build passed all 13 [two-peer loopback cases](tests/windows_loopback/README.md) for Smash 4 USA v1.1.7 and the guest-memory CTest. The full-checksum runs reported **0 desyncs** at 0 ms and 40 ms of simulated latency.
 
 ---
 
@@ -81,7 +81,7 @@
 | `--machine-session <json>` | — | Start a direct 2–4P GekkoNet P2P rollback session |
 | `--mods-room <json>` | — | Host or join a BrawlOnline.net matchmaking room (`--user-dir` / `--online-dir` for launcher handoff) |
 | `--input-delay <0..9>` | `2` | Local input delay in frames |
-| `--resim-opt <0\|1\|2>` | `1` *(recommended)* | Game-specific resim optimization: **`1` (preferred default)** = 0-byte pixel-exact render skips (21 verified hooks on Smash 4 v1.1.7 + stall-safe `SKIP_DSP`, capturing most of Level 2's speedup with exact visuals); `0` = off (full-RAM GekkoNet checksums); `2` = optional aggressive skip (`BattleApp::updateGraphicsAndEffects`, adds minor extra speed at the cost of transient particle/camera visual drift during rollbacks) |
+| `--resim-opt <0\|1\|2>` | `1` *(recommended)* | `1` enables 16 render skip hooks and stall-safe `SKIP_DSP` on Smash 4 USA v1.1.7. Scene rendering and flushing still run during replay to maintain draw queues. `0` disables the optimization and uses full-RAM GekkoNet checksums. `2` also skips `BattleApp::updateGraphicsAndEffects`, which can cause transient particle and camera differences. |
 | `--boot-to-css` | off | Smash 4 USA v1.1.7 (`c80dd694`): skip intro movie & menus straight to CSS (also enables `--competitive-rules`) |
 | `--competitive-rules` | follows `--boot-to-css` | Smash 4 USA v1.1.7: default to competitive singles (`2 Stock`, `6:00`, Items `None`/all `Off`, Pause `Off`, Team Attack `On`, Custom Fighters `Off`, `1.0x`, Damage Display `On`; pass `--competitive-rules=false` to keep vanilla rules) |
 | `--harness-port <port>` | off | Enable v1 JSON-over-TCP automation harness on `127.0.0.1:<port>` |
@@ -122,22 +122,26 @@ cmake --build build --target CemuBin -j"$(nproc)"
 
 Produces `bin/Cemu_release`.
 
-#### Windows (MSVC / Visual Studio 2022 + Ninja)
+#### Windows (Clang + Visual Studio Build Tools + Ninja)
 
-Run from an **x64 Native Tools Command Prompt for VS 2022**:
+Run PowerShell from a Visual Studio x64 Native Tools Command Prompt with `clang-cl`, CMake, Ninja, and `pkgconf` on `PATH`. Use the Visual Studio toolset that built your vcpkg packages. If you are switching compilers, use a fresh build directory.
 
 ```powershell
-cmake -S . -B build -G Ninja `
+cmake -S . -B build/windows-clang-cl -G Ninja `
+  -DCMAKE_C_COMPILER=clang-cl `
+  -DCMAKE_CXX_COMPILER=clang-cl `
+  "-DCMAKE_LINKER=$((Get-Command link.exe).Source)" `
+  "-DCMAKE_AR=$((Get-Command lib.exe).Source)" `
   -DCMAKE_BUILD_TYPE=Release `
   -DENABLE_VCPKG=ON `
   -DENABLE_VULKAN=ON `
   -DENABLE_LIBUSB=ON `
   -DALLOW_PORTABLE=ON
 
-cmake --build build --target CemuBin
+cmake --build build/windows-clang-cl --target CemuBin
 ```
 
-Produces `bin/Cemu_release.exe` (uses the `x64-windows-static` vcpkg triplet automatically).
+This uses Clang for compilation and Microsoft's linker for the static vcpkg packages, including libraries built with `/GL`. If `pkgconf.exe` is installed outside `PATH`, pass its full path as `-DPKG_CONFIG_EXECUTABLE`. The build produces `bin/Cemu_release.exe`.
 
 #### macOS (Apple Clang + Ninja)
 
