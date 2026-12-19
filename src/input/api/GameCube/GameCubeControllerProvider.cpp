@@ -5,6 +5,9 @@
 
 #include <chrono>
 #include <cstring>
+#ifdef _WIN32
+#include <winsock2.h>
+#endif
 #include <libusb.h>
 
 static_assert(sizeof(libusb_hotplug_callback_handle) == sizeof(int));
