@@ -278,25 +278,6 @@ jobs:
       with:
         cmake-version: '3.29.0'
 
-    - name: Install clang-cl
-      shell: pwsh
-      env:
-        LLVM_VERSION: '23.1.7'
-        LLVM_SHA256: '525654af41500b4ead89a02f1657d23fc1351ffb3950a936155fd19bf77c5322'
-      run: |
-        $package = "clang+llvm-$env:LLVM_VERSION-x86_64-pc-windows-msvc"
-        $archive = Join-Path $env:RUNNER_TEMP "$package.tar.zst"
-        curl.exe --fail --location --retry 3 --output $archive "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$package.tar.zst"
-        if ($LASTEXITCODE -ne 0) { throw 'LLVM download failed' }
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $env:LLVM_SHA256) {
-          throw 'LLVM archive checksum mismatch'
-        }
-        zstd.exe --decompress --long=31 --stdout $archive |
-          tar.exe -xf - -C $env:RUNNER_TEMP "$package/bin/clang-cl.exe" "$package/lib/clang"
-        if ($LASTEXITCODE -ne 0) { throw 'LLVM extraction failed' }
-        Remove-Item -LiteralPath $archive
-        "CEMU_CLANG_CL=$env:RUNNER_TEMP\$package\bin\clang-cl.exe" >> $env:GITHUB_ENV
-
     - name: "Bootstrap vcpkg"
       run: |
         bash ./dependencies/vcpkg/bootstrap-vcpkg.sh
