@@ -18,6 +18,9 @@ poyo_library(poyo_runtime SOURCES
   precompile.cpp
   gqr.cpp
 DEPS Threads::Threads poyo_frontend poyo_backend_common poyo_ir poyo_interp poyo_isa poyo_mem poyo_base ${POYO_RUNTIME_BACKEND})
+if(WIN32)
+  target_compile_definitions(poyo_runtime PRIVATE NOMINMAX)
+endif()
 if(POYO_RUNTIME_BACKEND)
   target_compile_definitions(poyo_runtime PRIVATE POYO_RT_HAVE_BACKEND=1)
   message(STATUS "Poyo runtime: native backend ${POYO_RUNTIME_BACKEND}")

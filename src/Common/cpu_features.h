@@ -1,4 +1,4 @@
-#ifdef __GNUC__
+#if defined(__GNUC__) || defined(__clang__)
 #define ATTRIBUTE_AVX2 __attribute__((target("avx2")))
 #define ATTRIBUTE_SSE41 __attribute__((target("sse4.1")))
 #define ATTRIBUTE_AESNI __attribute__((target("aes")))

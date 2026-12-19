@@ -63,7 +63,12 @@
         "zip"
       ]
     },
-    "libusb"
+    "libusb",
+    {
+      "name": "pkgconf",
+      "host": true,
+      "platform": "windows"
+    }
   ],
   "overrides": [
     {

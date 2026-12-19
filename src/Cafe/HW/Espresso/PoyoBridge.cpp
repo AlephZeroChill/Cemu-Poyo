@@ -744,7 +744,11 @@ namespace PoyoBridge
 		if (!g_memory)
 		{
 			std::string err;
-			g_memory = poyo::GuestMemory::Create(&err);
+			poyo::GuestMemory::Options options;
+#if BOOST_OS_WINDOWS
+			options.reserveGuestWindowForEmbedder = true;
+#endif
+			g_memory = poyo::GuestMemory::Create(options, &err);
 			if (!g_memory)
 			{
 				cemuLog_log(LogType::Force, "[Poyo] GuestMemory::Create failed: {}", err);

@@ -84,6 +84,16 @@ if(MSVC)
 		target_link_options(CemuBin PRIVATE
 			"$<$<CONFIG:Release>:/PDBSTRIPPED:$<TARGET_FILE_DIR:CemuBin>/$<TARGET_FILE_BASE_NAME:CemuBin>.pdb>"
 		)
+	elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		# CMake invokes link.exe directly, so explicitly link Clang's compiler-rt builtins (e.g. 128-bit helpers).
+		execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+			RESULT_VARIABLE clang_runtime_result
+			OUTPUT_VARIABLE clang_runtime_library
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+		if(NOT clang_runtime_result EQUAL 0 OR NOT EXISTS "${clang_runtime_library}")
+			message(FATAL_ERROR "Could not locate the clang-cl compiler-rt builtins library")
+		endif()
+		target_link_libraries(CemuBin PRIVATE "${clang_runtime_library}")
 	endif()
 endif()
 
