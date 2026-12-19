@@ -122,22 +122,26 @@ cmake --build build --target CemuBin -j"$(nproc)"
 
 Produces `bin/Cemu_release`.
 
-#### Windows (MSVC / Visual Studio 2022 + Ninja)
+#### Windows (Clang + Visual Studio Build Tools + Ninja)
 
-Run from an **x64 Native Tools Command Prompt for VS 2022**:
+Run PowerShell from a Visual Studio x64 Native Tools Command Prompt with `clang-cl`, CMake, Ninja, and `pkgconf` on `PATH` (vcpkg also provides `pkgconf.exe` automatically). `dependencies/poyo` requires Clang, so MSVC `cl.exe` is unsupported. Use the Visual Studio toolset that built your vcpkg packages. If you are switching compilers, use a fresh build directory.
 
 ```powershell
-cmake -S . -B build -G Ninja `
+cmake -S . -B build/windows-clang-cl -G Ninja `
+  -DCMAKE_C_COMPILER=clang-cl `
+  -DCMAKE_CXX_COMPILER=clang-cl `
+  "-DCMAKE_LINKER=$((Get-Command link.exe).Source)" `
+  "-DCMAKE_AR=$((Get-Command lib.exe).Source)" `
   -DCMAKE_BUILD_TYPE=Release `
   -DENABLE_VCPKG=ON `
   -DENABLE_VULKAN=ON `
   -DENABLE_LIBUSB=ON `
   -DALLOW_PORTABLE=ON
 
-cmake --build build --target CemuBin
+cmake --build build/windows-clang-cl --target CemuBin
 ```
 
-Produces `bin/Cemu_release.exe` (uses the `x64-windows-static` vcpkg triplet automatically).
+This uses Clang for compilation and Microsoft's linker for the static vcpkg packages, including libraries built with `/GL`. If `pkgconf.exe` is outside the default vcpkg host path and not on `PATH`, pass its full path as `-DPKG_CONFIG_EXECUTABLE`. Produces `bin/Cemu_release.exe` (uses the `x64-windows-static` vcpkg triplet automatically).
 
 #### macOS (Apple Clang + Ninja)
 

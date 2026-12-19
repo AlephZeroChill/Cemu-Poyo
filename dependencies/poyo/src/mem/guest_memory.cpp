@@ -103,6 +103,14 @@ bool GuestMemory::Build(const Options& options, std::string* error) noexcept {
     if (!r.Private(At(layout::kDirtyOffset), layout::kDirtySize, vm::Access::ReadWrite, error)) return false;
     if (!r.Private(At(layout::kPolicyOffset), layout::kPolicySize, vm::Access::ReadWrite, error)) return false;
 
+#if defined(_WIN32)
+    // Replace the guest placeholder once with a lazy private reservation so the embedder can commit/decommit
+    // guest ranges at host page granularity.
+    if (options.reserveGuestWindowForEmbedder &&
+        !r.Private(At(0), layout::kWindowSize, vm::Access::ReadWrite, error, /*lazy=*/true))
+        return false;
+#endif
+
     // Guest 4 GiB space stays PROT_NONE until the embedder calls MapRegion(). Every page starts kPolicySlow.
     mappedPages_.assign(static_cast<size_t>(layout::kPolicySize), 0);
     std::memset(PolicyMap(), layout::kPolicySlow, layout::kPolicySize);
