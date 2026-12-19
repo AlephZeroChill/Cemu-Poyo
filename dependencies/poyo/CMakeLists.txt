@@ -24,13 +24,18 @@ if(POYO_BUILD_TESTS)
   enable_testing()
 endif()
 
-# Host architecture, for the backend selection.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+# Host architecture, for the backend selection (respect CMAKE_OSX_ARCHITECTURES when cross-compiling on macOS).
+if(CMAKE_OSX_ARCHITECTURES)
+  set(POYO_TARGET_PROCESSOR "${CMAKE_OSX_ARCHITECTURES}")
+else()
+  set(POYO_TARGET_PROCESSOR "${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+if(POYO_TARGET_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set(POYO_HOST_X64 ON)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+elseif(POYO_TARGET_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   set(POYO_HOST_A64 ON)
 else()
-  message(FATAL_ERROR "Poyo: unsupported host processor ${CMAKE_SYSTEM_PROCESSOR}")
+  message(FATAL_ERROR "Poyo: unsupported target processor ${POYO_TARGET_PROCESSOR}")
 endif()
 
 add_subdirectory(src/base)

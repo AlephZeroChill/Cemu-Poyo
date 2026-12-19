@@ -28,12 +28,47 @@
 #endif
 
 #if defined(__linux__)
+#include <cerrno>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifndef PAGEMAP_SCAN
+// Linux 6.7+ UAPI definitions so builds against older kernel headers (e.g. Ubuntu 22.04) still support PAGEMAP_SCAN at runtime.
+#ifndef PROCFS_IOCTL_MAGIC
+#define PROCFS_IOCTL_MAGIC 'f'
+#endif
+#ifndef PAGE_IS_PRESENT
+#define PAGE_IS_PRESENT (1 << 3)
+#endif
+#ifndef PAGE_IS_SWAPPED
+#define PAGE_IS_SWAPPED (1 << 4)
+#endif
+struct page_region
+{
+	uint64_t start;
+	uint64_t end;
+	uint64_t categories;
+};
+struct pm_scan_arg
+{
+	uint64_t size;
+	uint64_t flags;
+	uint64_t start;
+	uint64_t end;
+	uint64_t walk_end;
+	uint64_t vec;
+	uint64_t vec_len;
+	uint64_t max_pages;
+	uint64_t category_inverted;
+	uint64_t category_mask;
+	uint64_t category_anyof_mask;
+	uint64_t return_mask;
+};
+#define PAGEMAP_SCAN _IOWR(PROCFS_IOCTL_MAGIC, 16, struct pm_scan_arg)
+#endif
 #elif defined(__APPLE__)
 #include <signal.h>
 #include <sys/mman.h>
@@ -2472,11 +2507,13 @@ namespace Rollback
 		if (t.pagemapFd < 0)
 			return 0;
 		std::vector<page_region> regions(8192);
+		std::vector<uint64_t> pagemapBuf;
+		bool usePagemapScan = true;
 		for (const auto& sp : t.spans)
 		{
 			uint64_t cur = baseAddr + sp.base;
 			const uint64_t end = cur + sp.size;
-			while (cur < end)
+			while (usePagemapScan && cur < end)
 			{
 				pm_scan_arg arg{};
 				arg.size = sizeof(arg);
@@ -2492,9 +2529,16 @@ namespace Rollback
 				arg.category_mask = PAGE_IS_PRESENT;
 				arg.return_mask = PAGE_IS_PRESENT;
 #endif
-				long n = ::ioctl(t.pagemapFd, PAGEMAP_SCAN, &arg);
+				long n;
+				do
+				{
+					n = ::ioctl(t.pagemapFd, PAGEMAP_SCAN, &arg);
+				} while (n < 0 && errno == EINTR);
 				if (n < 0)
+				{
+					usePagemapScan = false;
 					break;
+				}
 				// Note: Linux PAGEMAP_SCAN can report walk_end < regions[n-1].end on a partial
 				// trailing PMD boundary; advance cur by max(walk_end, regions[n-1].end) and clamp
 				// each region to [cur, end) so no page is ever hashed twice (which cancels in XOR!).
@@ -2515,6 +2559,65 @@ namespace Rollback
 				if (nextCur <= cur)
 					break;
 				cur = nextCur;
+			}
+			if (!usePagemapScan && cur < end)
+			{
+				// Fallback for kernels older than Linux 6.7 without PAGEMAP_SCAN.
+				const uint64_t hpSize = static_cast<uint64_t>(t.hostPageSize);
+				const uint64_t hpMask = hpSize - 1;
+				uint64_t hpAddr = cur & ~hpMask;
+				const uint64_t hpEnd = (end + hpMask) & ~hpMask;
+				pagemapBuf.resize(4096);
+				while (hpAddr < hpEnd)
+				{
+					const size_t want = static_cast<size_t>(std::min<uint64_t>((hpEnd - hpAddr) / hpSize, pagemapBuf.size()));
+					const size_t wantBytes = want * sizeof(uint64_t);
+					const off_t baseOff = static_cast<off_t>((hpAddr / hpSize) * sizeof(uint64_t));
+					size_t gotBytes = 0;
+					while (gotBytes < wantBytes)
+					{
+						const ssize_t r = ::pread(t.pagemapFd, reinterpret_cast<uint8_t*>(pagemapBuf.data()) + gotBytes,
+						                          wantBytes - gotBytes, baseOff + static_cast<off_t>(gotBytes));
+						if (r < 0)
+						{
+							if (errno == EINTR)
+								continue;
+							break;
+						}
+						if (r == 0)
+							break;
+						gotBytes += static_cast<size_t>(r);
+					}
+					const size_t count = gotBytes / sizeof(uint64_t);
+					if (count == 0)
+						break;
+					size_t i = 0;
+					while (i < count)
+					{
+						if ((pagemapBuf[i] & (uint64_t{3} << 62)) == 0)
+						{
+							++i;
+							continue;
+						}
+						size_t j = i + 1;
+						while (j < count && (pagemapBuf[j] & (uint64_t{3} << 62)) != 0)
+							++j;
+						const uint64_t rStart = std::max<uint64_t>(hpAddr + static_cast<uint64_t>(i) * hpSize, cur);
+						const uint64_t rEnd = std::min<uint64_t>(hpAddr + static_cast<uint64_t>(j) * hpSize, end);
+						if (rEnd > rStart)
+						{
+							const uint32_t firstPg = static_cast<uint32_t>((rStart - baseAddr) >> 12);
+							const uint32_t numPg = static_cast<uint32_t>((rEnd - rStart) >> 12);
+							if (numPg > 0)
+							{
+								present.push_back(PresentSpan{firstPg, numPg});
+								totalPages += numPg;
+							}
+						}
+						i = j;
+					}
+					hpAddr += static_cast<uint64_t>(count) * hpSize;
+				}
 			}
 		}
 #elif defined(__APPLE__)
