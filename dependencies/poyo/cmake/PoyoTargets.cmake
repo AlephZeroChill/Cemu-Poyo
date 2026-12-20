@@ -23,7 +23,7 @@ function(poyo_defaults target)
   else()
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti
                                              -fno-strict-aliasing)
-    # Bit-exact floating point: keep multiply and add separate and disable fast-math reassociation.
+    # Bit-exact floating point: no contraction of a*b+c into an FMA, no fast-math reassociation, IEEE semantics.
     target_compile_options(${target} PRIVATE -ffp-contract=off -fno-fast-math)
   endif()
   if(POYO_WERROR)
@@ -34,7 +34,7 @@ function(poyo_defaults target)
                                             -fno-sanitize-recover=all)
     target_link_options(${target} PUBLIC -fsanitize=${POYO_SANITIZE})
   endif()
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  if(POYO_HOST_X64)
     # One binary per architecture: baseline x86-64 (SSE2). Newer instructions only behind run-time CPUID checks.
     target_compile_options(${target} PRIVATE -march=x86-64 -mtune=generic)
   endif()

@@ -10,6 +10,10 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+  packages: write
+
 env:
   VCPKG_ROOT: "${{github.workspace}}/dependencies/vcpkg"
   VCPKG_BINARY_SOURCES: 'clear;nuget,GitHub,readwrite'
@@ -189,7 +193,7 @@ jobs:
       shell: cmd
       run: |
         set "VCPKG_VISUAL_STUDIO_PATH=%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise"
-        call "%VCPKG_VISUAL_STUDIO_PATH%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 || exit /b 1
+        call "%VCPKG_VISUAL_STUDIO_PATH%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
         "%CEMU_CLANG_CL%" --version || exit /b 1
         cmake -S . -B build -G Ninja %BUILD_FLAGS% ^
           "-DCMAKE_C_COMPILER=%CEMU_CLANG_CL%" ^
@@ -199,7 +203,6 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release -DCEMU_BUILD_TESTS=ON ^
           -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_HOST_TRIPLET=x64-windows ^
           "-DVCPKG_INSTALL_OPTIONS=--clean-after-build" ^
-          "-DPKG_CONFIG_EXECUTABLE=%CD%\build\vcpkg_installed\x64-windows\tools\pkgconf\pkgconf.exe" ^
           "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /PDBALTPATH:Cemu.pdb" || exit /b 1
         cmake --build build --target CemuBin CemuWindowsGuestMemoryTest
 

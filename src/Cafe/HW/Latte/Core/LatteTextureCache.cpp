@@ -4,6 +4,8 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Common/cpu_features.h"
 
+#include <cstring>
+
 std::unordered_set<LatteTexture*> g_allTextures;
 
 void LatteTC_Init()

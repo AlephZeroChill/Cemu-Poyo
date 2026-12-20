@@ -58,6 +58,18 @@ endif()
 
 project(Cemu VERSION 2.0.0)
 
+if(WIN32 AND ENABLE_VCPKG AND NOT PKG_CONFIG_EXECUTABLE)
+	if(VCPKG_HOST_TRIPLET)
+		set(_vcpkg_host_triplet "${VCPKG_HOST_TRIPLET}")
+	else()
+		set(_vcpkg_host_triplet "x64-windows")
+	endif()
+	set(_vcpkg_pkgconf "${VCPKG_INSTALLED_DIR}/${_vcpkg_host_triplet}/tools/pkgconf/pkgconf.exe")
+	if(EXISTS "${_vcpkg_pkgconf}")
+		set(PKG_CONFIG_EXECUTABLE "${_vcpkg_pkgconf}" CACHE FILEPATH "pkg-config executable from vcpkg")
+	endif()
+endif()
+
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
 set(CMAKE_CXX_STANDARD 20)
@@ -76,22 +88,24 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 # enable link time optimization for release builds
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
 set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
-if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-	# Cemu and its vcpkg triplet use the static Windows CRT.
-	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-	get_filename_component(CEMU_LINKER_NAME "${CMAKE_LINKER}" NAME_WE)
-	if(CEMU_LINKER_NAME STREQUAL "link")
-		# Microsoft's linker can consume MSVC /GL libraries, but cannot link Clang's LLVM bitcode.
-		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
-		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
-	endif()
-endif()
 
 if (MSVC)
+	if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		message(FATAL_ERROR "Cemu-Poyo requires Clang (clang-cl) on Windows because dependencies/poyo requires Clang. Reconfigure with -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl (see README.md).")
+	endif()
+	# Cemu and its vcpkg triplet use the static Windows CRT.
+	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT CemuBin)
 	# floating point model: precise, fiber safe optimizations
 	add_compile_options(/EHsc /fp:precise)
 	if (CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		get_filename_component(CEMU_LINKER_NAME "${CMAKE_LINKER}" NAME_WE)
+		string(TOLOWER "${CEMU_LINKER_NAME}" CEMU_LINKER_NAME_LOWER)
+		if(CEMU_LINKER_NAME_LOWER STREQUAL "link")
+			# Microsoft's linker can consume MSVC /GL libraries, but cannot link Clang's LLVM bitcode.
+			set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF)
+			set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO OFF)
+		endif()
 		# Speeds up static linking (especially helpful in incremental compilation)
 		if((CMAKE_LINKER MATCHES ".*lld-link.*") AND (CMAKE_AR MATCHES ".*llvm-lib.*"))
 			set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY STATIC_LIBRARY_OPTIONS /llvmlibthin)
@@ -299,6 +313,9 @@ endif()
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/gekkonet/GekkoLib" EXCLUDE_FROM_ALL)
+if(MSVC)
+	set_property(TARGET GekkoNet PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
 add_subdirectory(src)

@@ -124,7 +124,7 @@ Produces `bin/Cemu_release`.
 
 #### Windows (Clang + Visual Studio Build Tools + Ninja)
 
-Run PowerShell from a Visual Studio x64 Native Tools Command Prompt with `clang-cl`, CMake, Ninja, and `pkgconf` on `PATH`. Use the Visual Studio toolset that built your vcpkg packages. If you are switching compilers, use a fresh build directory.
+Run PowerShell from a Visual Studio x64 Native Tools Command Prompt with `clang-cl`, CMake, Ninja, and `pkgconf` on `PATH` (vcpkg also provides `pkgconf.exe` automatically). `dependencies/poyo` requires Clang, so MSVC `cl.exe` is unsupported. Use the Visual Studio toolset that built your vcpkg packages. If you are switching compilers, use a fresh build directory.
 
 ```powershell
 cmake -S . -B build/windows-clang-cl -G Ninja `
@@ -141,7 +141,7 @@ cmake -S . -B build/windows-clang-cl -G Ninja `
 cmake --build build/windows-clang-cl --target CemuBin
 ```
 
-This uses Clang for compilation and Microsoft's linker for the static vcpkg packages, including libraries built with `/GL`. If `pkgconf.exe` is installed outside `PATH`, pass its full path as `-DPKG_CONFIG_EXECUTABLE`. The build produces `bin/Cemu_release.exe`.
+This uses Clang for compilation and Microsoft's linker for the static vcpkg packages, including libraries built with `/GL`. If `pkgconf.exe` is outside the default vcpkg host path and not on `PATH`, pass its full path as `-DPKG_CONFIG_EXECUTABLE`. Produces `bin/Cemu_release.exe` (uses the `x64-windows-static` vcpkg triplet automatically).
 
 #### macOS (Apple Clang + Ninja)
 

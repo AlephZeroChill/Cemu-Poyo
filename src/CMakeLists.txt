@@ -85,7 +85,7 @@ if(MSVC)
 			"$<$<CONFIG:Release>:/PDBSTRIPPED:$<TARGET_FILE_DIR:CemuBin>/$<TARGET_FILE_BASE_NAME:CemuBin>.pdb>"
 		)
 	elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-		# CMake invokes the linker directly, so add the runtime for Clang's generated builtins.
+		# CMake invokes link.exe directly, so explicitly link Clang's compiler-rt builtins (e.g. 128-bit helpers).
 		execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
 			RESULT_VARIABLE clang_runtime_result
 			OUTPUT_VARIABLE clang_runtime_library

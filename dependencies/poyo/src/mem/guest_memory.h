@@ -47,8 +47,8 @@ public:
         // 4 KiB pages fails here even on a 4 KiB host. 0 = the host's own granularity.
         uint64_t simulatedGranule = 0;
 #if POYO_WIIU && defined(_WIN32)
-        // Back the guest window with an ordinary reservation for an embedder that commits and decommits its own
-        // pages. The embedder reports changes through NotifyRegionMapped and NotifyRegionUnmapped.
+        // Back the guest window with an ordinary lazy reservation for an embedder that commits and decommits its own
+        // pages at host page granularity, reporting changes via NotifyRegionMapped / NotifyRegionUnmapped.
         bool reserveGuestWindowForEmbedder = false;
 #endif
     };
