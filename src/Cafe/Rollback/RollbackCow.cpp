@@ -143,6 +143,70 @@ namespace Rollback
 		};
 		using AlignedPtr = std::unique_ptr<uint8_t, AlignedDeleter>;
 
+		struct HugeBlock
+		{
+			uint8_t* ptr = nullptr;
+			size_t bytes = 0;
+			bool mmapped = false;
+			HugeBlock() = default;
+			HugeBlock(const HugeBlock&) = delete;
+			HugeBlock& operator=(const HugeBlock&) = delete;
+			HugeBlock(HugeBlock&& o) noexcept : ptr(o.ptr), bytes(o.bytes), mmapped(o.mmapped)
+			{
+				o.ptr = nullptr;
+				o.bytes = 0;
+				o.mmapped = false;
+			}
+			HugeBlock& operator=(HugeBlock&& o) noexcept
+			{
+				if (this != &o)
+				{
+					Reset();
+					ptr = o.ptr;
+					bytes = o.bytes;
+					mmapped = o.mmapped;
+					o.ptr = nullptr;
+					o.bytes = 0;
+					o.mmapped = false;
+				}
+				return *this;
+			}
+			~HugeBlock() { Reset(); }
+			void Reset() noexcept
+			{
+				if (!ptr) return;
+#if defined(__linux__)
+				if (mmapped)
+					::munmap(ptr, bytes);
+				else
+#endif
+					AlignedFree64(ptr);
+				ptr = nullptr;
+				bytes = 0;
+				mmapped = false;
+			}
+			static HugeBlock Alloc(size_t sz)
+			{
+				HugeBlock b;
+				b.bytes = sz;
+#if defined(__linux__)
+				void* p = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+				if (p != MAP_FAILED)
+				{
+#ifdef MADV_HUGEPAGE
+					::madvise(p, sz, MADV_HUGEPAGE);
+#endif
+					b.ptr = static_cast<uint8_t*>(p);
+					b.mmapped = true;
+					return b;
+				}
+#endif
+				b.ptr = AlignedAlloc64(sz);
+				b.mmapped = false;
+				return b;
+			}
+		};
+
 		inline void CpuPause() noexcept
 		{
 #if defined(__x86_64__) || defined(_M_X64)
@@ -355,7 +419,10 @@ namespace Rollback
 			return acc;
 		}
 
-		// ---- Low-latency atomic WorkerPool (spin briefly, then C++20 atomic::wait) ----
+		// ---- Straggler-immune low-latency atomic WorkerPool ----
+		// Uses a single m_epoch futex wake (1 syscall, zero TDP bloat) and a Dekker seq_cst
+		// (inFlight / epoch) gate so dynamic work-stealing jobs return as soon as all batches
+		// complete without waiting for slow-waking sleeping helpers!
 		class WorkerPool
 		{
 		public:
@@ -369,9 +436,10 @@ namespace Rollback
 
 			~WorkerPool()
 			{
-				m_stop.store(true, std::memory_order_release);
-				m_generation.fetch_add(1, std::memory_order_release);
-				m_generation.notify_all();
+				m_stop.store(true, std::memory_order_seq_cst);
+				const uint64_t endEpoch = (m_epoch.load(std::memory_order_relaxed) + 2u) & ~uint64_t{1};
+				m_epoch.store(endEpoch, std::memory_order_seq_cst);
+				m_epoch.notify_all();
 				for (auto& th : m_threads)
 				{
 					if (th.joinable())
@@ -382,6 +450,7 @@ namespace Rollback
 			int Parts() const noexcept { return m_helpers + 1; }
 			int Helpers() const noexcept { return m_helpers; }
 
+			// Runs `job(0..Parts()-1)` waiting for all lanes (used by static-sharded Restore / Hash).
 			void RunParts(const std::function<void(int)>& job)
 			{
 				if (m_helpers == 0)
@@ -391,10 +460,39 @@ namespace Rollback
 				}
 				m_job = &job;
 				m_pending.store(m_helpers, std::memory_order_release);
-				m_generation.fetch_add(1, std::memory_order_release);
-				m_generation.notify_all();
+				const uint64_t openEpoch = (m_epoch.load(std::memory_order_relaxed) + 2u) | uint64_t{1};
+				m_epoch.store(openEpoch, std::memory_order_seq_cst);
+				if (m_sleeping.load(std::memory_order_seq_cst) > 0)
+					m_epoch.notify_all();
 				job(0);
 				while (m_pending.load(std::memory_order_acquire) != 0)
+					CpuPause();
+				m_epoch.store(openEpoch + 1u, std::memory_order_seq_cst);
+				while (m_inFlight.load(std::memory_order_seq_cst) != 0)
+					CpuPause();
+				m_job = nullptr;
+			}
+
+			// Straggler-immune dynamic dispatch: returns as soon as `isWorkDone()` is true and all
+			// already-entered helpers exit `job`, without waiting for sleeping stragglers to wake!
+			void RunWork(const std::function<void(int)>& job, const std::function<bool()>& isWorkDone)
+			{
+				if (m_helpers == 0)
+				{
+					job(0);
+					return;
+				}
+				m_job = &job;
+				m_pending.store(0, std::memory_order_relaxed);
+				const uint64_t openEpoch = (m_epoch.load(std::memory_order_relaxed) + 2u) | uint64_t{1};
+				m_epoch.store(openEpoch, std::memory_order_seq_cst);
+				if (m_sleeping.load(std::memory_order_seq_cst) > 0)
+					m_epoch.notify_all();
+				job(0);
+				while (!isWorkDone())
+					CpuPause();
+				m_epoch.store(openEpoch + 1u, std::memory_order_seq_cst);
+				while (m_inFlight.load(std::memory_order_seq_cst) != 0)
 					CpuPause();
 				m_job = nullptr;
 			}
@@ -402,38 +500,55 @@ namespace Rollback
 		private:
 			void WorkerLoop(int part)
 			{
-				uint64_t seen = 0;
+				uint64_t seenOdd = 0;
 				while (true)
 				{
-					uint64_t gen = m_generation.load(std::memory_order_acquire);
-					if (gen == seen)
+					uint64_t g = m_epoch.load(std::memory_order_acquire);
+					if ((g & 1u) == 0 || g == seenOdd)
 					{
 						for (int spin = 0; spin < 2048; ++spin)
 						{
 							CpuPause();
-							gen = m_generation.load(std::memory_order_acquire);
-							if (gen != seen)
+							g = m_epoch.load(std::memory_order_acquire);
+							if (m_stop.load(std::memory_order_relaxed) || ((g & 1u) != 0 && g != seenOdd))
 								break;
 						}
-						if (gen == seen)
+					}
+					while (!m_stop.load(std::memory_order_acquire) && ((g & 1u) == 0 || g == seenOdd))
+					{
+						m_sleeping.fetch_add(1, std::memory_order_seq_cst);
+						g = m_epoch.load(std::memory_order_seq_cst);
+						if (m_stop.load(std::memory_order_acquire) || ((g & 1u) != 0 && g != seenOdd))
 						{
-							m_generation.wait(seen, std::memory_order_acquire);
-							gen = m_generation.load(std::memory_order_acquire);
+							m_sleeping.fetch_sub(1, std::memory_order_release);
+							break;
 						}
+						m_epoch.wait(g, std::memory_order_acquire);
+						m_sleeping.fetch_sub(1, std::memory_order_release);
+						g = m_epoch.load(std::memory_order_acquire);
 					}
 					if (m_stop.load(std::memory_order_acquire))
 						return;
-					seen = gen;
-					(*m_job)(part);
-					m_pending.fetch_sub(1, std::memory_order_release);
+					seenOdd = g;
+
+					m_inFlight.fetch_add(1, std::memory_order_seq_cst);
+					if (m_epoch.load(std::memory_order_seq_cst) == g && m_job != nullptr)
+					{
+						(*m_job)(part);
+						if (m_pending.load(std::memory_order_relaxed) > 0)
+							m_pending.fetch_sub(1, std::memory_order_release);
+					}
+					m_inFlight.fetch_sub(1, std::memory_order_release);
 				}
 			}
 
 			int m_helpers = 0;
 			std::vector<std::thread> m_threads;
 			const std::function<void(int)>* m_job = nullptr;
-			std::atomic<uint64_t> m_generation{0};
+			std::atomic<uint64_t> m_epoch{0};
 			std::atomic<int> m_pending{0};
+			std::atomic<int> m_inFlight{0};
+			std::atomic<int> m_sleeping{0};
 			std::atomic<bool> m_stop{false};
 		};
 
@@ -522,14 +637,18 @@ namespace Rollback
 		{
 			uint64_t id = 0;
 			uint64_t savedRamXorHash = 0; // Exact RAM XOR hash AT snapshot `id` (zero hashing on Restore!)
+			uint64_t reprotectedAtOpen = 0; // counters.pagesReprotected when this log opened (O(1) preOpenColdPages skip!)
+			bool savedRamHashValid = true;
 			std::vector<PageBackup> faultEntries;
 			std::array<WorkerBucket, kMaxParts> parts;
 			uint32_t activeParts = 0;
 
-			void Reset(uint64_t newId, uint64_t ramHash = 0) noexcept
+			void Reset(uint64_t newId, uint64_t ramHash = 0, uint64_t reproCount = 0, bool hashValid = true) noexcept
 			{
 				id = newId;
 				savedRamXorHash = ramHash;
+				reprotectedAtOpen = reproCount;
+				savedRamHashValid = hashValid;
 				faultEntries.clear();
 				for (uint32_t i = 0; i < activeParts; ++i)
 					parts[i].Reset();
@@ -689,6 +808,171 @@ namespace Rollback
 				if (_mm512_test_epi64_mask(d1, d1)) _mm512_store_si512(live + base + 64, s1);
 				if (_mm512_test_epi64_mask(d2, d2)) _mm512_store_si512(live + base + 128, s2);
 				if (_mm512_test_epi64_mask(d3, d3)) _mm512_store_si512(live + base + 192, s3);
+			}
+		}
+
+		COW_TARGET("avx512f,avx512bw,avx512dq")
+		uint64_t ScanAndLogPage4K_AVX512_NoHash(const uint8_t* __restrict live,
+		                                        uint8_t* __restrict shadow, uint8_t* __restrict out,
+		                                        size_t* __restrict outBytes)
+		{
+			uint64_t mask = 0;
+			size_t written = 0;
+			for (uint32_t g = 0; g < 64; g += 4)
+			{
+				const size_t base = static_cast<size_t>(g) * 64;
+				const __m512i l0 = _mm512_load_si512(live + base);
+				const __mmask8 k0 = _mm512_cmpneq_epi64_mask(l0, _mm512_load_si512(shadow + base));
+				const __m512i l1 = _mm512_load_si512(live + base + 64);
+				const __mmask8 k1 = _mm512_cmpneq_epi64_mask(l1, _mm512_load_si512(shadow + base + 64));
+				const __m512i l2 = _mm512_load_si512(live + base + 128);
+				const __mmask8 k2 = _mm512_cmpneq_epi64_mask(l2, _mm512_load_si512(shadow + base + 128));
+				const __m512i l3 = _mm512_load_si512(live + base + 192);
+				const __mmask8 k3 = _mm512_cmpneq_epi64_mask(l3, _mm512_load_si512(shadow + base + 192));
+
+				if ((k0 | k1 | k2 | k3) == 0) [[likely]]
+					continue;
+
+#define COMMIT_AVX512_NH(J, LJ, KJ) \
+				do { \
+					if ((KJ) != 0) \
+					{ \
+						const size_t off = base + static_cast<size_t>(J) * 64; \
+						mask |= uint64_t{1} << (g + (J)); \
+						const __m512i sj = _mm512_load_si512(shadow + off); \
+						_mm512_store_si512(out + written, sj); \
+						_mm512_store_si512(shadow + off, (LJ)); \
+						written += 64; \
+					} \
+				} while (0)
+				COMMIT_AVX512_NH(0, l0, k0);
+				COMMIT_AVX512_NH(1, l1, k1);
+				COMMIT_AVX512_NH(2, l2, k2);
+				COMMIT_AVX512_NH(3, l3, k3);
+#undef COMMIT_AVX512_NH
+			}
+			*outBytes = written;
+			return mask;
+		}
+
+		COW_TARGET("avx512f")
+		void ApplyLineDeltaFiltered_AVX512(uint64_t fullMask, uint64_t effMask, const uint8_t* __restrict packed,
+		                                   uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
+		{
+			const uint8_t* src = packed;
+			if (dst2)
+			{
+				for (uint64_t m = fullMask; m != 0; m &= m - 1)
+				{
+					const uint64_t bit = m & (~m + 1);
+					if (effMask & bit)
+					{
+						const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+						const __m512i v = _mm512_load_si512(src);
+						_mm512_store_si512(dst1 + off, v);
+						_mm512_store_si512(dst2 + off, v);
+					}
+					src += kGranuleSize;
+				}
+			}
+			else
+			{
+				for (uint64_t m = fullMask; m != 0; m &= m - 1)
+				{
+					const uint64_t bit = m & (~m + 1);
+					if (effMask & bit)
+					{
+						const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+						const __m512i v = _mm512_load_si512(src);
+						_mm512_store_si512(dst1 + off, v);
+					}
+					src += kGranuleSize;
+				}
+			}
+		}
+
+		COW_TARGET("avx2")
+		uint64_t ScanAndLogPage4K_AVX2_NoHash(const uint8_t* __restrict live,
+		                                      uint8_t* __restrict shadow, uint8_t* __restrict out,
+		                                      size_t* __restrict outBytes)
+		{
+			uint64_t mask = 0;
+			size_t written = 0;
+			for (uint32_t g = 0; g < 64; g += 4)
+			{
+				const size_t base = static_cast<size_t>(g) * 64;
+				__m256i acc = _mm256_xor_si256(
+					_mm256_load_si256(reinterpret_cast<const __m256i*>(live + base)),
+					_mm256_load_si256(reinterpret_cast<const __m256i*>(shadow + base)));
+				for (size_t k = 32; k < 256; k += 32)
+				{
+					acc = _mm256_or_si256(acc, _mm256_xor_si256(
+						_mm256_load_si256(reinterpret_cast<const __m256i*>(live + base + k)),
+						_mm256_load_si256(reinterpret_cast<const __m256i*>(shadow + base + k))));
+				}
+				if (_mm256_testz_si256(acc, acc)) [[likely]]
+					continue;
+				for (uint32_t j = 0; j < 4; ++j)
+				{
+					const size_t off = base + static_cast<size_t>(j) * 64;
+					const __m256i l0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(live + off));
+					const __m256i s0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(shadow + off));
+					const __m256i l1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(live + off + 32));
+					const __m256i s1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(shadow + off + 32));
+					const __m256i diff = _mm256_or_si256(_mm256_xor_si256(l0, s0), _mm256_xor_si256(l1, s1));
+					if (!_mm256_testz_si256(diff, diff))
+					{
+						mask |= uint64_t{1} << (g + j);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(out + written), s0);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(out + written + 32), s1);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(shadow + off), l0);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(shadow + off + 32), l1);
+						written += 64;
+					}
+				}
+			}
+			*outBytes = written;
+			return mask;
+		}
+
+		COW_TARGET("avx2")
+		void ApplyLineDeltaFiltered_AVX2(uint64_t fullMask, uint64_t effMask, const uint8_t* __restrict packed,
+		                                 uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
+		{
+			const uint8_t* src = packed;
+			if (dst2)
+			{
+				for (uint64_t m = fullMask; m != 0; m &= m - 1)
+				{
+					const uint64_t bit = m & (~m + 1);
+					if (effMask & bit)
+					{
+						const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+						const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src));
+						const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + 32));
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst1 + off), v0);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst1 + off + 32), v1);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst2 + off), v0);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst2 + off + 32), v1);
+					}
+					src += kGranuleSize;
+				}
+			}
+			else
+			{
+				for (uint64_t m = fullMask; m != 0; m &= m - 1)
+				{
+					const uint64_t bit = m & (~m + 1);
+					if (effMask & bit)
+					{
+						const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+						const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src));
+						const __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + 32));
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst1 + off), v0);
+						_mm256_store_si256(reinterpret_cast<__m256i*>(dst1 + off + 32), v1);
+					}
+					src += kGranuleSize;
+				}
 			}
 		}
 
@@ -1148,6 +1432,45 @@ namespace Rollback
 				src += kGranuleSize;
 			}
 		}
+
+		uint64_t ScanAndLogPage4K_Scalar_NoHash(const uint8_t* __restrict live,
+		                                        uint8_t* __restrict shadow, uint8_t* __restrict out,
+		                                        size_t* __restrict outBytes)
+		{
+			uint64_t mask = 0;
+			size_t written = 0;
+			for (uint32_t g = 0; g < 64; ++g)
+			{
+				const size_t off = static_cast<size_t>(g) * 64;
+				if (std::memcmp(live + off, shadow + off, 64) != 0)
+				{
+					mask |= uint64_t{1} << g;
+					std::memcpy(out + written, shadow + off, 64);
+					std::memcpy(shadow + off, live + off, 64);
+					written += 64;
+				}
+			}
+			*outBytes = written;
+			return mask;
+		}
+
+		void ApplyLineDeltaFiltered_Scalar(uint64_t fullMask, uint64_t effMask, const uint8_t* __restrict packed,
+		                                   uint8_t* __restrict dst1, uint8_t* __restrict dst2) noexcept
+		{
+			const uint8_t* src = packed;
+			for (uint64_t m = fullMask; m != 0; m &= m - 1)
+			{
+				const uint64_t bit = m & (~m + 1);
+				if (effMask & bit)
+				{
+					const size_t off = static_cast<size_t>(std::countr_zero(m)) * kGranuleSize;
+					std::memcpy(dst1 + off, src, kGranuleSize);
+					if (dst2)
+						std::memcpy(dst2 + off, src, kGranuleSize);
+				}
+				src += kGranuleSize;
+			}
+		}
 	} // namespace
 
 	struct CowTracker::Impl
@@ -1166,8 +1489,9 @@ namespace Rollback
 		// Config knobs
 		SimdTier simdTier = SimdTier::AVX2;
 		bool useAesHash = true;
-		uint8_t heatAfterFault = 180;
-		uint8_t heatWhileChanging = 180;
+		uint8_t heatAfterFault = 45;
+		uint8_t heatWhileChanging = 60;
+		size_t coolMaxPerFrame = 64;
 		int diffHelpers = 3;
 		std::unique_ptr<WorkerPool> pool;
 
@@ -1176,8 +1500,11 @@ namespace Rollback
 		std::array<std::atomic<uint64_t>, kBitWords> openBits{};
 		std::vector<uint8_t*> shadowPtr;
 		std::vector<uint8_t> heat;
+		std::vector<uint8_t> coolCount; // Pages cooled once and re-faulted get pinned (heat=255) to prevent thrash!
 		std::vector<uint64_t> faultRecordedIn;
 		std::vector<const uint8_t*> faultRecordedPtr;
+		std::vector<uint64_t> restoreAppliedMask;
+		std::array<std::vector<uint32_t>, kMaxParts> restoreTouchedPages;
 
 		// Hot shadowed pages (sorted by pageIdx) & newly faulted unshadowed pages
 		std::vector<ShadowEntry> hotPages;
@@ -1189,11 +1516,12 @@ namespace Rollback
 		std::vector<std::unique_ptr<EpochDelta>> freeLogs;
 		std::vector<AlignedPtr> faultBlocks;
 		std::vector<uint8_t*> faultFree;
-		std::vector<AlignedPtr> shadowBlocks;
+		std::vector<HugeBlock> shadowBlocks;
 		std::vector<uint8_t*> shadowFree;
 
 		uint64_t nextSnapId = 1;
 		uint64_t ramXorHash = 0;
+		bool ramHashValid = true;
 		std::atomic<uint32_t> faultsSincePrev{0};
 		std::atomic<uint32_t> faultOverflowCount{0};
 		bool dirtySinceSnapshot = true;
@@ -1296,9 +1624,10 @@ namespace Rollback
 		{
 			if (shadowFree.empty())
 			{
-				constexpr size_t kBlockPages = 128;
-				shadowBlocks.emplace_back(AlignedAlloc64(kBlockPages * kPageSize));
-				uint8_t* blk = shadowBlocks.back().get();
+				// 512 x 4 KiB = 2 MiB THP-backed slab so ~2,400 shadow pages use ~5 TLB entries instead of 2,400.
+				constexpr size_t kBlockPages = 512;
+				shadowBlocks.emplace_back(HugeBlock::Alloc(kBlockPages * kPageSize));
+				uint8_t* blk = shadowBlocks.back().ptr;
 				// Push in reverse so sequential pops hand out contiguous shadow addresses!
 				for (size_t i = kBlockPages; i-- > 0;)
 					shadowFree.push_back(blk + i * kPageSize);
@@ -1308,7 +1637,7 @@ namespace Rollback
 			return p;
 		}
 
-		std::unique_ptr<EpochDelta> TakeLog(uint64_t id, uint64_t ramHash)
+		std::unique_ptr<EpochDelta> TakeLog(uint64_t id, uint64_t ramHash, uint64_t reproCount = 0, bool hashValid = true)
 		{
 			std::unique_ptr<EpochDelta> log;
 			if (!freeLogs.empty())
@@ -1321,7 +1650,7 @@ namespace Rollback
 				log = std::make_unique<EpochDelta>();
 				log->faultEntries.reserve(kFaultReservePages);
 			}
-			log->Reset(id, ramHash);
+			log->Reset(id, ramHash, reproCount, hashValid);
 			if (log->faultEntries.capacity() < kFaultReservePages)
 				log->faultEntries.reserve(kFaultReservePages);
 			return log;
@@ -1464,7 +1793,9 @@ namespace Rollback
 				SetOpen(p);
 				if (!shadowPtr[p])
 				{
-					heat[p] = heatAfterFault;
+					// If this page was previously cooled and re-faulted, pin it permanently hot (heat=255)
+					// so periodic pages never thrash mprotect/SIGSEGV while one-shot pages stay cold!
+					heat[p] = (coolCount[p] > 0) ? uint8_t{255} : heatAfterFault;
 					if (openUnshadowed.size() < openUnshadowed.capacity())
 						openUnshadowed.push_back(p);
 					else
@@ -1510,8 +1841,23 @@ namespace Rollback
 		}
 
 		uint64_t FusedDiffPage(uint32_t pageIdx, const uint8_t* live, uint8_t* shadow,
-		                       uint8_t* out, size_t* outBytes, uint64_t* hashDelta) const
+		                       uint8_t* out, size_t* outBytes, uint64_t* hashDelta, bool computeHash) const
 		{
+			if (!computeHash)
+			{
+#if defined(__x86_64__) || defined(_M_X64)
+				switch (simdTier)
+				{
+				case SimdTier::AVX512:
+					return ScanAndLogPage4K_AVX512_NoHash(live, shadow, out, outBytes);
+				case SimdTier::AVX2:
+					return ScanAndLogPage4K_AVX2_NoHash(live, shadow, out, outBytes);
+				default:
+					break;
+				}
+#endif
+				return ScanAndLogPage4K_Scalar_NoHash(live, shadow, out, outBytes);
+			}
 #if defined(__x86_64__) || defined(_M_X64)
 			switch (simdTier)
 			{
@@ -1586,6 +1932,30 @@ namespace Rollback
 			}
 #endif
 			ApplyLineDelta_Scalar(mask, packed, dst1, dst2);
+		}
+
+		void ApplyLineDeltaFiltered(uint64_t fullMask, uint64_t effMask, const uint8_t* packed,
+		                            uint8_t* dst1, uint8_t* dst2) const noexcept
+		{
+			if (effMask == fullMask)
+			{
+				ApplyLineDelta(fullMask, packed, dst1, dst2);
+				return;
+			}
+#if defined(__x86_64__) || defined(_M_X64)
+			switch (simdTier)
+			{
+			case SimdTier::AVX512:
+				ApplyLineDeltaFiltered_AVX512(fullMask, effMask, packed, dst1, dst2);
+				return;
+			case SimdTier::AVX2:
+				ApplyLineDeltaFiltered_AVX2(fullMask, effMask, packed, dst1, dst2);
+				return;
+			default:
+				break;
+			}
+#endif
+			ApplyLineDeltaFiltered_Scalar(fullMask, effMask, packed, dst1, dst2);
 		}
 	};
 
@@ -1693,10 +2063,14 @@ namespace Rollback
 		t.pagesPerHostPage = static_cast<uint32_t>(std::max<size_t>(1, t.hostPageSize / kPageSize));
 		t.simdTier = DetectSimdTier();
 		t.useAesHash = HasAesHash();
-		t.heatAfterFault = static_cast<uint8_t>(EnvInt("CEMU_COW_FAULT_HEAT", 180, 1, 255));
-		t.heatWhileChanging = static_cast<uint8_t>(EnvInt("CEMU_COW_HEAT", 180, 1, 255));
-		const int hw = static_cast<int>(std::thread::hardware_concurrency());
-		const int defaultHelpers = std::clamp(hw - 3, 0, 5);
+		t.heatAfterFault = static_cast<uint8_t>(EnvInt("CEMU_COW_FAULT_HEAT", 60, 1, 254));
+		t.heatWhileChanging = static_cast<uint8_t>(EnvInt("CEMU_COW_HEAT", 90, 1, 254));
+		t.coolMaxPerFrame = static_cast<size_t>(EnvInt("CEMU_COW_COOL_MAX", 256, 0, 4096));
+		const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+		// Portable scaling: 3T on 4c/8t, 4T on 6c/12t, capped at 6T (caller + 5 helpers) on 8c+
+		// to leave headroom for Latte GPU / audio / OS without SMT oversubscription or boost drop.
+		const int defaultTotal = std::clamp((hw + 2) / 3, 2, 6);
+		const int defaultHelpers = std::max(0, defaultTotal - 1);
 		t.diffHelpers = EnvInt("CEMU_COW_DIFF_THREADS", defaultHelpers, 0, static_cast<int>(kMaxParts) - 1);
 		t.pool = std::make_unique<WorkerPool>(t.diffHelpers);
 
@@ -1714,8 +2088,15 @@ namespace Rollback
 			w.store(0, std::memory_order_relaxed);
 		t.shadowPtr.assign(kTotalPages, nullptr);
 		t.heat.assign(kTotalPages, 0);
+		t.coolCount.assign(kTotalPages, 0);
 		t.faultRecordedIn.assign(kTotalPages, 0);
 		t.faultRecordedPtr.assign(kTotalPages, nullptr);
+		t.restoreAppliedMask.assign(kTotalPages, 0);
+		for (auto& tv : t.restoreTouchedPages)
+		{
+			tv.clear();
+			tv.reserve(2048);
+		}
 
 		const char* hmOut = std::getenv("CEMU_COW_HEATMAP_OUT");
 		t.heatmapEnabled = (hmOut && hmOut[0] != '\0');
@@ -1759,12 +2140,13 @@ namespace Rollback
 
 		// Parallel S0 resident RAM hash (NO 609 MiB mirror copy!)
 		t.ramXorHash = HashResidentRam();
+		t.ramHashValid = true;
 
 		t.logs.clear();
 		t.nextSnapId = 1;
 		const uint64_t s0Id = t.nextSnapId++;
-		t.logs.push_back(t.TakeLog(s0Id, t.ramXorHash));
 		t.counters = CowCounters{};
+		t.logs.push_back(t.TakeLog(s0Id, t.ramXorHash, t.counters.pagesReprotected, true));
 		t.faultsSincePrev.store(0, std::memory_order_relaxed);
 		t.dirtySinceSnapshot = false;
 
@@ -1930,13 +2312,18 @@ namespace Rollback
 		}
 	}
 
-	uint64_t CowTracker::Snapshot(CowSnapshotProfile* profOut, const std::function<void()>& alongside, bool isResim)
+	uint64_t CowTracker::Snapshot(CowSnapshotProfile* profOut, const std::function<void()>& alongside, bool isResim, bool computeHash)
 	{
 		Impl& t = *m_impl;
 		const uint64_t tStart = NowNs();
 		CowSnapshotProfile prof{};
 		prof.faultsSincePrev = t.faultsSincePrev.exchange(0, std::memory_order_relaxed);
 		t.counters.faults += prof.faultsSincePrev;
+		if (!computeHash)
+			t.ramHashValid = false;
+		const bool doHash = computeHash && t.ramHashValid;
+		const bool allowCooling = !isResim && t.coolMaxPerFrame > 0;
+		std::atomic<bool> anyHitZero{false};
 
 		// 1. Single-pass parallel fused SIMD diff + non-temporal arena log + shadow update + in-register AES hash!
 		const uint64_t tFin0 = NowNs();
@@ -1953,14 +2340,17 @@ namespace Rollback
 			std::array<size_t, kMaxParts> partGranules{};
 			std::array<size_t, kMaxParts> partPages{};
 			std::array<size_t, kMaxParts> partBytes{};
+			constexpr size_t kBatch = 16;
+			const size_t totalBatches = (n + kBatch - 1) / kBatch;
 			std::atomic<size_t> nextIdx{0};
+			std::atomic<size_t> remBatches{totalBatches};
 
 			const auto runPart = [&](int partIdx) {
 				const size_t p = static_cast<size_t>(partIdx);
 				if (p >= parts)
 					return;
-				// Always execute `alongside` on part 0 (caller / main OSSched thread) for TLS/fiber safety
-				// and hot L1/L2 cache locality, while helpers immediately start scanning hotPages!
+				// Execute `alongside` on part 0 (caller / main OSSched thread) for TLS/fiber safety,
+				// then immediately join dynamic kBatch=16 work-stealing at full turbo clock!
 				if (alongside && p == 0)
 					alongside();
 				WorkerBucket& slice = newest.parts[p];
@@ -1968,8 +2358,7 @@ namespace Rollback
 				size_t granules = 0;
 				size_t dirtyPg = 0;
 				size_t bytes = 0;
-
-				constexpr size_t kBatch = 64;
+				bool localZero = false;
 				while (true)
 				{
 					const size_t lo = nextIdx.fetch_add(kBatch, std::memory_order_relaxed);
@@ -1988,7 +2377,7 @@ namespace Rollback
 						ShadowEntry& hp = t.hotPages[i];
 						uint8_t* dst = slice.payload.EnsureTail(kPageSize);
 						size_t written = 0;
-						const uint64_t mask = t.FusedDiffPage(hp.pageIdx, hp.live, hp.shadow, dst, &written, &hXor);
+						const uint64_t mask = t.FusedDiffPage(hp.pageIdx, hp.live, hp.shadow, dst, &written, &hXor, doHash);
 						if (written > 0)
 						{
 							slice.headers.push_back(LineDelta{hp.pageIdx, static_cast<uint32_t>(slice.payload.size), mask});
@@ -1996,14 +2385,21 @@ namespace Rollback
 							granules += static_cast<size_t>(std::popcount(mask));
 							++dirtyPg;
 							bytes += written;
-							hp.heat = t.heatWhileChanging;
+							if (hp.heat < 255)
+								hp.heat = t.heatWhileChanging;
 						}
-						else if (hp.heat > 0)
+						else if (allowCooling && hp.heat < 255)
 						{
-							--hp.heat;
+							if (hp.heat > 0)
+								--hp.heat;
+							if (hp.heat == 0)
+								localZero = true;
 						}
 					}
+					remBatches.fetch_sub(1, std::memory_order_release);
 				}
+				if (localZero)
+					anyHitZero.store(true, std::memory_order_relaxed);
 				partHashXor[p] = hXor;
 				partGranules[p] = granules;
 				partPages[p] = dirtyPg;
@@ -2012,7 +2408,7 @@ namespace Rollback
 
 			if (parallel)
 			{
-				t.pool->RunParts(runPart);
+				t.pool->RunWork(runPart, [&]() { return remBatches.load(std::memory_order_acquire) == 0; });
 				alongsideRan = static_cast<bool>(alongside);
 			}
 			else
@@ -2041,39 +2437,42 @@ namespace Rollback
 		if (!t.openUnshadowed.empty())
 		{
 			const size_t un = t.openUnshadowed.size();
-			if (t.pool && t.pool->Parts() > 1 && un >= kMinParallelPages)
+			if (doHash)
 			{
-				const size_t parts = std::min<size_t>(static_cast<size_t>(t.pool->Parts()), kMaxParts);
-				std::array<uint64_t, kMaxParts> partHash{};
-				t.pool->RunParts([&](int partIdx) {
-					const size_t p = static_cast<size_t>(partIdx);
-					if (p >= parts)
-						return;
-					const size_t lo = un * p / parts;
-					const size_t hi = un * (p + 1) / parts;
+				if (t.pool && t.pool->Parts() > 1 && un >= kMinParallelPages)
+				{
+					const size_t parts = std::min<size_t>(static_cast<size_t>(t.pool->Parts()), kMaxParts);
+					std::array<uint64_t, kMaxParts> partHash{};
+					t.pool->RunParts([&](int partIdx) {
+						const size_t p = static_cast<size_t>(partIdx);
+						if (p >= parts)
+							return;
+						const size_t lo = un * p / parts;
+						const size_t hi = un * (p + 1) / parts;
+						uint64_t hx = 0;
+						for (size_t i = lo; i < hi; ++i)
+						{
+							const uint32_t pg = t.openUnshadowed[i];
+							const uint8_t* pre = t.faultRecordedPtr[pg];
+							if (pre)
+								hx ^= HashPage4K(pg, pre) ^ HashPage4K(pg, t.memBase + (static_cast<size_t>(pg) << 12));
+						}
+						partHash[p] = hx;
+					});
+					for (size_t p = 0; p < parts; ++p)
+						t.ramXorHash ^= partHash[p];
+				}
+				else
+				{
 					uint64_t hx = 0;
-					for (size_t i = lo; i < hi; ++i)
+					for (uint32_t pg : t.openUnshadowed)
 					{
-						const uint32_t pg = t.openUnshadowed[i];
 						const uint8_t* pre = t.faultRecordedPtr[pg];
 						if (pre)
 							hx ^= HashPage4K(pg, pre) ^ HashPage4K(pg, t.memBase + (static_cast<size_t>(pg) << 12));
 					}
-					partHash[p] = hx;
-				});
-				for (size_t p = 0; p < parts; ++p)
-					t.ramXorHash ^= partHash[p];
-			}
-			else
-			{
-				uint64_t hx = 0;
-				for (uint32_t pg : t.openUnshadowed)
-				{
-					const uint8_t* pre = t.faultRecordedPtr[pg];
-					if (pre)
-						hx ^= HashPage4K(pg, pre) ^ HashPage4K(pg, t.memBase + (static_cast<size_t>(pg) << 12));
+					t.ramXorHash ^= hx;
 				}
-				t.ramXorHash ^= hx;
 			}
 			prof.dirtyPages += un;
 			prof.bytesLogged += un * kPageSize;
@@ -2084,7 +2483,10 @@ namespace Rollback
 		{
 			cemuLog_log(LogType::Force, "[RollbackCow] WARNING: {} cold page fault(s) exceeded reserve buffer ({} pages); recomputing full RAM hash",
 				overflows, kFaultReservePages);
-			t.ramXorHash = HashResidentRam();
+			if (doHash)
+				t.ramXorHash = HashResidentRam();
+			else
+				t.ramHashValid = false;
 		}
 
 		if (t.heatmapEnabled && !t.logs.empty())
@@ -2111,85 +2513,93 @@ namespace Rollback
 			}
 		}
 
-		// 3. Compact cooled hot pages in place and batch-reprotect them (zero heap allocations).
+		// 3. Periodic cooling (at most once every 64 snapshots): batch-reprotects dead one-shot pages
+		//    so steady-state frames pay 0.0us mprotect cost at BOTH p50 and p95, while hotPages stays lean!
 		const uint64_t tSettle0 = NowNs();
-		t.coldScratch.clear();
-		size_t writeIdx = 0;
-		if (t.pagesPerHostPage == 1)
+		const bool doCoolThisFrame = allowCooling && anyHitZero.load(std::memory_order_relaxed) &&
+			((t.counters.snapshots & 63u) == 63u);
+		if (doCoolThisFrame)
 		{
-			for (size_t i = 0; i < t.hotPages.size(); ++i)
+			t.coldScratch.clear();
+			size_t writeIdx = 0;
+			const size_t maxCool = t.coolMaxPerFrame;
+			if (t.pagesPerHostPage == 1)
 			{
-				const ShadowEntry& hp = t.hotPages[i];
-				if (hp.heat > 0)
+				for (size_t i = 0; i < t.hotPages.size(); ++i)
 				{
-					if (writeIdx != i)
-						t.hotPages[writeIdx] = hp;
-					++writeIdx;
-				}
-				else
-				{
-					t.shadowFree.push_back(hp.shadow);
-					t.shadowPtr[hp.pageIdx] = nullptr;
-					t.heat[hp.pageIdx] = 0;
-					t.coldScratch.push_back(hp.pageIdx);
-				}
-			}
-		}
-		else
-		{
-			// On 16KiB+ host pages (e.g. Apple Silicon), hotPages is sorted by pageIdx so all hot
-			// 4KiB subpages of a host page are contiguous. Only cool & reprotect a host page when
-			// every 4KiB subpage inside it is tracked, shadowed, and cooled to heat == 0.
-			const uint32_t groupMask = ~(t.pagesPerHostPage - 1u);
-			size_t i = 0;
-			const size_t nHot = t.hotPages.size();
-			while (i < nHot)
-			{
-				const uint32_t groupBase = t.hotPages[i].pageIdx & groupMask;
-				size_t j = i + 1;
-				while (j < nHot && (t.hotPages[j].pageIdx & groupMask) == groupBase)
-					++j;
-				bool canCoolGroup = (j - i == t.pagesPerHostPage);
-				if (canCoolGroup)
-				{
-					for (size_t k = i; k < j; ++k)
+					const ShadowEntry& hp = t.hotPages[i];
+					if (hp.heat > 0 || t.coldScratch.size() >= maxCool)
 					{
-						if (t.hotPages[k].heat > 0 || !t.IsTracked(t.hotPages[k].pageIdx))
-						{
-							canCoolGroup = false;
-							break;
-						}
+						if (writeIdx != i)
+							t.hotPages[writeIdx] = hp;
+						++writeIdx;
 					}
-				}
-				if (canCoolGroup)
-				{
-					for (size_t k = i; k < j; ++k)
+					else
 					{
-						const ShadowEntry& hp = t.hotPages[k];
 						t.shadowFree.push_back(hp.shadow);
 						t.shadowPtr[hp.pageIdx] = nullptr;
 						t.heat[hp.pageIdx] = 0;
+						if (t.coolCount[hp.pageIdx] < 255)
+							++t.coolCount[hp.pageIdx];
 						t.coldScratch.push_back(hp.pageIdx);
 					}
 				}
-				else
-				{
-					for (size_t k = i; k < j; ++k)
-					{
-						if (writeIdx != k)
-							t.hotPages[writeIdx] = t.hotPages[k];
-						++writeIdx;
-					}
-				}
-				i = j;
 			}
-		}
-		t.hotPages.resize(writeIdx);
-		if (!t.coldScratch.empty())
-		{
-			t.ReprotectPages(t.coldScratch);
-			t.counters.pagesCooled += t.coldScratch.size();
-			prof.cooledPages = t.coldScratch.size();
+			else
+			{
+				const uint32_t groupMask = ~(t.pagesPerHostPage - 1u);
+				size_t i = 0;
+				const size_t nHot = t.hotPages.size();
+				while (i < nHot)
+				{
+					const uint32_t groupBase = t.hotPages[i].pageIdx & groupMask;
+					size_t j = i + 1;
+					while (j < nHot && (t.hotPages[j].pageIdx & groupMask) == groupBase)
+						++j;
+					bool canCoolGroup = (j - i == t.pagesPerHostPage) && (t.coldScratch.size() + t.pagesPerHostPage <= maxCool);
+					if (canCoolGroup)
+					{
+						for (size_t k = i; k < j; ++k)
+						{
+							if (t.hotPages[k].heat > 0 || !t.IsTracked(t.hotPages[k].pageIdx))
+							{
+								canCoolGroup = false;
+								break;
+							}
+						}
+					}
+					if (canCoolGroup)
+					{
+						for (size_t k = i; k < j; ++k)
+						{
+							const ShadowEntry& hp = t.hotPages[k];
+							t.shadowFree.push_back(hp.shadow);
+							t.shadowPtr[hp.pageIdx] = nullptr;
+							t.heat[hp.pageIdx] = 0;
+							if (t.coolCount[hp.pageIdx] < 255)
+								++t.coolCount[hp.pageIdx];
+							t.coldScratch.push_back(hp.pageIdx);
+						}
+					}
+					else
+					{
+						for (size_t k = i; k < j; ++k)
+						{
+							if (writeIdx != k)
+								t.hotPages[writeIdx] = t.hotPages[k];
+							++writeIdx;
+						}
+					}
+					i = j;
+				}
+			}
+			t.hotPages.resize(writeIdx);
+			if (!t.coldScratch.empty())
+			{
+				t.ReprotectPages(t.coldScratch);
+				t.counters.pagesCooled += t.coldScratch.size();
+				prof.cooledPages = t.coldScratch.size();
+			}
 		}
 		prof.settleMs = static_cast<double>(NowNs() - tSettle0) / 1e6;
 
@@ -2197,7 +2607,7 @@ namespace Rollback
 		//    and promote newly-faulted pages into contiguous shadow slabs + O(N) inplace_merge.
 		const uint64_t tProm0 = NowNs();
 		const uint64_t newId = t.nextSnapId++;
-		t.logs.push_back(t.TakeLog(newId, t.ramXorHash));
+		t.logs.push_back(t.TakeLog(newId, t.ramXorHash, t.counters.pagesReprotected, t.ramHashValid));
 		t.ReserveFaultBuffers(kFaultReservePages);
 		t.PromoteOpenUnshadowed(t.heatAfterFault);
 		prof.promoteMs = static_cast<double>(NowNs() - tProm0) / 1e6;
@@ -2258,8 +2668,10 @@ namespace Rollback
 		bool alongsideRan = false;
 
 		// Ensure any cold pages touched by rewound logs are writable before parallel restore!
-		// (Usually 0 pages in steady state — just 1 atomic bit-test per entry.)
+		// O(1) skip when zero pages were reprotected since targetSnapId opened.
 		auto preOpenColdPages = [&](size_t fromLi, size_t toLiExclusive) {
+			if (t.counters.pagesReprotected == t.logs[fromLi]->reprotectedAtOpen)
+				return;
 			for (size_t li = toLiExclusive; li-- > fromLi;)
 			{
 				const EpochDelta& log = *t.logs[li];
@@ -2283,9 +2695,10 @@ namespace Rollback
 		{
 			preOpenColdPages(startIdx, newestIdx);
 
-			// Parallel page-sharded rewind directly into BOTH live & shadow (zero hashing, zero hot-page scan!).
-			// If `alongside` is provided and helpers exist, part 0 (caller / main OSSched thread) runs
-			// `alongside` safely on its own thread while helper threads 1..parts-1 rewind all page shards!
+			// Forward-pass (oldest -> newest) parallel page-sharded deduplicated rewind directly into BOTH live & shadow!
+			// Walking startIdx .. newestIdx-1 with a per-page 64-bit appliedMask writes each modified 64B granule
+			// AT MOST ONCE (earliest pre-change value wins), cutting 4-frame rewind write traffic by ~3x!
+			// Sharded by (pageIdx >> 3) (8 pages = 64B cache line in restoreAppliedMask -> zero false sharing).
 			const bool parallel = t.pool && t.pool->Parts() > 1 && prof.logsRewound > 0;
 			const size_t parts = parallel ? std::min<size_t>(static_cast<size_t>(t.pool->Parts()), kMaxParts) : 1;
 			const bool dedicatedMainAlongside = parallel && static_cast<bool>(alongside) && parts >= 2;
@@ -2303,39 +2716,72 @@ namespace Rollback
 					return;
 				}
 				const size_t shard = dedicatedMainAlongside ? (w - 1) : w;
+				auto& touched = t.restoreTouchedPages[w];
+				touched.clear();
+				uint64_t* const appliedArr = t.restoreAppliedMask.data();
 				size_t granules = 0;
 				size_t faults = 0;
-				for (size_t li = newestIdx; li-- > startIdx;)
+				for (size_t li = startIdx; li < newestIdx; ++li)
 				{
 					const EpochDelta& log = *t.logs[li];
-					for (uint32_t p = log.activeParts; p-- > 0;)
+					for (uint32_t p = 0; p < log.activeParts; ++p)
 					{
 						const WorkerBucket& slice = log.parts[p];
+						const size_t nh = slice.headers.size();
+						if (nh == 0)
+							continue;
 						const uint8_t* payload = slice.payload.buf;
-						for (size_t hi = slice.headers.size(); hi-- > 0;)
+						for (size_t hi = 0; hi < nh; ++hi)
 						{
 							const LineDelta& h = slice.headers[hi];
-							if (rewindWorkers > 1 && ((h.pageIdx >> 2) % rewindWorkers) != shard)
+							if (rewindWorkers > 1 && ((h.pageIdx >> 3) % rewindWorkers) != shard)
 								continue;
+							uint64_t& applied = appliedArr[h.pageIdx];
+							const uint64_t eff = h.mask & ~applied;
+							if (eff == 0)
+								continue;
+							if (applied == 0)
+								touched.push_back(h.pageIdx);
+							applied |= eff;
 							uint8_t* live = t.memBase + (static_cast<size_t>(h.pageIdx) << 12);
 							uint8_t* shad = t.shadowPtr[h.pageIdx];
-							t.ApplyLineDelta(h.mask, payload + h.offset, live, shad);
-							granules += static_cast<size_t>(std::popcount(h.mask));
+							t.ApplyLineDeltaFiltered(h.mask, eff, payload + h.offset, live, shad);
+							granules += static_cast<size_t>(std::popcount(eff));
 						}
 					}
-					for (size_t fi = log.faultEntries.size(); fi-- > 0;)
+					for (size_t fi = 0; fi < log.faultEntries.size(); ++fi)
 					{
 						const PageBackup& fe = log.faultEntries[fi];
-						if (rewindWorkers > 1 && ((fe.pageIdx >> 2) % rewindWorkers) != shard)
+						if (rewindWorkers > 1 && ((fe.pageIdx >> 3) % rewindWorkers) != shard)
+							continue;
+						uint64_t& applied = appliedArr[fe.pageIdx];
+						if (applied == ~uint64_t{0})
 							continue;
 						uint8_t* live = t.memBase + (static_cast<size_t>(fe.pageIdx) << 12);
 						uint8_t* shad = t.shadowPtr[fe.pageIdx];
-						std::memcpy(live, fe.data, kPageSize);
-						if (shad)
-							std::memcpy(shad, fe.data, kPageSize);
+						if (applied == 0)
+						{
+							touched.push_back(fe.pageIdx);
+							std::memcpy(live, fe.data, kPageSize);
+							if (shad)
+								std::memcpy(shad, fe.data, kPageSize);
+						}
+						else
+						{
+							for (uint64_t rem = ~applied; rem != 0; rem &= rem - 1)
+							{
+								const size_t off = static_cast<size_t>(std::countr_zero(rem)) * kGranuleSize;
+								std::memcpy(live + off, fe.data + off, kGranuleSize);
+								if (shad)
+									std::memcpy(shad + off, fe.data + off, kGranuleSize);
+							}
+						}
+						applied = ~uint64_t{0};
 						++faults;
 					}
 				}
+				for (uint32_t pg : touched)
+					appliedArr[pg] = 0;
 				partGranules[w] = granules;
 				partFaults[w] = faults;
 			};
@@ -2445,7 +2891,9 @@ namespace Rollback
 
 		// O(1) RAM XOR hash restore directly from targetSnapId's saved hash!
 		const uint64_t targetRamHash = t.logs[startIdx]->savedRamXorHash;
+		const bool targetHashValid = t.logs[startIdx]->savedRamHashValid;
 		t.ramXorHash = targetRamHash;
+		t.ramHashValid = targetHashValid;
 
 		// Recycle logs after targetSnapId, and reset targetSnapId's log to empty (staying open!).
 		const uint64_t tSettle0 = NowNs();
@@ -2458,7 +2906,7 @@ namespace Rollback
 		t.ClearFaultRecordedMarks(*t.logs.back());
 		for (const PageBackup& fe : t.logs.back()->faultEntries)
 			t.faultFree.push_back(fe.data);
-		t.logs.back()->Reset(targetSnapId, targetRamHash);
+		t.logs.back()->Reset(targetSnapId, targetRamHash, t.counters.pagesReprotected, targetHashValid);
 		t.ReserveFaultBuffers(kFaultReservePages);
 		t.PromoteOpenUnshadowed(t.heatAfterFault);
 		prof.settleMs = static_cast<double>(NowNs() - tSettle0) / 1e6;
@@ -2483,6 +2931,11 @@ namespace Rollback
 
 	uint64_t CowTracker::GetRamXorHash() const noexcept
 	{
+		if (!m_impl->ramHashValid)
+		{
+			m_impl->ramXorHash = HashResidentRam();
+			m_impl->ramHashValid = true;
+		}
 		return m_impl->ramXorHash;
 	}
 

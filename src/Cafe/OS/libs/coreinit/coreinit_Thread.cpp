@@ -1844,6 +1844,52 @@ namespace coreinit
 			off += sizeof(T);
 			return true;
 		}
+
+		struct FiberBlobPool
+		{
+			std::mutex mtx;
+			std::vector<ThreadFiberBlob*> freeList;
+			bool alive = true;
+
+			~FiberBlobPool()
+			{
+				std::lock_guard<std::mutex> lock(mtx);
+				alive = false;
+				for (ThreadFiberBlob* b : freeList)
+					delete b;
+				freeList.clear();
+			}
+
+			std::shared_ptr<ThreadFiberBlob> Acquire()
+			{
+				ThreadFiberBlob* raw = nullptr;
+				{
+					std::lock_guard<std::mutex> lock(mtx);
+					if (!freeList.empty())
+					{
+						raw = freeList.back();
+						freeList.pop_back();
+					}
+				}
+				if (!raw)
+					raw = new ThreadFiberBlob();
+				return std::shared_ptr<ThreadFiberBlob>(raw, [this](ThreadFiberBlob* p) {
+					if (!p)
+						return;
+					std::lock_guard<std::mutex> lock(mtx);
+					if (alive && freeList.size() < 256)
+						freeList.push_back(p);
+					else
+						delete p;
+				});
+			}
+		};
+
+		FiberBlobPool& GetFiberBlobPool()
+		{
+			static FiberBlobPool pool;
+			return pool;
+		}
 	}
 
 	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in)
@@ -1891,7 +1937,7 @@ namespace coreinit
 				}
 				else
 				{
-					auto blob = std::make_shared<ThreadFiberBlob>();
+					auto blob = GetFiberBlobPool().Acquire();
 					blob->gen = ht->runGen;
 					blob->selectedCore = ht->selectedCore;
 					blob->ppcInstance = ht->ppcInstance;
@@ -1899,6 +1945,10 @@ namespace coreinit
 					{
 						blob->poyoStateBytes.resize(poyoStateSize);
 						PoyoBridge::CopyThreadState(blob->poyoStateBytes.data(), ht->poyoState);
+					}
+					else
+					{
+						blob->poyoStateBytes.clear();
 					}
 					blob->hasFiber = ht->m_fiber.CaptureState(blob->fiberSnap);
 					ht->cachedGen = ht->runGen;
@@ -1915,7 +1965,7 @@ namespace coreinit
 		return captureEpoch;
 	}
 
-	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in)
+	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in)
 	{
 		if (!in)
 			return;
@@ -1962,6 +2012,15 @@ namespace coreinit
 		}
 		s_activeThreadListSRWLock.UnlockWrite();
 
+		if (PoyoBridge::IsEnabled())
+			PoyoBridge::RebuildActivations(livePoyoStates.data(), livePoyoStates.size());
+
+		__OSUnlockScheduler();
+	}
+
+	void Rollback_RebuildCoreRunQueueCounts()
+	{
+		__OSLockScheduler();
 		// Rebuild g_coreRunQueueThreadCount[0..2] from the restored guest g_coreRunQueue[0..2] linked lists!
 		for (sint32 c = 0; c < Espresso::CORE_COUNT; ++c)
 		{
@@ -1973,11 +2032,13 @@ namespace coreinit
 				itr = itr->linkRun[c].next.GetPtr();
 			}
 		}
-
-		if (PoyoBridge::IsEnabled())
-			PoyoBridge::RebuildActivations(livePoyoStates.data(), livePoyoStates.size());
-
 		__OSUnlockScheduler();
+	}
+
+	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in)
+	{
+		Rollback_RestoreThreadsHostState(in);
+		Rollback_RebuildCoreRunQueueCounts();
 	}
 
 	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch)

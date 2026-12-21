@@ -206,6 +206,8 @@ namespace coreinit
 	struct RollbackThreadsSnapshot;
 	uint64_t Rollback_CaptureThreads(std::shared_ptr<RollbackThreadsSnapshot>& out);
 	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in);
+	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in);
+	void Rollback_RebuildCoreRunQueueCounts();
 	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch);
 	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	uint64_t Rollback_HashThreads();
