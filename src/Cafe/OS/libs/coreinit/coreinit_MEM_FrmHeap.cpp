@@ -1,4 +1,5 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM_FrmHeap.h"
 
@@ -146,6 +147,12 @@ namespace coreinit
 			mem = __FrmHeap_AllocFromHead(frmHeap, size, alignment);
 		else
 			mem = __FrmHeap_AllocFromTail(frmHeap, size, -alignment);
+		if (PoyoBridge::IsDirtyTrackingEnabled())
+		{
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(frmHeap), sizeof(MEMFrmHeap));
+			if (mem)
+				PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(mem), size);
+		}
 		frmHeap->ReleaseLock();
 		return mem;
 	}
@@ -176,6 +183,9 @@ namespace coreinit
 
 		if ((mode & FrmHeapMode::Tail) != 0)
 			__FrmHeap_FreeFromTail(frmHeap);
+
+		if (PoyoBridge::IsDirtyTrackingEnabled())
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(frmHeap), sizeof(MEMFrmHeap));
 
 		frmHeap->ReleaseLock();
 	}

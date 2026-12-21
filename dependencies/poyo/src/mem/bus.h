@@ -27,6 +27,7 @@ struct Bus {
     uint8_t* Host(uint32_t address) const noexcept { return base + (address & layout::kWindowMask); }
     uint8_t* Policy() const noexcept { return base + layout::kPolicyOffset; }
     uint8_t* Dirty() const noexcept { return base + layout::kDirtyOffset; }
+    uint8_t* DirtyChunk() const noexcept { return base + layout::kDirtyChunkOffset; }
 };
 
 // Big-endian loads.
@@ -69,6 +70,9 @@ POYO_FORCE_INLINE void BusWriteBytes(const Bus& bus, uint32_t a, const uint8_t* 
     uint8_t* dirty = bus.Dirty();
     dirty[first >> layout::kDirtyShift] = 1;
     dirty[last >> layout::kDirtyShift] = 1;
+    uint8_t* dirtyChunk = bus.DirtyChunk();
+    dirtyChunk[first >> layout::kDirtyChunkShift] = 1;
+    dirtyChunk[last >> layout::kDirtyChunkShift] = 1;
 }
 POYO_FORCE_INLINE void BusWrite8(const Bus& bus, uint32_t a, uint8_t v) noexcept { BusWriteBytes(bus, a, &v, 1); }
 POYO_FORCE_INLINE void BusWrite16(const Bus& bus, uint32_t a, uint16_t v) noexcept {

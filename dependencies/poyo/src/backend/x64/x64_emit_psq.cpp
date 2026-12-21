@@ -31,6 +31,7 @@ namespace {
 
 constexpr int32_t kPolicy = static_cast<int32_t>(layout::kPolicyOffset);
 constexpr int32_t kDirty = static_cast<int32_t>(layout::kDirtyOffset);
+constexpr int32_t kDirtyChunk = static_cast<int32_t>(layout::kDirtyChunkOffset);
 constexpr uint32_t kMask = layout::kWindowMask;
 
 constexpr uint32_t kU8 = 4, kU16 = 5, kS8 = 6, kS16 = 7;
@@ -556,8 +557,10 @@ void EmitPsqStubs(Asm& s, const CpuFeatures& cpu, uint32_t helpers[kStubCount]) 
                         g.mov(qword[r15 + rcx], rax);
                         break;
                 }
-                g.shr(ecx, 6);
+                g.shr(ecx, layout::kDirtyShift);
                 g.mov(byte[r15 + rcx + kDirty], 1);
+                g.shr(ecx, layout::kDirtyChunkShiftFromLine);
+                g.mov(byte[r15 + rcx + kDirtyChunk], 1);
                 g.ret();
                 g.L(slow);
                 s.JmpCode(helpers[kStubStore1 + i]);  // returns to our caller

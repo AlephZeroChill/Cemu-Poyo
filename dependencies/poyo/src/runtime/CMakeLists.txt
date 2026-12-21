@@ -56,4 +56,7 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/runtime_reclaim_tests.cpp
     ${POYO_ROOT}/tests/runtime_test_util.cpp
   DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
+  poyo_test(poyo_dirty_chunk_tests SOURCES
+    ${POYO_ROOT}/tests/dirty_chunk_tests.cpp
+  DEPS poyo_runtime poyo_mem Threads::Threads)
 endif()

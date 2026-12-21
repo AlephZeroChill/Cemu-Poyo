@@ -18,6 +18,7 @@
 
 #include "backend/backend.h"
 #include "backend/a64/a64_emitter.h"
+#include "mem/layout.h"
 
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,15 @@ namespace poyo::a64 {
 
 inline constexpr R kTbl = 25, kCode = 26, kCtx = 27, kMem = 28, kPol = 23, kDirty = 24;
 inline constexpr R kNpc = 0;
+
+// Sets `dst` to the host base of the 64 KiB dirty-chunk table (kMem + layout::kDirtyChunkOffset).
+inline void EmitDirtyChunkBase(Emitter& e, R dst) {
+    constexpr int64_t kDelta = layout::kDirtyChunkOffset - layout::kDirtyOffset;
+    if (!e.TryAddImm(true, dst, kDirty, kDelta)) {
+        e.MovImm64(dst, static_cast<uint64_t>(layout::kDirtyChunkOffset));
+        e.AddReg(true, dst, kMem, dst);
+    }
+}
 inline constexpr R kIntScratch[] = {16, 17, 14, 13, 12};
 inline constexpr uint32_t kNumIntScratch = sizeof(kIntScratch) / sizeof(kIntScratch[0]);
 inline constexpr V kVecScratch[] = {28, 29, 30, 27};

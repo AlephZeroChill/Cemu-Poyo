@@ -100,6 +100,7 @@ bool GuestMemory::Build(const Options& options, std::string* error) noexcept {
     // Commit side tables below `base_` (demand-paged on POSIX; zero RSS for untouched pages).
     if (!r.Private(At(layout::kCodeMapOffset), layout::kCodeMapSize, vm::Access::ReadWrite, error)) return false;
     if (!r.Private(At(layout::kDispatchOffset), layout::kDispatchSize, vm::Access::ReadWrite, error)) return false;
+    if (!r.Private(At(layout::kDirtyChunkOffset), layout::kDirtyChunkSize, vm::Access::ReadWrite, error)) return false;
     if (!r.Private(At(layout::kDirtyOffset), layout::kDirtySize, vm::Access::ReadWrite, error)) return false;
     if (!r.Private(At(layout::kPolicyOffset), layout::kPolicySize, vm::Access::ReadWrite, error)) return false;
 
@@ -163,6 +164,7 @@ bool GuestMemory::Build(const Options& options, std::string* error) noexcept {
     if (!r.Private(At(layout::kDirtyOffset) + dirtyMirrors, layout::kDirtySize - dirtyMirrors, vm::Access::ReadWrite,
                    error))
         return false;
+    if (!r.Private(At(layout::kDirtyChunkOffset), layout::kDirtyChunkSize, vm::Access::ReadWrite, error)) return false;
     if (!r.Private(At(layout::kCodeMapOffset), layout::kCodeMapSize, vm::Access::ReadWrite, error)) return false;
     shared.Close();  // the views keep it
 
@@ -336,10 +338,38 @@ bool GuestMemory::TestCode(uint32_t address, uint32_t size) const noexcept {
     return any;
 }
 
+void GuestMemory::MarkDirtyRange(uint32_t address, uint32_t size) noexcept {
+    if (size == 0 || !base_) return;
+    uint8_t* dirty = DirtyMap();
+    uint8_t* dirtyChunk = DirtyChunkMap();
+#if POYO_WIIU
+    const uint64_t end64 = std::min<uint64_t>(uint64_t{address} + size, layout::kWindowSize);
+    if (end64 <= address) return;
+    const uint32_t lastAddr = static_cast<uint32_t>(end64 - 1u);
+    const uint32_t firstLine = address >> layout::kDirtyShift;
+    const uint32_t lastLine = lastAddr >> layout::kDirtyShift;
+    std::memset(dirty + firstLine, 1, static_cast<size_t>(lastLine - firstLine) + 1u);
+    const uint32_t firstChunk = address >> layout::kDirtyChunkShift;
+    const uint32_t lastChunk = lastAddr >> layout::kDirtyChunkShift;
+    std::memset(dirtyChunk + firstChunk, 1, static_cast<size_t>(lastChunk - firstChunk) + 1u);
+#else
+    guest::ForEachSpan(address, size, [&](uint32_t, uint32_t bytes, uint32_t canonical, bool ram) {
+        if (!ram) return;
+        const uint32_t firstLine = canonical >> layout::kDirtyShift;
+        const uint32_t lastLine = (canonical + bytes - 1u) >> layout::kDirtyShift;
+        std::memset(dirty + firstLine, 1, static_cast<size_t>(lastLine - firstLine) + 1u);
+        const uint32_t firstChunk = canonical >> layout::kDirtyChunkShift;
+        const uint32_t lastChunk = (canonical + bytes - 1u) >> layout::kDirtyChunkShift;
+        std::memset(dirtyChunk + firstChunk, 1, static_cast<size_t>(lastChunk - firstChunk) + 1u);
+    });
+#endif
+}
+
 uint32_t GuestMemory::Write(uint32_t address, const void* src, uint32_t size) noexcept {
     if (size == 0) return 0;
     const uint8_t* in = static_cast<const uint8_t*>(src);
     uint8_t* dirty = DirtyMap();
+    uint8_t* dirtyChunk = DirtyChunkMap();
     uint32_t stored = 0;
 #if POYO_WIIU
     uint32_t addr = address;
@@ -353,6 +383,7 @@ uint32_t GuestMemory::Write(uint32_t address, const void* src, uint32_t size) no
             const uint32_t first = addr >> layout::kDirtyShift;
             const uint32_t last = (addr + chunk - 1) >> layout::kDirtyShift;
             std::memset(dirty + first, 1, last - first + 1);
+            dirtyChunk[addr >> layout::kDirtyChunkShift] = 1;
             stored += chunk;
         }
         in += chunk;
@@ -365,6 +396,9 @@ uint32_t GuestMemory::Write(uint32_t address, const void* src, uint32_t size) no
             std::memcpy(base_ + canonical, in, bytes);
             const uint32_t first = canonical >> layout::kDirtyShift, last = (canonical + bytes - 1) >> layout::kDirtyShift;
             std::memset(dirty + first, 1, last - first + 1);
+            const uint32_t firstC = canonical >> layout::kDirtyChunkShift;
+            const uint32_t lastC = (canonical + bytes - 1) >> layout::kDirtyChunkShift;
+            std::memset(dirtyChunk + firstC, 1, lastC - firstC + 1);
             stored += bytes;
         }
         in += bytes;
@@ -376,6 +410,7 @@ uint32_t GuestMemory::Write(uint32_t address, const void* src, uint32_t size) no
 uint32_t GuestMemory::Fill(uint32_t address, uint8_t value, uint32_t size) noexcept {
     if (size == 0) return 0;
     uint8_t* dirty = DirtyMap();
+    uint8_t* dirtyChunk = DirtyChunkMap();
     uint32_t stored = 0;
 #if POYO_WIIU
     uint32_t addr = address;
@@ -389,6 +424,7 @@ uint32_t GuestMemory::Fill(uint32_t address, uint8_t value, uint32_t size) noexc
             const uint32_t first = addr >> layout::kDirtyShift;
             const uint32_t last = (addr + chunk - 1) >> layout::kDirtyShift;
             std::memset(dirty + first, 1, last - first + 1);
+            dirtyChunk[addr >> layout::kDirtyChunkShift] = 1;
             stored += chunk;
         }
         addr += chunk;
@@ -400,6 +436,9 @@ uint32_t GuestMemory::Fill(uint32_t address, uint8_t value, uint32_t size) noexc
         std::memset(base_ + canonical, value, bytes);
         const uint32_t first = canonical >> layout::kDirtyShift, last = (canonical + bytes - 1) >> layout::kDirtyShift;
         std::memset(dirty + first, 1, last - first + 1);
+        const uint32_t firstC = canonical >> layout::kDirtyChunkShift;
+        const uint32_t lastC = (canonical + bytes - 1) >> layout::kDirtyChunkShift;
+        std::memset(dirtyChunk + firstC, 1, lastC - firstC + 1);
         stored += bytes;
     });
 #endif

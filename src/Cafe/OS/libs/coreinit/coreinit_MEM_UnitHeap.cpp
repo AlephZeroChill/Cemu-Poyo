@@ -1,4 +1,5 @@
 #include "Cafe/OS/common/OSCommon.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM_UnitHeap.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Spinlock.h"
@@ -114,6 +115,11 @@ namespace coreinit
 		{
 			memset(currentBlock, coreinit::MEMGetFillValForHeap(coreinit::HEAP_FILL_TYPE::ON_ALLOC), heap->blockSize);
 		}
+		if (PoyoBridge::IsDirtyTrackingEnabled())
+		{
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(heap), sizeof(MEMUnitHeap));
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(currentBlock), heap->blockSize);
+		}
 		heap->ReleaseLock();
 		return currentBlock;
 	}
@@ -131,6 +137,12 @@ namespace coreinit
 		heap->firstFreeBlock = releasedBlock;
 		if (heap->HasOptionFill())
 			memset(releasedBlock, coreinit::MEMGetFillValForHeap(coreinit::HEAP_FILL_TYPE::ON_FREE), heap->blockSize);
+		if (PoyoBridge::IsDirtyTrackingEnabled())
+		{
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(heap), sizeof(MEMUnitHeap));
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(releasedBlock),
+				heap->HasOptionFill() ? static_cast<uint32_t>(heap->blockSize) : static_cast<uint32_t>(sizeof(MEMUnitHeapBlock)));
+		}
 		heap->ReleaseLock();
 	}
 

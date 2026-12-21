@@ -1,5 +1,6 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
+#include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM_ExpHeap.h"
 
 #define EXP_HEAP_GET_FROM_FREE_BLOCKCHAIN(__blockchain__) (MEMExpHeapHead2*)((uintptr_t)__blockchain__ - offsetof(MEMExpHeapHead2, expHeapHead) - offsetof(MEMExpHeapHead40_t, chainFreeBlocks))
@@ -120,20 +121,38 @@ namespace coreinit
 		region->end = memBlockAddr + sizeof(MBlock2_t) + (uint32)memBlock->dataSize;
 	}
 
+	static inline void _MEMExpHeap_MarkDirtyObj(const void* ptr, uint32 size) noexcept
+	{
+		if (ptr && size > 0 && PoyoBridge::IsDirtyTrackingEnabled())
+			PoyoBridge::MarkDirtyRange(memory_getVirtualOffsetFromPointer(const_cast<void*>(ptr)), size);
+	}
+
 	void* _MEMExpHeap_RemoveMBlock(MBlockChain2_t* blockChain, MBlock2_t* block)
 	{
 		MEMPTR<MBlock2_t> prevBlock = block->prevBlock;
 		MEMPTR<MBlock2_t> nextBlock = block->nextBlock;
 
 		if (prevBlock)
+		{
 			prevBlock->nextBlock = nextBlock;
+			_MEMExpHeap_MarkDirtyObj(prevBlock.GetPtr(), sizeof(MBlock2_t));
+		}
 		else
+		{
 			blockChain->headMBlock = nextBlock;
+			_MEMExpHeap_MarkDirtyObj(blockChain, sizeof(MBlockChain2_t));
+		}
 
 		if (nextBlock)
+		{
 			nextBlock->prevBlock = prevBlock;
+			_MEMExpHeap_MarkDirtyObj(nextBlock.GetPtr(), sizeof(MBlock2_t));
+		}
 		else
+		{
 			blockChain->tailMBlock = prevBlock;
+			_MEMExpHeap_MarkDirtyObj(blockChain, sizeof(MBlockChain2_t));
+		}
 
 		return prevBlock.GetPtr();
 	}
@@ -147,18 +166,27 @@ namespace coreinit
 		{
 			nextBlock = prevBlock->nextBlock;
 			prevBlock->nextBlock = newBlock;
+			_MEMExpHeap_MarkDirtyObj(prevBlock, sizeof(MBlock2_t));
 		}
 		else
 		{
 			nextBlock = blockChain->headMBlock;
 			blockChain->headMBlock = newBlock;
+			_MEMExpHeap_MarkDirtyObj(blockChain, sizeof(MBlockChain2_t));
 		}
 
 		newBlock->nextBlock = nextBlock;
 		if (nextBlock)
+		{
 			nextBlock->prevBlock = newBlock;
+			_MEMExpHeap_MarkDirtyObj(nextBlock.GetPtr(), sizeof(MBlock2_t));
+		}
 		else
+		{
 			blockChain->tailMBlock = newBlock;
+			_MEMExpHeap_MarkDirtyObj(blockChain, sizeof(MBlockChain2_t));
+		}
+		_MEMExpHeap_MarkDirtyObj(newBlock, sizeof(MBlock2_t));
 
 		return newBlock;
 	}
@@ -472,6 +500,9 @@ void* MEMAllocFromExpHeapEx(MEMHeapHandle heap, uint32 size, sint32 alignment)
 	{
 		mem = _MEMExpHeap_AllocFromHead(heap, size, alignment);
 	}
+
+	if (mem)
+		_MEMExpHeap_MarkDirtyObj(mem, size);
 
 	heap->ReleaseLock();
 

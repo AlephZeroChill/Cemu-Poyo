@@ -1252,6 +1252,8 @@ namespace Rollback
 
 		if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 			return false;
+		if (PoyoBridge::IsEnabled() && PoyoBridge::IsDirtyTrackingEnabled())
+			g_cow.AttachDirtyMaps(PoyoBridge::GetDirtyLineMap(), PoyoBridge::GetDirtyChunkMap(), &PoyoBridge::IsHostPcInJit);
 
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
@@ -1669,6 +1671,8 @@ namespace Rollback
 					PoyoBridge::WaitForPrecompile();
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 					return;
+				if (PoyoBridge::IsEnabled() && PoyoBridge::IsDirtyTrackingEnabled())
+					g_cow.AttachDirtyMaps(PoyoBridge::GetDirtyLineMap(), PoyoBridge::GetDirtyChunkMap(), &PoyoBridge::IsHostPcInJit);
 				g_simFrame = 0;
 				g_simFrameAtomic.store(0, std::memory_order_release);
 				ClearHistory();
@@ -1732,6 +1736,8 @@ namespace Rollback
 					g_test.phase = TestPhase::Done;
 					return;
 				}
+				if (PoyoBridge::IsEnabled() && PoyoBridge::IsDirtyTrackingEnabled())
+					g_cow.AttachDirtyMaps(PoyoBridge::GetDirtyLineMap(), PoyoBridge::GetDirtyChunkMap(), &PoyoBridge::IsHostPcInJit);
 				g_sessionRunning.store(true, std::memory_order_release);
 				g_simFrame = 0;
 				ClearHistory();

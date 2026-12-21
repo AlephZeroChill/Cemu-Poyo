@@ -1199,6 +1199,19 @@ namespace Rollback
 		bool dirtySinceSnapshot = true;
 		CowCounters counters{};
 
+		// Two-level inline dirty maps from Poyo (optional; nullptr when Poyo dirty tracking is off).
+		enum class DirtyNarrowMode : uint8_t
+		{
+			Off = 0,
+			Auto = 1,
+			Verify = 2,
+		};
+		uint8_t* dirtyLines = nullptr;
+		uint8_t* dirtyChunks = nullptr;
+		bool (*isJitPcFn)(uintptr_t) = nullptr;
+		DirtyNarrowMode dirtyNarrowMode = DirtyNarrowMode::Off;
+		std::vector<uint8_t> hleTouched; // 1 = page faulted from non-JIT HLE or verify-missed (always diff)
+
 		// Optional per-4KiB-page dirty-region heatmap (allocated only when CEMU_COW_HEATMAP_OUT is set)
 		bool heatmapEnabled = false;
 		uint64_t heatmapNormalSnaps = 0;
@@ -1218,6 +1231,60 @@ namespace Rollback
 #elif defined(_WIN32)
 		void* vehHandle = nullptr;
 #endif
+
+		static inline bool AnyDirtyLine64(const uint8_t* p) noexcept
+		{
+			uint64_t acc = 0;
+			for (size_t i = 0; i < 8; ++i)
+			{
+				uint64_t w = 0;
+				std::memcpy(&w, p + i * 8, 8);
+				acc |= w;
+			}
+			return acc != 0;
+		}
+
+		inline void MarkDirtyGuestRange(uint32_t guestAddr, uint32_t size) noexcept
+		{
+			if (size == 0)
+				return;
+			if (armed.load(std::memory_order_relaxed))
+				dirtySinceSnapshot = true;
+			const uint64_t end64 = std::min<uint64_t>(uint64_t{guestAddr} + size, 0x100000000ULL);
+			if (end64 <= guestAddr)
+				return;
+			const uint32_t lastAddr = static_cast<uint32_t>(end64 - 1u);
+			if (!hleTouched.empty())
+			{
+				const uint32_t firstPg = guestAddr >> 12;
+				const uint32_t lastPg = lastAddr >> 12;
+				std::memset(hleTouched.data() + firstPg, 1, static_cast<size_t>(lastPg - firstPg) + 1u);
+			}
+			if (!dirtyLines || !dirtyChunks)
+				return;
+			const uint32_t firstLine = guestAddr >> 6;
+			const uint32_t lastLine = lastAddr >> 6;
+			std::memset(dirtyLines + firstLine, 1, static_cast<size_t>(lastLine - firstLine) + 1u);
+			const uint32_t firstChunk = guestAddr >> 16;
+			const uint32_t lastChunk = lastAddr >> 16;
+			std::memset(dirtyChunks + firstChunk, 1, static_cast<size_t>(lastChunk - firstChunk) + 1u);
+		}
+
+		inline void ClearDirtyMapsForTrackedPages() noexcept
+		{
+			if (!dirtyLines || !dirtyChunks)
+				return;
+			for (const ShadowEntry& hp : hotPages)
+			{
+				std::memset(dirtyLines + (static_cast<size_t>(hp.pageIdx) << 6), 0, 64);
+				dirtyChunks[hp.pageIdx >> 4] = 0;
+			}
+			for (uint32_t pg : openUnshadowed)
+			{
+				std::memset(dirtyLines + (static_cast<size_t>(pg) << 6), 0, 64);
+				dirtyChunks[pg >> 4] = 0;
+			}
+		}
 
 		static void ProtectRange(uint8_t* addr, size_t len, bool writable) noexcept
 		{
@@ -1606,6 +1673,25 @@ namespace Rollback
 				const uint32_t pageIdx = static_cast<uint32_t>((addr - base) >> 12);
 				if (impl->OpenPageSignalSafe(pageIdx, true))
 				{
+					if (impl->isJitPcFn && !impl->hleTouched.empty())
+					{
+						uintptr_t hostPc = 0;
+#if defined(__linux__) && defined(__x86_64__)
+						if (uctx)
+							hostPc = static_cast<uintptr_t>(static_cast<ucontext_t*>(uctx)->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__linux__) && defined(__aarch64__)
+						if (uctx)
+							hostPc = static_cast<uintptr_t>(static_cast<ucontext_t*>(uctx)->uc_mcontext.pc);
+#elif defined(__APPLE__) && defined(__aarch64__)
+						if (uctx)
+							hostPc = static_cast<uintptr_t>(static_cast<ucontext_t*>(uctx)->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+						if (uctx)
+							hostPc = static_cast<uintptr_t>(static_cast<ucontext_t*>(uctx)->uc_mcontext->__ss.__rip);
+#endif
+						if (hostPc == 0 || !impl->isJitPcFn(hostPc))
+							impl->hleTouched[pageIdx] = 1;
+					}
 					impl->faultsSincePrev.fetch_add(1, std::memory_order_relaxed);
 					return;
 				}
@@ -1655,6 +1741,19 @@ namespace Rollback
 					const uint32_t pageIdx = static_cast<uint32_t>((addr - base) >> 12);
 					if (impl->OpenPageSignalSafe(pageIdx, true))
 					{
+						if (impl->isJitPcFn && !impl->hleTouched.empty())
+						{
+							uintptr_t hostPc = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+							if (ep->ContextRecord)
+								hostPc = static_cast<uintptr_t>(ep->ContextRecord->Rip);
+#elif defined(_M_ARM64) || defined(__aarch64__)
+							if (ep->ContextRecord)
+								hostPc = static_cast<uintptr_t>(ep->ContextRecord->Pc);
+#endif
+							if (hostPc == 0 || !impl->isJitPcFn(hostPc))
+								impl->hleTouched[pageIdx] = 1;
+						}
 						impl->faultsSincePrev.fetch_add(1, std::memory_order_relaxed);
 						return EXCEPTION_CONTINUE_EXECUTION;
 					}
@@ -1716,6 +1815,7 @@ namespace Rollback
 		t.heat.assign(kTotalPages, 0);
 		t.faultRecordedIn.assign(kTotalPages, 0);
 		t.faultRecordedPtr.assign(kTotalPages, nullptr);
+		t.hleTouched.assign(kTotalPages, 0);
 
 		const char* hmOut = std::getenv("CEMU_COW_HEATMAP_OUT");
 		t.heatmapEnabled = (hmOut && hmOut[0] != '\0');
@@ -1884,6 +1984,11 @@ namespace Rollback
 		t.faultBlocks.clear();
 		t.shadowFree.clear();
 		t.shadowBlocks.clear();
+		t.dirtyLines = nullptr;
+		t.dirtyChunks = nullptr;
+		t.isJitPcFn = nullptr;
+		t.dirtyNarrowMode = Impl::DirtyNarrowMode::Off;
+		t.hleTouched.clear();
 		t.pool.reset();
 #endif
 	}
@@ -1891,6 +1996,39 @@ namespace Rollback
 	bool CowTracker::IsArmed() const noexcept
 	{
 		return m_impl->armed.load(std::memory_order_relaxed);
+	}
+
+	void CowTracker::AttachDirtyMaps(uint8_t* dirtyLines, uint8_t* dirtyChunks, bool (*isJitPcFn)(uintptr_t))
+	{
+		Impl& t = *m_impl;
+		t.dirtyLines = dirtyLines;
+		t.dirtyChunks = dirtyChunks;
+		t.isJitPcFn = isJitPcFn;
+		t.dirtyNarrowMode = Impl::DirtyNarrowMode::Off;
+		if (!dirtyLines || !dirtyChunks)
+			return;
+		if (t.hleTouched.size() != kTotalPages)
+			t.hleTouched.assign(kTotalPages, 0);
+		// Default to full parallel SIMD diffing (Off) so unmarked C++ HLE writes to JIT-warmed
+		// hot pages (OSThread_t, MEM*Heap, memcpy, GX2/AX/FSA) can never be skipped across rollbacks.
+		// Explicit CEMU_POYO_DIRTY_NARROW=auto|1 or verify|2 remains available for profiling/tests.
+		const char* env = std::getenv("CEMU_POYO_DIRTY_NARROW");
+		if (env && (std::strcmp(env, "auto") == 0 || std::strcmp(env, "1") == 0))
+			t.dirtyNarrowMode = Impl::DirtyNarrowMode::Auto;
+		else if (env && (std::strcmp(env, "verify") == 0 || std::strcmp(env, "2") == 0))
+			t.dirtyNarrowMode = Impl::DirtyNarrowMode::Verify;
+		else
+			t.dirtyNarrowMode = Impl::DirtyNarrowMode::Off;
+		t.ClearDirtyMapsForTrackedPages();
+		cemuLog_log(LogType::Force, "[RollbackCow] Attached 2-level Poyo DirtyMap+DirtyChunkMap (mode={}, jitPcClassifier={})",
+			t.dirtyNarrowMode == Impl::DirtyNarrowMode::Auto ? "auto" :
+			(t.dirtyNarrowMode == Impl::DirtyNarrowMode::Verify ? "verify" : "off"),
+			isJitPcFn != nullptr);
+	}
+
+	void CowTracker::MarkDirtyRange(uint32_t guestAddr, uint32_t size) noexcept
+	{
+		m_impl->MarkDirtyGuestRange(guestAddr, size);
 	}
 
 	void CowTracker::EnsureWritableRange(void* ptr, size_t size)
@@ -1903,6 +2041,7 @@ namespace Rollback
 		if (addr < base || addr >= base + 0x100000000ULL)
 			return;
 		const uintptr_t end = std::min<uintptr_t>(addr + size, base + 0x100000000ULL);
+		t.MarkDirtyGuestRange(static_cast<uint32_t>(addr - base), static_cast<uint32_t>(end - addr));
 		const uint32_t firstPg = static_cast<uint32_t>((addr - base) >> 12);
 		const uint32_t lastPg = static_cast<uint32_t>(((end - 1) - base) >> 12);
 		// EnsureWritableRange runs in normal host-thread context (e.g. FSReadFile), never inside a signal handler,
@@ -1952,8 +2091,13 @@ namespace Rollback
 			std::array<uint64_t, kMaxParts> partHashXor{};
 			std::array<size_t, kMaxParts> partGranules{};
 			std::array<size_t, kMaxParts> partPages{};
+			std::array<size_t, kMaxParts> partSkipped{};
+			std::array<size_t, kMaxParts> partDiffed{};
+			std::array<size_t, kMaxParts> partVerifyMisses{};
 			std::array<size_t, kMaxParts> partBytes{};
 			std::atomic<size_t> nextIdx{0};
+			const bool hasDirtyMaps = (t.dirtyLines != nullptr && t.dirtyChunks != nullptr);
+			const auto narrowMode = hasDirtyMaps ? t.dirtyNarrowMode : Impl::DirtyNarrowMode::Off;
 
 			const auto runPart = [&](int partIdx) {
 				const size_t p = static_cast<size_t>(partIdx);
@@ -1967,6 +2111,9 @@ namespace Rollback
 				uint64_t hXor = 0;
 				size_t granules = 0;
 				size_t dirtyPg = 0;
+				size_t skippedPg = 0;
+				size_t diffedPg = 0;
+				size_t verifyMisses = 0;
 				size_t bytes = 0;
 
 				constexpr size_t kBatch = 64;
@@ -1978,6 +2125,64 @@ namespace Rollback
 					const size_t hi = std::min(lo + kBatch, n);
 					for (size_t i = lo; i < hi; ++i)
 					{
+						ShadowEntry& hp = t.hotPages[i];
+						const uint32_t pg = hp.pageIdx;
+						const bool isHlePg = (!t.hleTouched.empty() && t.hleTouched[pg] != 0);
+
+						if (narrowMode == Impl::DirtyNarrowMode::Auto && !isHlePg)
+						{
+							if (t.dirtyChunks[pg >> 4] == 0)
+							{
+								++skippedPg;
+								if (hp.heat > 0)
+									--hp.heat;
+								continue;
+							}
+							uint8_t* line64 = t.dirtyLines + (static_cast<size_t>(pg) << 6);
+							if (!Impl::AnyDirtyLine64(line64))
+							{
+								++skippedPg;
+								if (hp.heat > 0)
+									--hp.heat;
+								continue;
+							}
+							std::memset(line64, 0, 64);
+						}
+						else if (hasDirtyMaps)
+						{
+							// In Verify or HLE-touched mode, sample dirty flags before clearing line bits.
+							const bool chunkMarked = (t.dirtyChunks[pg >> 4] != 0);
+							uint8_t* line64 = t.dirtyLines + (static_cast<size_t>(pg) << 6);
+							const bool lineMarked = chunkMarked && Impl::AnyDirtyLine64(line64);
+							if (lineMarked)
+								std::memset(line64, 0, 64);
+							if (narrowMode == Impl::DirtyNarrowMode::Verify && !isHlePg)
+							{
+								uint8_t* dst = slice.payload.EnsureTail(kPageSize);
+								size_t written = 0;
+								++diffedPg;
+								const uint64_t mask = t.FusedDiffPage(pg, hp.live, hp.shadow, dst, &written, &hXor);
+								if (written > 0)
+								{
+									if (!lineMarked)
+									{
+										++verifyMisses;
+										t.hleTouched[pg] = 1; // Self-heal to HLE-always-diff!
+									}
+									slice.headers.push_back(LineDelta{pg, static_cast<uint32_t>(slice.payload.size), mask});
+									slice.payload.size += written;
+									granules += static_cast<size_t>(std::popcount(mask));
+									++dirtyPg;
+									bytes += written;
+									hp.heat = t.heatWhileChanging;
+								}
+								else if (hp.heat > 0)
+								{
+									--hp.heat;
+								}
+								continue;
+							}
+						}
 #if defined(__x86_64__) || defined(_M_X64)
 						if (i + 2 < hi)
 						{
@@ -1985,13 +2190,13 @@ namespace Rollback
 							_mm_prefetch(reinterpret_cast<const char*>(t.hotPages[i + 2].shadow), _MM_HINT_T0);
 						}
 #endif
-						ShadowEntry& hp = t.hotPages[i];
 						uint8_t* dst = slice.payload.EnsureTail(kPageSize);
 						size_t written = 0;
-						const uint64_t mask = t.FusedDiffPage(hp.pageIdx, hp.live, hp.shadow, dst, &written, &hXor);
+						++diffedPg;
+						const uint64_t mask = t.FusedDiffPage(pg, hp.live, hp.shadow, dst, &written, &hXor);
 						if (written > 0)
 						{
-							slice.headers.push_back(LineDelta{hp.pageIdx, static_cast<uint32_t>(slice.payload.size), mask});
+							slice.headers.push_back(LineDelta{pg, static_cast<uint32_t>(slice.payload.size), mask});
 							slice.payload.size += written;
 							granules += static_cast<size_t>(std::popcount(mask));
 							++dirtyPg;
@@ -2007,6 +2212,9 @@ namespace Rollback
 				partHashXor[p] = hXor;
 				partGranules[p] = granules;
 				partPages[p] = dirtyPg;
+				partSkipped[p] = skippedPg;
+				partDiffed[p] = diffedPg;
+				partVerifyMisses[p] = verifyMisses;
 				partBytes[p] = bytes;
 			};
 
@@ -2020,16 +2228,31 @@ namespace Rollback
 				runPart(0);
 			}
 
+			size_t totalSkipped = 0;
+			size_t totalDiffed = 0;
+			size_t totalVerifyMisses = 0;
 			for (size_t p = 0; p < parts; ++p)
 			{
 				t.ramXorHash ^= partHashXor[p];
 				prof.dirtyGranules += partGranules[p];
 				prof.dirtyPages += partPages[p];
+				totalSkipped += partSkipped[p];
+				totalDiffed += partDiffed[p];
+				totalVerifyMisses += partVerifyMisses[p];
 				prof.bytesLogged += partBytes[p];
 			}
-			t.counters.pagesDiffed += n;
+			prof.pagesSkippedByDirty = totalSkipped;
+			t.counters.pagesDiffed += totalDiffed;
+			t.counters.pagesSkippedByDirty += totalSkipped;
+			t.counters.dirtyVerifyMisses += totalVerifyMisses;
 			t.counters.granulesLogged += prof.dirtyGranules;
 			t.counters.bytesLogged += prof.bytesLogged;
+			// Clear 64 KiB dirty chunk flags AFTER all parallel workers finish reading them!
+			if (hasDirtyMaps)
+			{
+				for (const ShadowEntry& hp : t.hotPages)
+					t.dirtyChunks[hp.pageIdx >> 4] = 0;
+			}
 		}
 		if (alongside && !alongsideRan)
 			alongside();
@@ -2199,6 +2422,7 @@ namespace Rollback
 		const uint64_t newId = t.nextSnapId++;
 		t.logs.push_back(t.TakeLog(newId, t.ramXorHash));
 		t.ReserveFaultBuffers(kFaultReservePages);
+		t.ClearDirtyMapsForTrackedPages();
 		t.PromoteOpenUnshadowed(t.heatAfterFault);
 		prof.promoteMs = static_cast<double>(NowNs() - tProm0) / 1e6;
 
@@ -2234,7 +2458,20 @@ namespace Rollback
 			return false;
 		}
 
-		const bool liveClean = liveCleanHint && !t.dirtySinceSnapshot && t.openUnshadowed.empty();
+		bool liveClean = liveCleanHint && !t.dirtySinceSnapshot && t.openUnshadowed.empty();
+		if (liveClean && t.dirtyLines && t.dirtyChunks && !t.hotPages.empty())
+		{
+			for (const ShadowEntry& hp : t.hotPages)
+			{
+				const uint32_t pg = hp.pageIdx;
+				if (t.dirtyChunks[pg >> 4] != 0 &&
+				    Impl::AnyDirtyLine64(t.dirtyLines + (static_cast<size_t>(pg) << 6)))
+				{
+					liveClean = false;
+					break;
+				}
+			}
+		}
 		prof.liveClean = liveClean;
 		if (liveClean)
 			++t.counters.cleanRestores;
@@ -2460,6 +2697,7 @@ namespace Rollback
 			t.faultFree.push_back(fe.data);
 		t.logs.back()->Reset(targetSnapId, targetRamHash);
 		t.ReserveFaultBuffers(kFaultReservePages);
+		t.ClearDirtyMapsForTrackedPages();
 		t.PromoteOpenUnshadowed(t.heatAfterFault);
 		prof.settleMs = static_cast<double>(NowNs() - tSettle0) / 1e6;
 

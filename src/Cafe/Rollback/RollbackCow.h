@@ -25,6 +25,8 @@ namespace Rollback
 		uint64_t pagesCooled = 0;
 		uint64_t pagesReprotected = 0;
 		uint64_t pagesDiffed = 0;
+		uint64_t pagesSkippedByDirty = 0;
+		uint64_t dirtyVerifyMisses = 0;
 		uint64_t granulesLogged = 0;
 		uint64_t bytesLogged = 0;
 	};
@@ -40,6 +42,7 @@ namespace Rollback
 		size_t openUnshadowed = 0;
 		size_t cooledPages = 0;
 		size_t dirtyPages = 0;
+		size_t pagesSkippedByDirty = 0;
 		size_t dirtyGranules = 0;
 		size_t bytesLogged = 0;
 		uint32_t faultsSincePrev = 0;
@@ -81,6 +84,15 @@ namespace Rollback
 		// Arms 4 KiB write protection over `spans`, opens baseline snapshot S0, and computes the
 		// initial resident RAM XOR hash. Returns S0's snapId (>= 1), or 0 on failure.
 		uint64_t Init(uint8_t* memBase, const std::vector<WritableSpan>& spans);
+
+		// Attaches Poyo's 2-level inline dirty maps (64B lines + 64 KiB chunks) so Snapshot() skips
+		// untouched JIT-owned hot pages without reading guest or shadow RAM.
+		// Optional `isJitPcFn` (must be lock-free & signal/VEH-safe) classifies cold-page faults as
+		// JIT vs C++ HLE so HLE-owned hot pages are always SIMD-diffed safely.
+		void AttachDirtyMaps(uint8_t* dirtyLines, uint8_t* dirtyChunks, bool (*isJitPcFn)(uintptr_t) = nullptr);
+
+		// Marks [guestAddr, guestAddr + size) in attached 2-level dirty maps (for HLE guest RAM writes).
+		void MarkDirtyRange(uint32_t guestAddr, uint32_t size) noexcept;
 
 		// Disarms write protection and releases resources.
 		void Shutdown();

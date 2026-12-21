@@ -26,6 +26,7 @@ namespace {
 
 constexpr int32_t kPolicy = static_cast<int32_t>(layout::kPolicyOffset);
 constexpr int32_t kDirty = static_cast<int32_t>(layout::kDirtyOffset);
+constexpr int32_t kDirtyChunk = static_cast<int32_t>(layout::kDirtyChunkOffset);
 constexpr uint32_t kMask = layout::kWindowMask;
 constexpr bool FitsPosDisp32(uint32_t addr) noexcept { return addr < 0x80000000u; }
 
@@ -2642,12 +2643,57 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
             cFirst = static_cast<uint32_t>(sa.imm) & kMask;
             if (fusedV != kNoValue) WriteFusedStoreValue(r15 + static_cast<int32_t>(cFirst), fusedV, tv);
             else WriteStoreValue(r15 + static_cast<int32_t>(cFirst), sv, size, swap, tTmp);
+            if (env_.trackDirty) {
+                const uint32_t cLast = (static_cast<uint32_t>(sa.imm) + size - 1u) & kMask;
+                const uint32_t l0 = cFirst >> layout::kDirtyShift;
+                const uint32_t l1 = cLast >> layout::kDirtyShift;
+                g.mov(byte[r15 + kDirty + static_cast<int32_t>(l0)], 1);
+                if (l1 != l0) g.mov(byte[r15 + kDirty + static_cast<int32_t>(l1)], 1);
+                const uint32_t ch0 = cFirst >> layout::kDirtyChunkShift;
+                const uint32_t ch1 = cLast >> layout::kDirtyChunkShift;
+                g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch0)], 1);
+                if (ch1 != ch0) g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch1)], 1);
+            }
         } else {
             tAddr = TakeI();
             if (needValTmp) tTmp = TakeI();
             Canon(tAddr.cvt32(), in.a, kMask);
             if (fusedV != kNoValue) WriteFusedStoreValue(r15 + tAddr, fusedV, tv);
             else WriteStoreValue(r15 + tAddr, sv, size, swap, tTmp);
+            if (env_.trackDirty) {
+                if (size == 1) {
+                    g.shr(tAddr.cvt32(), layout::kDirtyShift);
+                    g.mov(byte[r15 + tAddr + kDirty], 1);
+                    g.shr(tAddr.cvt32(), layout::kDirtyChunkShiftFromLine);
+                    g.mov(byte[r15 + tAddr + kDirtyChunk], 1);
+                } else {
+                    // Hot path: 2 dirty marks (64B line + 64 KiB chunk). Unaligned stores straddling a 64B line
+                    // (addr & 63 > 64 - size) jump cold to mark the tail line/chunk too (100% miss-free, half store pressure).
+                    Label& straddle = NewLabel();
+                    Label& straddleDone = NewLabel();
+                    const Reg64 tLine = needValTmp ? tTmp : TakeI();
+                    g.mov(tLine.cvt32(), tAddr.cvt32());
+                    g.shr(tLine.cvt32(), layout::kDirtyShift);
+                    g.mov(byte[r15 + tLine + kDirty], 1);
+                    g.shr(tLine.cvt32(), layout::kDirtyChunkShiftFromLine);
+                    g.mov(byte[r15 + tLine + kDirtyChunk], 1);
+                    g.and_(tAddr.cvt32(), 63);
+                    g.cmp(tAddr.cvt32(), static_cast<int32_t>(64u - size));
+                    JccCold(kA, straddle);
+                    g.L(straddleDone);
+                    Cold([this, &straddle, &straddleDone, v, size, tAddr] {
+                        g.L(straddle);
+                        Canon(tAddr.cvt32(), f_.insts[v].a, kMask);
+                        g.add(tAddr.cvt32(), static_cast<int32_t>(size - 1u));
+                        if constexpr (kMask != 0xFFFFFFFFu) g.and_(tAddr.cvt32(), kMask);
+                        g.shr(tAddr.cvt32(), layout::kDirtyShift);
+                        g.mov(byte[r15 + tAddr + kDirty], 1);
+                        g.shr(tAddr.cvt32(), layout::kDirtyChunkShiftFromLine);
+                        g.mov(byte[r15 + tAddr + kDirtyChunk], 1);
+                        JmpHot(straddleDone);
+                    });
+                }
+            }
         }
         return;
     }
@@ -2691,12 +2737,15 @@ void Emitter::EmitStore(ValueId v, uint32_t prepSize, int prepReg) {
     } else {
         WriteStoreValue(r15 + tAddr, sv, size, swap, tTmp);
     }
-    // The dirty mark of the (one) 64-byte block.
+    // The dirty mark of the (one) 64-byte block and its 64 KiB chunk.
     if (immAddr) {
-        g.mov(byte[r15 + kDirty + static_cast<int32_t>(cFirst >> 6)], 1);
+        g.mov(byte[r15 + kDirty + static_cast<int32_t>(cFirst >> layout::kDirtyShift)], 1);
+        g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(cFirst >> layout::kDirtyChunkShift)], 1);
     } else {
-        g.shr(tAddr.cvt32(), 6);
+        g.shr(tAddr.cvt32(), layout::kDirtyShift);
         g.mov(byte[r15 + tAddr + kDirty], 1);
+        g.shr(tAddr.cvt32(), layout::kDirtyChunkShiftFromLine);
+        g.mov(byte[r15 + tAddr + kDirtyChunk], 1);
     }
     g.L(done);
     Cold(slowPath);
@@ -2786,11 +2835,21 @@ void Emitter::EmitDcbz(ValueId v) {
                 g.movups(xword[r15 + tAddr], z);
                 g.movups(xword[r15 + tAddr + 16], z);
             }
+            if (env_.trackDirty) {
+                g.mov(byte[r15 + kDirty + static_cast<int32_t>(c >> layout::kDirtyShift)], 1);
+                g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(c >> layout::kDirtyChunkShift)], 1);
+            }
         } else {
             const Reg64 tAddr = TakeI();
             Canon(tAddr.cvt32(), in.a, kDcbzMask);
             g.movups(xword[r15 + tAddr], z);
             g.movups(xword[r15 + tAddr + 16], z);
+            if (env_.trackDirty) {
+                g.shr(tAddr.cvt32(), layout::kDirtyShift);
+                g.mov(byte[r15 + tAddr + kDirty], 1);
+                g.shr(tAddr.cvt32(), layout::kDirtyChunkShiftFromLine);
+                g.mov(byte[r15 + tAddr + kDirtyChunk], 1);
+            }
         }
         return;
     }
@@ -2808,7 +2867,8 @@ void Emitter::EmitDcbz(ValueId v) {
             g.movups(xword[r15 + tAddr], z);
             g.movups(xword[r15 + tAddr + 16], z);
         }
-        g.mov(byte[r15 + kDirty + static_cast<int32_t>(c >> 6)], 1);
+        g.mov(byte[r15 + kDirty + static_cast<int32_t>(c >> layout::kDirtyShift)], 1);
+        g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(c >> layout::kDirtyChunkShift)], 1);
     } else {
         const Reg64 tAddr = TakeI(), tPol = TakeI();
         Canon(tAddr.cvt32(), in.a, kDcbzMask);
@@ -2819,8 +2879,10 @@ void Emitter::EmitDcbz(ValueId v) {
         g.xorps(z, z);
         g.movups(xword[r15 + tAddr], z);
         g.movups(xword[r15 + tAddr + 16], z);
-        g.shr(tAddr.cvt32(), 6);
+        g.shr(tAddr.cvt32(), layout::kDirtyShift);
         g.mov(byte[r15 + tAddr + kDirty], 1);
+        g.shr(tAddr.cvt32(), layout::kDirtyChunkShiftFromLine);
+        g.mov(byte[r15 + tAddr + kDirtyChunk], 1);
     }
     g.L(done);
     Cold([this, &slow, &done, v] {
@@ -2870,6 +2932,15 @@ void Emitter::EmitStoreGuard(ValueId v) {
     if (env_.directStores) {
         if (sb.kind == SrcKind::Imm) {
             const uint32_t first = (static_cast<uint32_t>(sb.imm) + static_cast<uint32_t>(lo)) & kMask;
+            if (env_.trackDirty) {
+                const uint32_t last = (first + span - 1u) & kMask;
+                MarkDirtyRange(r15 + kDirty + static_cast<int32_t>(first >> layout::kDirtyShift),
+                               r15 + kDirty + static_cast<int32_t>(last >> layout::kDirtyShift), span);
+                const uint32_t ch0 = first >> layout::kDirtyChunkShift;
+                const uint32_t ch1 = last >> layout::kDirtyChunkShift;
+                g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch0)], 1);
+                if (ch1 != ch0) g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch1)], 1);
+            }
             if (FitsPosDisp32(first)) {
                 g.lea(r, ptr[r15 + static_cast<int32_t>(first)]);
             } else {
@@ -2885,6 +2956,19 @@ void Emitter::EmitStoreGuard(ValueId v) {
                 if (lo) g.add(r.cvt32(), lo);
             }
             if constexpr (kMask != 0xFFFFFFFFu) g.and_(r.cvt32(), kMask);
+            if (env_.trackDirty) {
+                const Reg64 tFirst = TakeI(), tLast = TakeI();
+                g.mov(tFirst.cvt32(), r.cvt32());
+                g.lea(tLast.cvt32(), ptr[r + static_cast<int32_t>(span - 1u)]);
+                if constexpr (kMask != 0xFFFFFFFFu) g.and_(tLast.cvt32(), kMask);
+                g.shr(tFirst.cvt32(), layout::kDirtyShift);
+                g.shr(tLast.cvt32(), layout::kDirtyShift);
+                MarkDirtyRange(r15 + tFirst + kDirty, r15 + tLast + kDirty, span);
+                g.shr(tFirst.cvt32(), layout::kDirtyChunkShiftFromLine);
+                g.mov(byte[r15 + tFirst + kDirtyChunk], 1);
+                g.shr(tLast.cvt32(), layout::kDirtyChunkShiftFromLine);
+                g.mov(byte[r15 + tLast + kDirtyChunk], 1);
+            }
             g.add(r, r15);
         }
         Done(v, r);
@@ -2905,8 +2989,12 @@ void Emitter::EmitStoreGuard(ValueId v) {
                 g.or_(R8(r.getIdx()), byte[r15 + p1]);
             }
             JccCold(kNe, fail);
-            MarkDirtyRange(r15 + kDirty + static_cast<int32_t>(first >> 6), r15 + kDirty + static_cast<int32_t>(last >> 6),
-                           span);
+            MarkDirtyRange(r15 + kDirty + static_cast<int32_t>(first >> layout::kDirtyShift),
+                           r15 + kDirty + static_cast<int32_t>(last >> layout::kDirtyShift), span);
+            const uint32_t ch0 = first >> layout::kDirtyChunkShift;
+            const uint32_t ch1 = last >> layout::kDirtyChunkShift;
+            g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch0)], 1);
+            if (ch1 != ch0) g.mov(byte[r15 + kDirtyChunk + static_cast<int32_t>(ch1)], 1);
             if (FitsPosDisp32(first)) {
                 g.lea(r, ptr[r15 + static_cast<int32_t>(first)]);
             } else {
@@ -2941,9 +3029,13 @@ void Emitter::EmitStoreGuard(ValueId v) {
         g.or_(R8(tPol.getIdx()), byte[r15 + r + kPolicy]);
         JccCold(kNe, fail);
         g.mov(tPol.cvt32(), tFirst.cvt32());
-        g.shr(tPol.cvt32(), 6);
-        g.shr(tLast.cvt32(), 6);
+        g.shr(tPol.cvt32(), layout::kDirtyShift);
+        g.shr(tLast.cvt32(), layout::kDirtyShift);
         MarkDirtyRange(r15 + tPol + kDirty, r15 + tLast + kDirty, span);
+        g.shr(tPol.cvt32(), layout::kDirtyChunkShiftFromLine);
+        g.mov(byte[r15 + tPol + kDirtyChunk], 1);
+        g.shr(tLast.cvt32(), layout::kDirtyChunkShiftFromLine);
+        g.mov(byte[r15 + tLast + kDirtyChunk], 1);
         g.lea(r, ptr[r15 + tFirst]);
     }
     g.L(done);

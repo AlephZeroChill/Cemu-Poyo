@@ -36,6 +36,7 @@ TestWindow::TestWindow() {
     }
     Commit(base + layout::kPolicyOffset, layout::kPolicySize);
     Commit(base + layout::kDirtyOffset, layout::kDirtySize);
+    Commit(base + layout::kDirtyChunkOffset, layout::kDirtyChunkSize);
     Commit(base + layout::kCodeMapOffset, layout::kCodeMapSize);
 #else
     reservation_ = mmap(nullptr, kTotal, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

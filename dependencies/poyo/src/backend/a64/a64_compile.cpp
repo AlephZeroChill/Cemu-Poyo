@@ -1492,6 +1492,9 @@ void Compiler::EmitStore(ValueId v, const Inst& inst) {
     e_.Movz(false, one, 1);
     e_.LsrImm(false, t, canon, layout::kDirtyShift);
     e_.LdStReg(LS::STRB, one, kDirty, t);
+    EmitDirtyChunkBase(e_, t);
+    e_.LsrImm(false, canon, canon, layout::kDirtyChunkShift);
+    e_.LdStReg(LS::STRB, one, t, canon);
     e_.Bind(done);
 }
 
@@ -1521,6 +1524,10 @@ void Compiler::EmitDcbz(ValueId v, const Inst& inst) {
     e_.Movz(false, t, 1);
     e_.LsrImm(false, canon, canon, layout::kDirtyShift);
     e_.LdStReg(LS::STRB, t, kDirty, canon);
+    const R chunkBase = TakeInt(p);
+    EmitDirtyChunkBase(e_, chunkBase);
+    e_.LsrImm(false, canon, canon, layout::kDirtyChunkShiftFromLine);
+    e_.LdStReg(LS::STRB, t, chunkBase, canon);
     e_.Bind(done);
 }
 
@@ -1602,6 +1609,14 @@ void Compiler::EmitStoreGuard(ValueId v, const Inst& inst) {
             e_.MovImm32(t, d1);
             e_.LdStReg(LS::STRB, last, kDirty, t);
         }
+        const uint32_t ch0 = c >> layout::kDirtyChunkShift, ch1 = lastC >> layout::kDirtyChunkShift;
+        EmitDirtyChunkBase(e_, first);
+        e_.MovImm32(t, ch0);
+        e_.LdStReg(LS::STRB, last, first, t);
+        if (ch1 != ch0) {
+            e_.MovImm32(t, ch1);
+            e_.LdStReg(LS::STRB, last, first, t);
+        }
         e_.MovImm32(first, c);
         e_.AddReg(true, d, kMem, first);
         e_.Bind(done);
@@ -1652,6 +1667,13 @@ void Compiler::EmitStoreGuard(ValueId v, const Inst& inst) {
             e_.LsrImm(false, last, last, layout::kDirtyShift);
             e_.LdStReg(LS::STRB, ones, kDirty, last);
         }
+        EmitDirtyChunkBase(e_, t);
+        if (span > 1) {
+            e_.LsrImm(false, last, last, layout::kDirtyChunkShiftFromLine);
+            e_.LdStReg(LS::STRB, ones, t, last);
+        }
+        e_.LsrImm(false, last, first, layout::kDirtyChunkShift);
+        e_.LdStReg(LS::STRB, ones, t, last);
     }
     e_.AddReg(true, d, kMem, first);
     e_.Bind(done);
@@ -2738,6 +2760,10 @@ void Compiler::EmitPsqStoreTail(ValueId v, const Inst& inst, uint32_t size, Labe
     e_.Movz(false, t, 1);
     e_.LsrImm(false, canon, canon, layout::kDirtyShift);
     e_.LdStReg(LS::STRB, t, kDirty, canon);
+    const R chunkBase = TakeInt(q);
+    EmitDirtyChunkBase(e_, chunkBase);
+    e_.LsrImm(false, canon, canon, layout::kDirtyChunkShiftFromLine);
+    e_.LdStReg(LS::STRB, t, chunkBase, canon);
     e_.Bind(done);
 }
 

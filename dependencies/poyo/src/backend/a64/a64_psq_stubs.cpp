@@ -260,6 +260,9 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
                 e.Movz(false, 14, 1);
                 e.LsrImm(false, 13, 13, layout::kDirtyShift);
                 e.LdStReg(LS::STRB, 14, kDirty, 13);
+                EmitDirtyChunkBase(e, 12);
+                e.LsrImm(false, 13, 13, layout::kDirtyChunkShiftFromLine);
+                e.LdStReg(LS::STRB, 14, 12, 13);
                 e.Ret();
                 e.Bind(slow);
                 BTo(e, out.helpers[kStubStore1 + i]);  // returns to our caller (x30 untouched)

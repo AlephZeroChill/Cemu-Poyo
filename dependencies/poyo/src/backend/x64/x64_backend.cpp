@@ -404,6 +404,10 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
                     g.shr(edx, layout::kDirtyShift);
                     g.mov(byte[r15 + rcx + static_cast<int32_t>(layout::kDirtyOffset)], 1);
                     g.mov(byte[r15 + rdx + static_cast<int32_t>(layout::kDirtyOffset)], 1);
+                    g.shr(ecx, layout::kDirtyChunkShiftFromLine);
+                    g.shr(edx, layout::kDirtyChunkShiftFromLine);
+                    g.mov(byte[r15 + rcx + static_cast<int32_t>(layout::kDirtyChunkOffset)], 1);
+                    g.mov(byte[r15 + rdx + static_cast<int32_t>(layout::kDirtyChunkOffset)], 1);
                     g.ret();
                     g.L(notPlain);
                 }

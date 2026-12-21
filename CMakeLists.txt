@@ -308,6 +308,39 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
+
+	add_executable(poyo_dirty_chunk_tests
+		dependencies/poyo/tests/dirty_chunk_tests.cpp
+		dependencies/poyo/tests/harness.cpp
+	)
+	target_include_directories(poyo_dirty_chunk_tests PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/poyo/tests
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/poyo/include
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/poyo/src
+	)
+	target_link_libraries(poyo_dirty_chunk_tests PRIVATE poyo_runtime poyo_mem)
+	add_test(NAME PoyoDirtyChunks COMMAND poyo_dirty_chunk_tests)
+
+	add_executable(CemuRollbackDirtyChunksTest
+		tests/rollback_dirty_chunks_tests.cpp
+		src/Cafe/Rollback/RollbackCow.cpp
+	)
+	target_include_directories(CemuRollbackDirtyChunksTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/rollback_test_stubs
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRollbackDirtyChunksTest PRIVATE poyo_runtime poyo_mem)
+	if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+			RESULT_VARIABLE _cemu_test_rt_result
+			OUTPUT_VARIABLE _cemu_test_rt_lib
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+		if(_cemu_test_rt_result EQUAL 0 AND EXISTS "${_cemu_test_rt_lib}")
+			target_link_libraries(poyo_dirty_chunk_tests PRIVATE "${_cemu_test_rt_lib}")
+			target_link_libraries(CemuRollbackDirtyChunksTest PRIVATE "${_cemu_test_rt_lib}")
+		endif()
+	endif()
+	add_test(NAME CemuRollbackDirtyChunks COMMAND CemuRollbackDirtyChunksTest)
 endif()
 
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)

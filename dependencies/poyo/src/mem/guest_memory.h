@@ -102,7 +102,10 @@ public:
     }
     uint8_t* PolicyMap() const noexcept { return base_ + layout::kPolicyOffset; }
     uint8_t* DirtyMap() const noexcept { return base_ + layout::kDirtyOffset; }
+    uint8_t* DirtyChunkMap() const noexcept { return base_ + layout::kDirtyChunkOffset; }
     uint8_t* CodeMap() const noexcept { return base_ + layout::kCodeMapOffset; }
+    // Marks both 64-byte dirty lines and 64 KiB dirty chunks covering [address, address + size).
+    void MarkDirtyRange(uint32_t address, uint32_t size) noexcept;
 
 #if POYO_WIIU
     // Dynamic Wii U MMURange mapping inside the 4 GiB guest window (page-aligned address and size).

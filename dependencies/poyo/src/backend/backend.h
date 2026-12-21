@@ -86,8 +86,10 @@ struct RegionEnv {
     bool isOriginal = false;
     // True when EngineOptions::enableQuantum is enabled: emit region-entry cycle budget decrement.
     bool enableQuantum = false;
-    // True when EngineOptions::directStores is enabled: skip per-store PolicyMap and DirtyMap overhead.
+    // True when EngineOptions::directStores is enabled: skip per-store PolicyMap overhead.
     bool directStores = false;
+    // True when EngineOptions::trackDirty is enabled alongside directStores: emit branchless 2-level inline dirty marks.
+    bool trackDirty = false;
     // Per-target data-arena uint64_t link slot for direct calls (returns data-arena offset or ExecMemory::kNoSpace).
     // Null in standalone backend tests without a runtime (falls back to dispatch-table lookup).
     uint32_t (*linkSlot)(void* user, uint32_t canon) noexcept = nullptr;

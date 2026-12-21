@@ -331,6 +331,7 @@ Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original
         env.isOriginal = original;
         env.enableQuantum = options_.enableQuantum;
         env.directStores = options_.directStores;
+        env.trackDirty = options_.trackDirty;
         env.linkSlot = &LinkSlotCallback;
         env.linkSlotUser = this;
         backend::CompiledCode code;
@@ -1318,6 +1319,11 @@ bool Runtime::DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) cons
         out = {MemZone::DirtyMap, static_cast<uint32_t>(rel - layout::kDirtyOffset) << layout::kDirtyShift};
         return true;
     }
+    if (rel >= layout::kDirtyChunkOffset &&
+        rel < layout::kDirtyChunkOffset + static_cast<int64_t>(layout::kDirtyChunkSize)) {
+        out = {MemZone::DirtyMap, static_cast<uint32_t>(rel - layout::kDirtyChunkOffset) << layout::kDirtyChunkShift};
+        return true;
+    }
     if (rel >= layout::kDispatchOffset && rel < layout::kDispatchOffset + static_cast<int64_t>(layout::kDispatchSize)) {
         out = {MemZone::DispatchTable, static_cast<uint32_t>(rel - layout::kDispatchOffset) & ~3u};
         return true;
@@ -1362,6 +1368,12 @@ bool Runtime::DescribeHostMemory(uintptr_t hostAddr, GuestMemLocation& out) cons
     const uint64_t dirtyOff = static_cast<uint64_t>(layout::kDirtyOffset);
     if (delta >= dirtyOff && delta < dirtyOff + layout::kDirtySize) {
         out = {MemZone::DirtyMap, 0x80000000u | (static_cast<uint32_t>(delta - dirtyOff) << layout::kDirtyShift)};
+        return true;
+    }
+    const uint64_t dirtyChunkOff = static_cast<uint64_t>(layout::kDirtyChunkOffset);
+    if (delta >= dirtyChunkOff && delta < dirtyChunkOff + layout::kDirtyChunkSize) {
+        out = {MemZone::DirtyMap,
+               0x80000000u | (static_cast<uint32_t>(delta - dirtyChunkOff) << layout::kDirtyChunkShift)};
         return true;
     }
     const uint64_t codeOff = static_cast<uint64_t>(layout::kCodeMapOffset);

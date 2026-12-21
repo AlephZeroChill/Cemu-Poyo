@@ -33,8 +33,9 @@ namespace poyo::layout {
 #if POYO_WIIU
 
 // Wii U Espresso 4 GiB flat virtual address space:
-//   [base - 330 MiB, base - 322 MiB)  code map: 1 bit per guest word in [0, 256 MiB) (8 MiB)
-//   [base - 322 MiB, base -  66 MiB)  dispatch table: u32 per guest word in [0, 256 MiB) (256 MiB)
+//   [base - 332 MiB, base - 324 MiB)  code map: 1 bit per guest word in [0, 256 MiB) (8 MiB)
+//   [base - 324 MiB, base -  68 MiB)  dispatch table: u32 per guest word in [0, 256 MiB) (256 MiB)
+//   [base -  68 MiB, base -  66 MiB)  dirty chunk map: u8 per 64 KiB chunk across 4 GiB (64 KiB active in 2 MiB slot)
 //   [base -  66 MiB, base -   1 MiB)  dirty map: u8 per 64 guest bytes across 4 GiB (64 MiB + 1 MiB slack)
 //   [base -   1 MiB, base          )  store policy: u8 per 4 KiB guest page across 4 GiB (1 MiB)
 //   [base,           base +   4 GiB)  flat 4 GiB guest space (Cemu's memory_base, mapped per MMURange)
@@ -51,11 +52,16 @@ inline constexpr uint32_t kDirtyShift = 6;  // 64-byte blocks
 inline constexpr uint64_t kDirtySize = (kWindowSize >> kDirtyShift) + (uint64_t{1} << 20);  // 65 MiB
 inline constexpr int64_t kDirtyOffset = kPolicyOffset - static_cast<int64_t>(kDirtySize);  // -66 MiB
 
+inline constexpr uint32_t kDirtyChunkShift = 16;  // 64 KiB chunks (1024 x 64B dirty lines)
+inline constexpr uint64_t kDirtyChunkBytes = kWindowSize >> kDirtyChunkShift;  // 64 KiB active
+inline constexpr uint64_t kDirtyChunkSize = uint64_t{2} << 20;  // 2 MiB slot to keep base 2 MiB THP aligned
+inline constexpr int64_t kDirtyChunkOffset = kDirtyOffset - static_cast<int64_t>(kDirtyChunkSize);  // -68 MiB
+
 inline constexpr uint64_t kDispatchSize = 0x10000000ull;  // 256 MiB: [0x00000000, 0x10000000)
-inline constexpr int64_t kDispatchOffset = kDirtyOffset - static_cast<int64_t>(kDispatchSize);  // -322 MiB
+inline constexpr int64_t kDispatchOffset = kDirtyChunkOffset - static_cast<int64_t>(kDispatchSize);  // -324 MiB
 
 inline constexpr uint64_t kCodeMapSize = kDispatchSize / 4 / 8;  // 8 MiB
-inline constexpr int64_t kCodeMapOffset = kDispatchOffset - static_cast<int64_t>(kCodeMapSize);  // -330 MiB
+inline constexpr int64_t kCodeMapOffset = kDispatchOffset - static_cast<int64_t>(kCodeMapSize);  // -332 MiB
 
 inline constexpr int64_t kReservationStart = kCodeMapOffset;
 inline constexpr int64_t kReservationEnd = static_cast<int64_t>(kWindowSize + kGuardSize);
@@ -95,7 +101,12 @@ inline constexpr uint32_t kDirtyShift = 6;  // 64-byte blocks
 inline constexpr int64_t kDirtyOffset = kPolicyOffset + static_cast<int64_t>(kPolicySize);
 inline constexpr uint64_t kDirtySize = (kWindowSize >> kDirtyShift) + 64 * 1024;  // + slack, page rounded
 
-inline constexpr int64_t kCodeMapOffset = kDirtyOffset + static_cast<int64_t>(kDirtySize);
+inline constexpr uint32_t kDirtyChunkShift = 16;  // 64 KiB chunks (1024 x 64B dirty lines)
+inline constexpr uint64_t kDirtyChunkBytes = kWindowSize >> kDirtyChunkShift;  // 16 KiB active
+inline constexpr uint64_t kDirtyChunkSize = 64 * 1024;  // 64 KiB page-rounded slot
+inline constexpr int64_t kDirtyChunkOffset = kDirtyOffset + static_cast<int64_t>(kDirtySize);
+
+inline constexpr int64_t kCodeMapOffset = kDirtyChunkOffset + static_cast<int64_t>(kDirtyChunkSize);
 inline constexpr uint64_t kCodeMapSize = kWindowSize / 4 / 8;  // 32 MiB
 
 inline constexpr int64_t kReservationStart = kDispatchOffset;
@@ -132,6 +143,8 @@ static_assert(kSentinelOffset + 4 == kLockedCache.windowOffset &&
               "the sentinel is the last word of the unbacked span before the locked cache");
 
 #endif
+
+inline constexpr uint32_t kDirtyChunkShiftFromLine = kDirtyChunkShift - kDirtyShift;  // 10 (64 KiB / 64 B)
 
 // Store-policy byte values (bit flags).
 inline constexpr uint8_t kPolicySlow = 0x01;  // not RAM, or watched: the store goes to the slow path

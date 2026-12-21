@@ -495,6 +495,7 @@ int Runtime::CompileToRecord(Worker& w, uint32_t pc, RegionRecord& out) noexcept
         env.gatherPipe = pipe_;  // as the engine's own compiles (records stay identical)
         env.enableQuantum = options_.enableQuantum;
         env.directStores = options_.directStores;
+        env.trackDirty = options_.trackDirty;
         env.targetArenaCapacity = exec_->codeCapacity();  // same branch forms as the engine's arena
         env.linkSlot = scratchSlotFn;
         env.linkSlotUser = &scratchLinkSlot;

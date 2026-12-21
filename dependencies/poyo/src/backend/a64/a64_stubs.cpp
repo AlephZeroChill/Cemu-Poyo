@@ -259,6 +259,10 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
                 e.Movz(false, 14, 1);
                 e.LdStReg(LS::STRB, 14, kDirty, 12);
                 e.LdStReg(LS::STRB, 14, kDirty, 13);
+                // Store is within a single 4 KiB page (checked above), so both lines share one 64 KiB chunk.
+                EmitDirtyChunkBase(e, 13);
+                e.LsrImm(false, 12, 12, layout::kDirtyChunkShiftFromLine);
+                e.LdStReg(LS::STRB, 14, 13, 12);
                 e.Ret();
                 e.Bind(notMisaligned);
             }

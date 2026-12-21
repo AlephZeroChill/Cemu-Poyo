@@ -142,6 +142,10 @@ void LockedCacheDma(State& s, const Bus& bus) noexcept {
             const uint32_t first = dstCanon >> layout::kDirtyShift;
             const uint32_t last = (dstCanon + total - 1) >> layout::kDirtyShift;
             std::memset(dirty + first, 1, last - first + 1);
+            uint8_t* dirtyChunk = bus.DirtyChunk();
+            const uint32_t firstC = dstCanon >> layout::kDirtyChunkShift;
+            const uint32_t lastC = (dstCanon + total - 1) >> layout::kDirtyChunkShift;
+            std::memset(dirtyChunk + firstC, 1, lastC - firstC + 1);
         } else {
             for (uint32_t i = 0; i < blocks; ++i) {
                 const uint32_t lc = 0xE0000000u | ((cacheAddress + i * 32u) & 0x3FFFFu);

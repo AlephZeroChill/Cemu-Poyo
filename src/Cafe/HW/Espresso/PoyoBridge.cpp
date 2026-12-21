@@ -52,6 +52,7 @@ namespace PoyoBridge
 
 		std::unique_ptr<poyo::GuestMemory> g_memory;
 		std::unique_ptr<poyo::Engine> g_engine;
+		std::atomic<bool> g_dirtyTrackingEnabled{false};
 
 		std::mutex g_trampolineMtx;
 		std::vector<TrampolineEntry> g_trampolines;
@@ -304,12 +305,14 @@ namespace PoyoBridge
 				mutex->owner = currentThread;
 				mutex->lockCount = 1;
 				currentThread->mutexQueue.addMutex(mutex);
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 				__OSUnlockScheduler();
 				return poyo::HookResult::Return;
 			}
 			if (mutex->owner == currentThread)
 			{
 				mutex->lockCount = mutex->lockCount + 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 				__OSUnlockScheduler();
 				return poyo::HookResult::Return;
 			}
@@ -350,10 +353,12 @@ namespace PoyoBridge
 				mutex->lockCount = 0;
 				currentThread->mutexQueue.removeMutex(mutex);
 				mutex->owner = nullptr;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 				__OSUnlockScheduler();
 				return poyo::HookResult::Return;
 			}
 			mutex->lockCount = lockCount - 1;
+			MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 			__OSUnlockScheduler();
 			return poyo::HookResult::Return;
 		}
@@ -383,10 +388,12 @@ namespace PoyoBridge
 				mutex->owner = currentThread;
 				mutex->lockCount = 1;
 				currentThread->mutexQueue.addMutex(mutex);
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 			}
 			else if (mutex->owner == currentThread)
 			{
 				mutex->lockCount = mutex->lockCount + 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSMutex));
 			}
 			else
 			{
@@ -413,11 +420,13 @@ namespace PoyoBridge
 			{
 				fm->owner = currentThread;
 				fm->lockCount = 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 				return poyo::HookResult::Return;
 			}
 			if (fm->owner == currentThread)
 			{
 				fm->lockCount = fm->lockCount + 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 				return poyo::HookResult::Return;
 			}
 			t_deferredHleFuncId = hleFuncId;
@@ -448,9 +457,11 @@ namespace PoyoBridge
 				}
 				fm->lockCount = 0;
 				fm->owner = nullptr;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 				return poyo::HookResult::Return;
 			}
 			fm->lockCount = nextCount;
+			MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 			return poyo::HookResult::Return;
 		}
 
@@ -470,11 +481,13 @@ namespace PoyoBridge
 			{
 				fm->owner = currentThread;
 				fm->lockCount = 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 				state.gpr[3] = 1;
 			}
 			else if (fm->owner == currentThread)
 			{
 				fm->lockCount = fm->lockCount + 1;
+				MarkDirtyRange(mutexMptr, sizeof(coreinit::OSFastMutex));
 				state.gpr[3] = 1;
 			}
 			else
@@ -500,6 +513,7 @@ namespace PoyoBridge
 			if (prevCount > 0) [[likely]]
 			{
 				sem->count = prevCount - 1;
+				MarkDirtyRange(semMptr, sizeof(coreinit::OSSemaphore));
 				__OSUnlockScheduler();
 				state.gpr[3] = static_cast<uint32_t>(prevCount);
 				return poyo::HookResult::Return;
@@ -529,6 +543,7 @@ namespace PoyoBridge
 			}
 			const sint32 prevCount = sem->count;
 			sem->count = prevCount + 1;
+			MarkDirtyRange(semMptr, sizeof(coreinit::OSSemaphore));
 			__OSUnlockScheduler();
 			state.gpr[3] = static_cast<uint32_t>(prevCount);
 			return poyo::HookResult::Return;
@@ -548,7 +563,10 @@ namespace PoyoBridge
 			__OSLockScheduler();
 			const sint32 prevCount = sem->count;
 			if (prevCount > 0)
+			{
 				sem->count = prevCount - 1;
+				MarkDirtyRange(semMptr, sizeof(coreinit::OSSemaphore));
+			}
 			__OSUnlockScheduler();
 			state.gpr[3] = static_cast<uint32_t>(prevCount);
 			return poyo::HookResult::Return;
@@ -573,6 +591,7 @@ namespace PoyoBridge
 			{
 				const uint32_t byteCount = blocks * 32u;
 				std::memset(memory_getPointerFromVirtualOffset(alignedAddr), 0, byteCount);
+				MarkDirtyRange(alignedAddr, byteCount);
 				LatteBufferCache_notifyDCFlush(alignedAddr, byteCount);
 			}
 			return poyo::HookResult::Return;
@@ -821,6 +840,35 @@ namespace PoyoBridge
 			g_memory->NotifyRegionUnmapped(address, size);
 	}
 
+	uint8_t* GetDirtyLineMap()
+	{
+		return g_memory ? g_memory->DirtyMap() : nullptr;
+	}
+
+	uint8_t* GetDirtyChunkMap()
+	{
+		return g_memory ? g_memory->DirtyChunkMap() : nullptr;
+	}
+
+	bool IsDirtyTrackingEnabled()
+	{
+		return g_dirtyTrackingEnabled.load(std::memory_order_acquire);
+	}
+
+	void MarkDirtyRange(uint32_t address, uint32_t size)
+	{
+		if (g_memory && size > 0)
+			g_memory->MarkDirtyRange(address, size);
+	}
+
+	bool IsHostPcInJit(uintptr_t hostPc) noexcept
+	{
+		if (!g_engine || hostPc == 0)
+			return false;
+		poyo::CodeLocation loc{};
+		return g_engine->DescribeHostCode(hostPc, loc);
+	}
+
 	void Init()
 	{
 		if (!IsEnabled())
@@ -833,13 +881,27 @@ namespace PoyoBridge
 			return;
 		}
 		const char* dirtyEnv = std::getenv("CEMU_POYO_DIRTY");
-		const bool trackDirty = dirtyEnv && dirtyEnv[0] != '\0' && dirtyEnv[0] != '0';
+		bool usePolicyStores = false;
+		bool trackDirty = Rollback::IsEnabled();
+		if (dirtyEnv && dirtyEnv[0] != '\0')
+		{
+			if (std::strcmp(dirtyEnv, "0") == 0 || std::strcmp(dirtyEnv, "off") == 0)
+				trackDirty = false;
+			else if (std::strcmp(dirtyEnv, "policy") == 0)
+			{
+				usePolicyStores = true;
+				trackDirty = true;
+			}
+			else
+				trackDirty = true;
+		}
 		poyo::EngineOptions opt;
 		opt.externalMemory = g_memory.get();
 		opt.codeBytes = 512ull << 20;
 		opt.dataBytes = 64ull << 20;
 		opt.enableQuantum = true;
-		opt.directStores = !trackDirty;
+		opt.directStores = !usePolicyStores;
+		opt.trackDirty = trackDirty;
 		opt.precompileTruncatedExits = true;
 		{
 			const uint32_t hw = std::thread::hardware_concurrency();
@@ -855,6 +917,7 @@ namespace PoyoBridge
 			cemuLog_log(LogType::Force, "[Poyo] Engine::Create failed: {}", err);
 			return;
 		}
+		g_dirtyTrackingEnabled.store(trackDirty, std::memory_order_release);
 		g_engine->SetTimebase(&CemuTimebase, nullptr);
 
 		// Replay any HLE trampolines & generic guest hooks registered before Engine::Create.
@@ -863,8 +926,8 @@ namespace PoyoBridge
 			InstallTrampolineOnEngine(t);
 		for (uint32_t i = 0; i < g_guestHookCount; ++i)
 			InstallGenericGuestHookOnEngine(g_guestHooks[i]);
-		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, {} early HLE hooks, {} guest hooks registered)",
-			opt.directStores, g_trampolines.size(), g_guestHookCount);
+		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, trackDirty={}, {} early HLE hooks, {} guest hooks registered)",
+			opt.directStores, opt.trackDirty, g_trampolines.size(), g_guestHookCount);
 	}
 
 	void InstallResimSkipHooks()
@@ -1062,6 +1125,7 @@ namespace PoyoBridge
 			g_engine->RequestStop();
 			g_engine.reset();
 		}
+		g_dirtyTrackingEnabled.store(false, std::memory_order_release);
 		{
 			std::lock_guard lock(g_trampolineMtx);
 			g_trampolines.clear();

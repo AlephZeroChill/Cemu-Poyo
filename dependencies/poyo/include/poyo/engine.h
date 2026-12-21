@@ -105,6 +105,9 @@ struct EngineOptions {
     // Skip per-store PolicyMap checks and DirtyMap writes (for Wii U / Cafe OS where there is no MMIO window and code
     // invalidation goes through ICInvalidateRange / RPL flush).
     bool directStores = false;
+    // When directStores is true, still emit branchless 2-level inline DirtyMap + DirtyChunkMap writes on every guest
+    // store (without PolicyMap checks or slow-path branches) for fast zero-VEH rollback snapshots.
+    bool trackDirty = false;
     // Optional pre-created GuestMemory owned externally (for embedders like Cemu that reserve memory before Engine::Create).
     GuestMemory* externalMemory = nullptr;
 };

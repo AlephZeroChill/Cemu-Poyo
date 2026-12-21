@@ -18,6 +18,14 @@ namespace PoyoBridge
 	void NotifyMemoryMapped(uint32_t address, uint32_t size, bool writable);
 	void NotifyMemoryUnmapped(uint32_t address, uint32_t size);
 
+	// Two-level inline dirty tracking (64B line map + 64 KiB chunk map) for CowTracker hot-page narrowing.
+	uint8_t* GetDirtyLineMap();
+	uint8_t* GetDirtyChunkMap();
+	bool IsDirtyTrackingEnabled();
+	void MarkDirtyRange(uint32_t address, uint32_t size);
+	// Lock-free, signal/VEH-safe check: true when hostPc lies inside Poyo's JIT code arena.
+	bool IsHostPcInJit(uintptr_t hostPc) noexcept;
+
 	// Lifecycle (called from PPCRecompiler_init / PPCRecompiler_Shutdown).
 	void Init();
 	void Shutdown();
