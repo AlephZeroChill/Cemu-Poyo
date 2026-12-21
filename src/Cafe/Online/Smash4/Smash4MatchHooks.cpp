@@ -130,6 +130,132 @@ namespace Smash4Online::Detail
 			}
 		}
 
+		if (g_pendingEnterPractice.exchange(false, std::memory_order_acq_rel))
+		{
+			if (g_state.load(std::memory_order_acquire) == State::Searching)
+			{
+				uint32_t seqThis = 0;
+				uint8_t fid = 0xFFu;
+				uint8_t cid = 0u;
+				std::string tag;
+				bool hasKc = false;
+				std::array<uint8_t, 60> kc{};
+				{
+					std::lock_guard lk(g_mtx);
+					seqThis = g_seqSceneThis;
+					fid = g_rememberedFighterId;
+					cid = g_rememberedCostumeId;
+					tag = g_rememberedNameTag;
+					hasKc = g_hasRememberedKeyConfig;
+					kc = g_rememberedKeyConfig;
+				}
+				if (fid == 0xFFu || IsRandomFighterId(fid))
+				{
+					const size_t n = std::size(kUnlockedStarterFighterIds);
+					const size_t pick = static_cast<size_t>(Fnv1a64(std::to_string(Rollback::GetBootSwapCount())) % n);
+					fid = kUnlockedStarterFighterIds[pick];
+					cid = 0u;
+				}
+				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
+					? ReadBE32(seqThis)
+					: 0u;
+				const bool canLaunch = seqThis >= 0x10000000u &&
+				                       seqMgr >= 0x01000000u &&
+				                       memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
+				                       memory_isAddressRangeAccessible(kVaSceneReqScratch, 72) &&
+				                       g_hasBuildMatchFromCss &&
+				                       g_hasPopScene &&
+				                       g_hasStateStackReplaceTop &&
+				                       g_hasStateQueueClear &&
+				                       g_hasStateQueuePush &&
+				                       g_hasReplaceSceneIfNamed &&
+				                       g_hasScenePush &&
+				                       g_hasSceneReqSetName;
+				if (canLaunch)
+				{
+					MatchSetup ps{};
+					ps.stageId = 0xCEu; // OnlineTraining_f (UI table ID 206 -> internal 0x62)
+					ps.stageForm = 0u;
+					ps.bgmId = 0xFFu;
+					ps.stockCount = 0u;
+					ps.timeMinutes = 0u;
+					ps.pauseEnabled = false;
+					ps.autoSkipResults = false;
+					ps.startNetSession = false;
+					ps.matchSeed = 0x5052414354494345ULL ^ Rollback::GetBootSwapCount();
+					ps.players[0].active = true;
+					ps.players[0].isCpu = false;
+					ps.players[0].fighterId = fid;
+					ps.players[0].costumeId = cid;
+					ps.players[0].padSlot = 0;
+					ps.players[0].nametag = tag;
+					ps.players[0].hasKeyConfig = hasKc;
+					ps.players[0].keyConfig = kc;
+
+					{
+						std::lock_guard lk(g_mtx);
+						g_activeSetup = ps;
+						g_onCssLive = false;
+						g_onlineCssLock = true;
+					}
+					const uint32_t savedR3 = ctx.gpr[3];
+					const uint32_t savedR4 = ctx.gpr[4];
+					InjectPreBuildMatchSetup(ps);
+					PoyoBridge::CallGuest(ctx, kVaBuildMatchFromCss, seqThis);
+					// Pop CSS cleanly first and enter MeleeLocalSequenceScene state 3 (LaunchMelee),
+					// matching RequestMatchLaunch so CSS finishes tearing down before PracticeScene loads.
+					g_awaitingPracticeLaunch.store(true, std::memory_order_release);
+					g_awaitingEnterState3.store(true, std::memory_order_release);
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerPopScene, seqMgr);
+					PoyoBridge::CallGuest(ctx, kVaStateMachineRequestState, seqThis + 0xA0u, 3u);
+					ctx.gpr[3] = savedR3;
+					ctx.gpr[4] = savedR4;
+					cemuLog_log(LogType::Force, "[Smash4Online] Popping CSS -> staging PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
+						static_cast<unsigned>(fid), static_cast<unsigned>(cid), seqThis, seqMgr);
+					return PoyoBridge::GuestHookAction::RunOriginal;
+				}
+				cemuLog_log(LogType::Force, "[Smash4Online] Cannot enter PracticeScene (seq=0x{:08x} mgr=0x{:08x} build={} qClr={} qPush={} rep={} push={} setName={}) — staying on CSS",
+					seqThis, seqMgr, g_hasBuildMatchFromCss ? 1 : 0, g_hasStateQueueClear ? 1 : 0,
+					g_hasStateQueuePush ? 1 : 0, g_hasReplaceSceneIfNamed ? 1 : 0, g_hasScenePush ? 1 : 0,
+					g_hasSceneReqSetName ? 1 : 0);
+			}
+		}
+
+		// PracticeSceneCtrl never calls MeleeSceneCtrl's intro/GO transitions (0x02E47F70 / 0x02E48080 / 0x02E49F94)
+		// and zeroes FighterManager +0xA5/+0xAD during init, leaving fighters stuck at status 0xFF in PracticeScene.
+		// Once PracticeScene spawns P1 at status 0xFF, transition P1 cleanly into Wait and re-enable controls once.
+		if (g_inPracticeQueue.load(std::memory_order_acquire) &&
+		    !g_practiceFighterActivated.load(std::memory_order_acquire) &&
+		    g_state.load(std::memory_order_acquire) == State::Searching &&
+		    g_hasPracticeActivateHelpers)
+		{
+			const uint32_t frameNow = memory_isAddressRangeAccessible(kVaMatchFrameCounter, 4) ? ReadBE32(kVaMatchFrameCounter) : 0u;
+			const uint32_t fm = memory_isAddressRangeAccessible(kVaFighterManagerPtr, 4) ? ReadBE32(kVaFighterManagerPtr) : 0u;
+			const uint32_t fp0 = (fm >= 0x10000000u && memory_isAddressRangeAccessible(fm + 0x24u, 4)) ? ReadBE32(fm + 0x24u) : 0u;
+			const uint32_t subCnt = (fp0 >= 0x10000000u && memory_isAddressRangeAccessible(fp0 + 0xDB4u, 4)) ? ReadBE32(fp0 + 0xDB4u) : 0u;
+			const uint32_t sub = (subCnt > 0 && memory_isAddressRangeAccessible(fp0 + 0xDC0u, 4)) ? ReadBE32(fp0 + 0xDC0u) : 0u;
+			const uint32_t bObj = (sub >= 0x10000000u && memory_isAddressRangeAccessible(sub + 0x28u, 4)) ? ReadBE32(sub + 0x28u) : 0u;
+			const uint32_t stMod = (bObj >= 0x10000000u && memory_isAddressRangeAccessible(bObj + 0x20u, 4)) ? ReadBE32(bObj + 0x20u) : 0u;
+			if (frameNow >= 5u &&
+			    memory_isAddressRangeAccessible(fm + 0xA5u, 0x10u) &&
+			    stMod >= 0x10000000u && memory_isAddressRangeAccessible(stMod + 0x48u, 4) &&
+			    ReadBE32(stMod + 0x48u) == 0xFFu)
+			{
+				const uint32_t savedR3 = ctx.gpr[3];
+				const uint32_t savedR4 = ctx.gpr[4];
+				WriteU8(fm + 0xA5u, 1u);
+				WriteU8(fm + 0xADu, 1u);
+				PoyoBridge::CallGuest(ctx, kVaFighterForceWaitFromEntry, fp0);
+				PoyoBridge::CallGuest(ctx, kVaFighterEnableControls, fp0);
+				PoyoBridge::CallGuest(ctx, kVaFighterSetActive, fp0, 1u);
+				ctx.gpr[3] = savedR3;
+				ctx.gpr[4] = savedR4;
+				g_practiceFighterActivated.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[Smash4Online] Activated PracticeScene P1 (fp0=0x{:08x} stAfter=0x{:x})",
+					fp0, ReadBE32(stMod + 0x48u));
+			}
+		}
+
 		if (!g_pendingForceLaunchGuest.load(std::memory_order_acquire)) [[likely]]
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
@@ -181,12 +307,15 @@ namespace Smash4Online::Detail
 			std::lock_guard lk(g_mtx);
 			g_seqSceneThis = ctx.gpr[3];
 		}
+		if (g_inPracticeQueue.load(std::memory_order_acquire))
+			return PoyoBridge::GuestHookAction::Return;
 		// While waiting for CSS to finish popping after MainLoopSeam set state stack top to 3,
 		// prevent MeleeLocalSequenceScene::Update(3) from seeing res=0 and skipping straight to
 		// State5_ReturnToCSS -> State1 (PushCSS) before EnterState(3) invokes LaunchMelee.
 		if (g_awaitingEnterState3.load(std::memory_order_acquire))
 		{
-			if (g_state.load(std::memory_order_relaxed) != State::LaunchingMatch)
+			if (g_state.load(std::memory_order_relaxed) != State::LaunchingMatch &&
+			    !g_awaitingPracticeLaunch.load(std::memory_order_acquire))
 				g_awaitingEnterState3.store(false, std::memory_order_release);
 			else
 				return PoyoBridge::GuestHookAction::Return;
@@ -194,9 +323,67 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
-	PoyoBridge::GuestHookAction HookLaunchMelee(PoyoBridge::GuestHookContext&, void*) noexcept
+	PoyoBridge::GuestHookAction HookLaunchMelee(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		g_awaitingEnterState3.store(false, std::memory_order_release);
+		if (g_awaitingPracticeLaunch.exchange(false, std::memory_order_acq_rel))
+		{
+			if (g_state.load(std::memory_order_acquire) == State::Searching)
+			{
+				const uint32_t seqThis = ctx.gpr[3];
+				const uint32_t seqMgr = (seqThis >= 0x10000000u && memory_isAddressRangeAccessible(seqThis, 4))
+					? ReadBE32(seqThis)
+					: 0u;
+				if (seqMgr >= 0x01000000u && memory_isAddressRangeAccessible(seqMgr, 0x134u) &&
+				    memory_isAddressRangeAccessible(kVaSceneReqScratch, 72))
+				{
+					MatchSetup ps{};
+					{
+						std::lock_guard lk(g_mtx);
+						ps = g_activeSetup;
+					}
+					InjectPreBuildMatchSetup(ps);
+					WriteBE32(kVaGlobalModeId, 0x37u);
+					ApplyPostBuildMatchSetup(ps);
+					// Invoke PracticeScene's own match/stage setup helpers (from 0x02177290 & 0x02fdcb54).
+					PoyoBridge::CallGuest(ctx, kVaStageInit1, 0u);
+					PoyoBridge::CallGuest(ctx, kVaStageInit2);
+					PoyoBridge::CallGuest(ctx, kVaStageSetPractice, 1u);
+					PoyoBridge::CallGuest(ctx, kVaStageInit3);
+
+					PoyoBridge::CallGuest(ctx, kVaStateQueueClear, seqThis + 0x8Cu);
+					PoyoBridge::CallGuest(ctx, kVaStateQueuePush, seqThis + 0x8Cu, 1u);
+					PoyoBridge::CallGuest(ctx, kVaStateQueuePush, seqThis + 0x8Cu, 5u);
+					WriteBE32(seqMgr + 0x130u, seqThis + 0x8Cu);
+
+					uint8_t* reqPtr = memory_getPointerFromVirtualOffset(kVaSceneReqScratch);
+					std::memset(reqPtr, 0, 72);
+					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, kVaSceneReqScratch, kVaPracticeSceneName);
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerReplaceIfNamed, seqMgr, kVaSceneReqScratch);
+
+					std::memset(reqPtr, 0, 72);
+					PoyoBridge::CallGuest(ctx, kVaSceneRequestSetName, kVaSceneReqScratch, kVaSystemIngameCallSceneName);
+					PoyoBridge::CallGuest(ctx, kVaSceneManagerPushScene, seqMgr, kVaSceneReqScratch);
+
+					{
+						std::lock_guard lk(g_mtx);
+						g_currentScene = "PracticeScene";
+						for (auto& s : g_srcInput)
+						{
+							s.practiceCancelHoldFrames = 0;
+							s.practiceWaitStartRelease = true;
+							s.practiceBlockCssStart = false;
+						}
+					}
+					g_practiceFighterActivated.store(false, std::memory_order_release);
+					g_inPracticeQueue.store(true, std::memory_order_release);
+					cemuLog_log(LogType::Force, "[Smash4Online] LaunchMelee redirected -> PracticeScene waiting room (fid={}, cid={}, seq=0x{:08x}, mgr=0x{:08x})",
+						static_cast<unsigned>(ps.players[0].fighterId), static_cast<unsigned>(ps.players[0].costumeId),
+						seqThis, seqMgr);
+					return PoyoBridge::GuestHookAction::Return;
+				}
+			}
+		}
 		if (g_state.load(std::memory_order_relaxed) == State::LaunchingMatch)
 		{
 			MatchSetup setupCopy;
@@ -243,7 +430,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookSetSlotKeyConfig(PoyoBridge::GuestHookContext& ctx, void*) noexcept
 	{
 		const State st = g_state.load(std::memory_order_relaxed);
-		if (st != State::LaunchingMatch && st != State::InMatchRollback)
+		if (st != State::LaunchingMatch && st != State::InMatchRollback && !g_inPracticeQueue.load(std::memory_order_relaxed))
 			return PoyoBridge::GuestHookAction::RunOriginal;
 
 		const uint32_t mapperPtr = ctx.gpr[3];
@@ -554,6 +741,14 @@ namespace Smash4Online::Detail
 		return PoyoBridge::GuestHookAction::RunOriginal;
 	}
 
+	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext&, void*) noexcept
+	{
+		// Prevent PracticeScene's native NEX matchmaking state machine from interfering while queuing online.
+		if (g_inPracticeQueue.load(std::memory_order_acquire))
+			return PoyoBridge::GuestHookAction::Return;
+		return PoyoBridge::GuestHookAction::RunOriginal;
+	}
+
 	MatchSetup BuildSelfTestSetup()
 	{
 		MatchSetup s{};
@@ -632,7 +827,7 @@ namespace Smash4Online
 		PoyoBridge::RegisterGuestHook(0x033BA034u, &HookSceneChange, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02177468u, &HookEnterState, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02176C80u, &HookSeqUpdate, nullptr, true);
-		PoyoBridge::RegisterGuestHook(0x0217721Cu, &HookLaunchMelee, nullptr, true);
+		PoyoBridge::RegisterGuestHook(0x0217721Cu, &HookLaunchMelee, nullptr, false);
 		PoyoBridge::RegisterGuestHook(0x02FF69A8u, &HookOnSimStart, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x030B6B74u, &HookSetSlotKeyConfig, nullptr, true);
 		PoyoBridge::RegisterGuestHook(0x02FBC9F8u, &HookUpdateResult, nullptr, true);
@@ -916,6 +1111,27 @@ namespace Smash4Online
 			g_hasMenuTearDown = true;
 		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerPopScene, { 0x81830044u, 0x880C0051u, 0x2C000000u, 0x4C820020u }))
 			g_hasPopScene = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerReplaceIfNamed, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }))
+			g_hasReplaceSceneIfNamed = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaSceneManagerPushScene, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }))
+			g_hasScenePush = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaStateQueueClear, { 0x39800000u, 0x91830008u, 0x99830010u, 0x9183000Cu }))
+			g_hasStateQueueClear = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaStateQueuePush, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }))
+			g_hasStateQueuePush = true;
+		if (PoyoBridge::VerifyGuestSig4(kVaPracticeSceneUpdateMatchState, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }))
+		{
+			PoyoBridge::RegisterGuestHook(kVaPracticeSceneUpdateMatchState, &HookPracticeUpdateMatchState, nullptr, true);
+			g_hasPracticeUpdateMatchState = true;
+		}
+		g_hasPracticeActivateHelpers =
+			PoyoBridge::VerifyGuestSig4(kVaStageInit1, { 0x7C0802A6u, 0x9421FFF0u, 0xBFC10008u, 0x7C7F1B78u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaStageInit2, { 0x7C0802A6u, 0x90010004u, 0x9421FFF8u, 0x3D601049u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaStageSetPractice, { 0x9421FEB8u, 0xBF610134u, 0x7C0802A6u, 0x7C7B1B78u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaStageInit3, { 0x9421FFD0u, 0xBEE1000Cu, 0x7C0802A6u, 0x90010034u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaFighterForceWaitFromEntry, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaFighterEnableControls, { 0x7C0802A6u, 0x9421FFE8u, 0x93A1000Cu, 0x93C10010u }) &&
+			PoyoBridge::VerifyGuestSig4(kVaFighterSetActive, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x7C9E2378u });
 
 		if (const char* lm = std::getenv("CEMU_SMASH4_LOG_MSBT"); lm && lm[0] && lm[0] != '0')
 			g_logMsbtLabels = true;

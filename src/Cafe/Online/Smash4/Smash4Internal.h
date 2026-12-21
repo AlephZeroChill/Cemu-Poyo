@@ -132,6 +132,9 @@ namespace Smash4Online::Detail
 		uint32_t prevDir = 0u;
 		int dirHoldFrames = 0;
 		int bHoldFramesWhileLocked = 0;
+		int practiceCancelHoldFrames = 0;
+		bool practiceWaitStartRelease = false;
+		bool practiceBlockCssStart = false;
 		bool lastFrameConsumedByModal = false;
 	};
 
@@ -242,7 +245,18 @@ namespace Smash4Online::Detail
 	extern bool g_pendingBaseCapture;
 	extern bool g_pendingLaunch;
 	extern std::atomic<bool> g_pendingForceLaunchGuest;
+	extern std::atomic<bool> g_pendingEnterPractice;
+	extern std::atomic<bool> g_awaitingPracticeLaunch;
+	extern std::atomic<bool> g_inPracticeQueue;
+	extern std::atomic<bool> g_practiceFighterActivated;
+	extern std::atomic<bool> g_pendingExitPracticeToCss;
 	extern std::atomic<bool> g_awaitingEnterState3;
+	extern bool g_hasReplaceSceneIfNamed;
+	extern bool g_hasScenePush;
+	extern bool g_hasStateQueueClear;
+	extern bool g_hasStateQueuePush;
+	extern bool g_hasPracticeUpdateMatchState;
+	extern bool g_hasPracticeActivateHelpers;
 	extern std::atomic<bool> g_bootToOnlinePending;
 	extern std::atomic<bool> g_bootToOnlineWantWifiView;
 	extern std::atomic<int32_t> g_activeMenuViewId;
@@ -749,6 +763,7 @@ namespace Smash4Online::Detail
 	PoyoBridge::GuestHookAction HookPushCss(PoyoBridge::GuestHookContext&, void*) noexcept;
 	PoyoBridge::GuestHookAction HookMeleePauseUnpaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	PoyoBridge::GuestHookAction HookPauseUpdatePaused(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
+	PoyoBridge::GuestHookAction HookPracticeUpdateMatchState(PoyoBridge::GuestHookContext& ctx, void*) noexcept;
 	MatchSetup BuildSelfTestSetup();
 
 	// ---- Smash4InputRouter.cpp ----

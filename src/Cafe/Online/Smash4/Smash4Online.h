@@ -178,6 +178,7 @@ namespace Smash4Online
 		bool onlineCssSession = false; // True when entered CSS via Online menus (For Fun / For Glory / Direct / Room)
 		bool onOnlineCss = false;      // True when live on CharacterSelectBaseScene inside an Online session
 		bool inRoomMode = false;       // True for 4-panel Room CSS
+		bool inPracticeQueue = false;  // True while practicing in Online Training (PracticeScene) during queue
 		bool cssLocked = false;        // True while searching or locked-in ready on CSS (edits blocked)
 		bool localCoinPlaced = false;  // True when P1 has coin placed on a fighter (not held in hand)
 		uint8_t localFighterId = 0xFF;
