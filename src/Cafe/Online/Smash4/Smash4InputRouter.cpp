@@ -741,6 +741,48 @@ namespace Smash4Online
 			constexpr uint32_t kBtnMinus = kMenuBtnMinus;
 			(void)kBtnY;
 
+			// While waiting in Online Training (PracticeScene) during Unranked/Ranked search:
+			// allow full fighter control, swallow START/+ taps so Pause never opens, and cancel on 30f hold.
+			if (g_inPracticeQueue.load(std::memory_order_acquire))
+			{
+				const uint32_t srcIdx = std::min<uint32_t>(static_cast<uint32_t>(src), 2u);
+				auto& st = g_srcInput[srcIdx];
+				const uint64_t frameNow = Rollback::GetBootSwapCount();
+				const bool newFrame = (frameNow != st.lastTickFrame);
+				if (newFrame)
+				{
+					st.lastTickFrame = frameNow;
+					if (st.practiceWaitStartRelease)
+					{
+						if ((hold & kBtnPlus) == 0u)
+							st.practiceWaitStartRelease = false;
+						st.practiceCancelHoldFrames = 0;
+					}
+					else if (hold & kBtnPlus)
+					{
+						if (++st.practiceCancelHoldFrames >= 30)
+						{
+							st.practiceCancelHoldFrames = 0;
+							st.practiceBlockCssStart = true;
+							g_pendingCssSfx.store(2u, std::memory_order_release);
+							CancelMatchmaking();
+						}
+					}
+					else
+					{
+						st.practiceCancelHoldFrames = 0;
+					}
+				}
+				if ((hold | trig | release) & kBtnPlus)
+				{
+					hold &= ~kBtnPlus;
+					trig &= ~kBtnPlus;
+					release &= ~kBtnPlus;
+					return true;
+				}
+				return false;
+			}
+
 			// While striking stages on native StageSelectScene: allow stick/A cursor freely,
 			// strip B-cancel so accidental B-presses never leave Stage Select.
 			if (curState == State::StageStriking || g_inOnlineStageStrike.load(std::memory_order_acquire))
@@ -1404,9 +1446,17 @@ namespace Smash4Online
 							TriggerOnlineCssStart();
 					}
 				}
-				else if (newFrame && (edgePress & kBtnPlus))
+				else if (newFrame)
 				{
-					TriggerOnlineCssStart();
+					if (st.practiceBlockCssStart)
+					{
+						if ((hold & kBtnPlus) == 0u)
+							st.practiceBlockCssStart = false;
+					}
+					else if (edgePress & kBtnPlus)
+					{
+						TriggerOnlineCssStart();
+					}
 				}
 
 				bool modified = consumedQuickChat;
