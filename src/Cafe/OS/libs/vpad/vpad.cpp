@@ -9,7 +9,7 @@
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -375,7 +375,7 @@ namespace vpad
 			float rx = rbInput.rx;
 			float ry = rbInput.ry;
 			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
-				Smash4Online::FilterVpadInput(channel, hold, trig, release, lx, ly, rx, ry);
+				OnlinePlugin::FilterVpadInput(channel, hold, trig, release, lx, ly, rx, ry);
 			status->hold = hold;
 			status->trig = trig;
 			status->release = release;
@@ -397,7 +397,7 @@ namespace vpad
 			float ly = status->leftStick.y;
 			float rx = status->rightStick.x;
 			float ry = status->rightStick.y;
-			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			if (OnlinePlugin::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
 			{
 				status->hold = h;
 				status->trig = t;
@@ -426,7 +426,7 @@ namespace vpad
 			}
 			uint32_t h = 0u, t = 0u, r = 0u;
 			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
-			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			if (OnlinePlugin::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
 			{
 				status->hold = h;
 				status->trig = t;
@@ -480,7 +480,7 @@ namespace vpad
 				float ly = status->leftStick.y;
 				float rx = status->rightStick.x;
 				float ry = status->rightStick.y;
-				if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+				if (OnlinePlugin::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
 				{
 					status->hold = h;
 					status->trig = t;
@@ -499,7 +499,7 @@ namespace vpad
 		{
 			uint32_t h = 0u, t = 0u, r = 0u;
 			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
-			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			if (OnlinePlugin::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
 			{
 				status->hold = h;
 				status->trig = t;

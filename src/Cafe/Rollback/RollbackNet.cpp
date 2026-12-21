@@ -1,6 +1,6 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
@@ -1634,12 +1634,12 @@ namespace Rollback
 					"[RollbackNet] P{} GEKKONET DESYNC DETECTED frame={} local=0x{:08x} remote=0x{:08x}",
 					m_localPlayer, ev->data.desynced.frame,
 					ev->data.desynced.local_checksum, ev->data.desynced.remote_checksum);
-				if (Smash4Online::IsGameplayRollbackEnabled())
+				if (OnlinePlugin::IsGameplayRollbackEnabled())
 				{
 					cemuLog_log(LogType::Force, "[RollbackNet] P{} DESYNC TRACE frame={}: [atFrame: {}] [now: {}]",
 						m_localPlayer, ev->data.desynced.frame,
-						Smash4Online::LookupGameplayChecksumTrace(ev->data.desynced.frame),
-						Smash4Online::DescribeGameplayState());
+						OnlinePlugin::LookupGameplayChecksumTrace(ev->data.desynced.frame),
+						OnlinePlugin::DescribeGameplayState());
 				}
 				break;
 			default:
@@ -1901,7 +1901,7 @@ namespace Rollback
 		cfg.state_size = sizeof(uint64_t);
 		cfg.limited_saving = false;
 		const bool skipDsp = Rollback::IsSkipDspOnResimEnabled();
-		const bool smash4Gp = Smash4Online::IsGameplayRollbackEnabled();
+		const bool smash4Gp = OnlinePlugin::IsGameplayRollbackEnabled();
 		const char* forceChk = std::getenv("CEMU_ROLLBACK_FORCE_FULL_CHECKSUM");
 		cfg.desync_detection = smash4Gp || !skipDsp || (forceChk && forceChk[0] && forceChk[0] != '0');
 		cfg.check_distance = 15;
@@ -1963,8 +1963,8 @@ namespace Rollback
 			const char* envGcPort = std::getenv("CEMU_NET_GC_PORT");
 			if (!envGcPort || !envGcPort[0])
 			{
-				if (Smash4Online::GetActiveLocalPadSource() == Smash4Online::LocalPadSource::GameCube)
-					m_gcLocalPort = std::clamp<uint32_t>(Smash4Online::GetActiveLocalGcPort(), 0u, 3u);
+				if (OnlinePlugin::GetActiveLocalPadSource() == OnlinePlugin::LocalPadSource::GameCube)
+					m_gcLocalPort = std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 3u);
 				else
 					m_gcLocalPort = nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort();
 			}

@@ -3,8 +3,7 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/Account/Account.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
-#include "Cafe/Rollback/Smash4Online.h"
-#include "Cafe/Rollback/Smash4OverlayUi.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
 #include "WindowSystem.h"
@@ -570,29 +569,9 @@ void LatteOverlay_render(bool pad_view)
 {
 	const auto& config = GetConfig();
 	const auto brawlHud = !pad_view ? BrawlOnline::GetHudSnapshot() : BrawlOnline::HudSnapshot{};
-	const auto s4Hud = !pad_view ? Smash4Online::GetOverlayHudState() : Smash4Online::OverlayHudState{};
-	const bool showBrawlHud = brawlHud.active && !s4Hud.active;
-	const bool showS4InMatchPill = (s4Hud.state == Smash4Online::State::InMatchRollback && s4Hud.inMatchNet);
-	const bool showS4CodePrompt =
-		s4Hud.codePrompt == Smash4Online::CodePromptKind::WithFriendsMenu ||
-		s4Hud.codePrompt == Smash4Online::CodePromptKind::DirectConnectCode ||
-		s4Hud.codePrompt == Smash4Online::CodePromptKind::JoinRoomCode ||
-		s4Hud.codePrompt == Smash4Online::CodePromptKind::RulesetCode ||
-		s4Hud.codePrompt == Smash4Online::CodePromptKind::RankedPingPopup;
-	const bool showS4KickHold =
-		s4Hud.onOnlineCss && s4Hud.inRoomMode &&
-		s4Hud.roomKickHoldSlot >= 0 && s4Hud.roomKickHoldProgress > 0.01f;
-	const bool showS4Hud = s4Hud.active && (
-		showS4InMatchPill ||
-		s4Hud.desyncDetectedInGame ||
-		(s4Hud.pauseQuitHintFrames > 0) ||
-		showS4CodePrompt ||
-		s4Hud.quickChatOpen ||
-		!s4Hud.quickChatBanner.empty() ||
-		!s4Hud.recentChatLines.empty() ||
-		!s4Hud.roomRulesToast.empty() ||
-		showS4KickHold);
-	if (!showBrawlHud && !showS4Hud && config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
+	const bool showBrawlHud = brawlHud.active && !OnlinePlugin::IsOverlayActive(pad_view);
+	const bool showOnlineOverlay = OnlinePlugin::WantsOverlayRender(pad_view);
+	if (!showBrawlHud && !showOnlineOverlay && config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
 		return;
 
 	sint32 w = 0, h = 0;
@@ -610,8 +589,8 @@ void LatteOverlay_render(bool pad_view)
 
 	if (showBrawlHud)
 		LatteOverlay_RenderBrawlOnlineHud(brawlHud, 14.0f * fontDPIScale);
-	if (showS4Hud)
-		Smash4OverlayUi::Render(s4Hud, window_size, 15.0f * fontDPIScale);
+	if (showOnlineOverlay)
+		OnlinePlugin::RenderOverlay(window_size.x, window_size.y, 15.0f * fontDPIScale);
 
 	if (config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
 		return;

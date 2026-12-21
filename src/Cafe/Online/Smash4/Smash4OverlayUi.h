@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/Smash4/Smash4Online.h"
 #include "util/math/vector2.h"
 
 namespace Smash4OverlayUi

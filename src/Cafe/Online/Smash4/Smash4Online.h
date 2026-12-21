@@ -6,7 +6,7 @@
 // All guest hooks are gated by exact 4-instruction big-endian opcode signatures (sig4)
 // and fail closed to whole-machine rollback if any signature mismatches (4xM / Project 4 safety).
 
-#include "Cafe/Rollback/BrawlOnlineCoreAdapter.h"
+#include "Cafe/Online/BrawlOnlineCoreAdapter.h"
 #include "input/api/GameCube/GCPadStatus.h"
 
 #include <array>
@@ -19,6 +19,11 @@ namespace picojson
 {
 	class value;
 	using object = std::map<std::string, value>;
+}
+
+namespace OnlinePlugin
+{
+	class IPlugin;
 }
 
 namespace Rollback
@@ -399,4 +404,7 @@ namespace Smash4Online
 
 	// Shutdown / reset state on emulator exit.
 	void Shutdown();
+
+	// Generic OnlinePlugin::IPlugin singleton registered into OnlinePlugin.
+	OnlinePlugin::IPlugin* GetPlugin();
 } // namespace Smash4Online
