@@ -546,30 +546,16 @@ void Lower::Memory() {
         }
         case Opcode::Lwarx: {
             const ValueId ea = Ea();
-            SG(rd, b.Load32(ea));
-            b.Set(Reg::Reserve, K(1));
-            b.Set(Reg::ReserveAddr, ea);
+            SG(rd, b.CallHelper(HelperId::Lwarx, 0, ea));
             return;
         }
         case Opcode::Stwcx: {
             const ValueId ea = Ea();
             const ValueId val = G(rd);
-            const ValueId res = NonZero(b.Get(Reg::Reserve));
-            const ValueId addrEq = b.CrBit(b.CmpU(ea, b.Get(Reg::ReserveAddr)), isa::kCrBitEq);
-            const ValueId ok = b.And(res, addrEq);
+            const ValueId ok = b.CallHelper(HelperId::Stwcx, 0, ea, val);
             const ValueId soBit = b.And(b.ShrI(b.Get(Reg::XerSoOv), 1), K(1));
             const ValueId nib = b.Or(b.ShlI(ok, 1), soBit);
             b.Set(CrReg(0), b.CrFromNibble(nib));
-            const BlockId doStore = b.NewBlock(pc);
-            const BlockId done = b.NewBlock(pc + 4);
-            b.Branch(ok, doStore, done);
-            b.Seal(doStore);
-            b.SetInsertBlock(doStore);
-            b.Store32(ea, val);
-            b.Set(Reg::Reserve, K(0));
-            b.Jump(done);
-            b.Seal(done);
-            b.SetInsertBlock(done);
             return;
         }
         case Opcode::Lmw: {  // EA computed once; an rA inside rD..r31 is loaded like the others

@@ -15,6 +15,13 @@
 #include "poyo/state.h"
 #include "mem/guest_memory.h"
 
+#if BOOST_OS_WINDOWS
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -40,7 +47,30 @@ namespace PoyoBridge
 		// Set by fast leaf hooks when hitting a rare slow path that may switch fibers
 		// (e.g. contended mutex, waiter wakeup, or non-rollback command buffer full).
 		// Consumed immediately by ExecuteTimeslice on ExitKind::HookExit.
+		// On Windows clang-cl (no MSVC /GT fiber-safe TLS), Win32 TlsGetValue/TlsSetValue
+		// prevents hoisting the TLS slot across InvokeHle() fiber migrations in ExecuteTimeslice.
+#if BOOST_OS_WINDOWS
+		static DWORD GetDeferredHleTlsSlot() noexcept
+		{
+			static const DWORD s_slot = ::TlsAlloc();
+			return s_slot;
+		}
+
+		__declspec(noinline) static int32_t GetDeferredHleFuncId() noexcept
+		{
+			const uintptr_t raw = reinterpret_cast<uintptr_t>(::TlsGetValue(GetDeferredHleTlsSlot()));
+			return static_cast<int32_t>(raw) - 1;
+		}
+
+		__declspec(noinline) static void SetDeferredHleFuncId(int32_t id) noexcept
+		{
+			::TlsSetValue(GetDeferredHleTlsSlot(), reinterpret_cast<LPVOID>(static_cast<uintptr_t>(id + 1)));
+		}
+#else
 		thread_local int32_t t_deferredHleFuncId = -1;
+		__attribute__((noinline)) static int32_t GetDeferredHleFuncId() noexcept { return t_deferredHleFuncId; }
+		__attribute__((noinline)) static void SetDeferredHleFuncId(int32_t id) noexcept { t_deferredHleFuncId = id; }
+#endif
 
 		constexpr uintptr_t PackGx2User(int32_t hleFuncId, uint16_t skipReserve, uint16_t skipWritten, bool skipZeroR3) noexcept
 		{
@@ -287,7 +317,7 @@ namespace PoyoBridge
 			const uint32_t mutexMptr = state.gpr[3];
 			if (mutexMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -296,7 +326,7 @@ namespace PoyoBridge
 			if (currentThread->requestFlags == OSThread_t::REQUEST_FLAG_CANCEL) [[unlikely]]
 			{
 				__OSUnlockScheduler();
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			if (mutex->owner == nullptr) [[likely]]
@@ -314,7 +344,7 @@ namespace PoyoBridge
 				return poyo::HookResult::Return;
 			}
 			__OSUnlockScheduler();
-			t_deferredHleFuncId = hleFuncId;
+			SetDeferredHleFuncId(hleFuncId);
 			return poyo::HookResult::Exit;
 		}
 
@@ -326,7 +356,7 @@ namespace PoyoBridge
 			const uint32_t mutexMptr = state.gpr[3];
 			if (mutexMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -336,7 +366,7 @@ namespace PoyoBridge
 			if (lockCount <= 0 || mutex->owner != currentThread) [[unlikely]]
 			{
 				__OSUnlockScheduler();
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			if (lockCount == 1) [[likely]]
@@ -344,7 +374,7 @@ namespace PoyoBridge
 				if (!mutex->threadQueue.isEmpty()) [[unlikely]]
 				{
 					__OSUnlockScheduler();
-					t_deferredHleFuncId = hleFuncId;
+					SetDeferredHleFuncId(hleFuncId);
 					return poyo::HookResult::Exit;
 				}
 				mutex->lockCount = 0;
@@ -365,7 +395,7 @@ namespace PoyoBridge
 			const uint32_t mutexMptr = state.gpr[3];
 			if (mutexMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* mutex = reinterpret_cast<coreinit::OSMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -374,7 +404,7 @@ namespace PoyoBridge
 			if (currentThread->requestFlags == OSThread_t::REQUEST_FLAG_CANCEL) [[unlikely]]
 			{
 				__OSUnlockScheduler();
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			uint32_t acquired = 1;
@@ -402,9 +432,9 @@ namespace PoyoBridge
 		{
 			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
 			const uint32_t mutexMptr = state.gpr[3];
-			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) || !coreinit::IsCurrentThreadSingleCoreSched()) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -420,7 +450,7 @@ namespace PoyoBridge
 				fm->lockCount = fm->lockCount + 1;
 				return poyo::HookResult::Return;
 			}
-			t_deferredHleFuncId = hleFuncId;
+			SetDeferredHleFuncId(hleFuncId);
 			return poyo::HookResult::Exit;
 		}
 
@@ -429,9 +459,9 @@ namespace PoyoBridge
 		{
 			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
 			const uint32_t mutexMptr = state.gpr[3];
-			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) || !coreinit::IsCurrentThreadSingleCoreSched()) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -443,7 +473,7 @@ namespace PoyoBridge
 			{
 				if (!fm->threadQueueSmall.isEmpty()) [[unlikely]]
 				{
-					t_deferredHleFuncId = hleFuncId;
+					SetDeferredHleFuncId(hleFuncId);
 					return poyo::HookResult::Exit;
 				}
 				fm->lockCount = 0;
@@ -459,9 +489,9 @@ namespace PoyoBridge
 		{
 			const int32_t hleFuncId = static_cast<int32_t>(reinterpret_cast<intptr_t>(user));
 			const uint32_t mutexMptr = state.gpr[3];
-			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass || !coreinit::t_isSingleCoreSchedThread) [[unlikely]]
+			if (mutexMptr == 0 || !coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) || !coreinit::IsCurrentThreadSingleCoreSched()) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* fm = reinterpret_cast<coreinit::OSFastMutex*>(memory_getPointerFromVirtualOffset(mutexMptr));
@@ -491,7 +521,7 @@ namespace PoyoBridge
 			const uint32_t semMptr = state.gpr[3];
 			if (semMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
@@ -505,7 +535,7 @@ namespace PoyoBridge
 				return poyo::HookResult::Return;
 			}
 			__OSUnlockScheduler();
-			t_deferredHleFuncId = hleFuncId;
+			SetDeferredHleFuncId(hleFuncId);
 			return poyo::HookResult::Exit;
 		}
 
@@ -516,7 +546,7 @@ namespace PoyoBridge
 			const uint32_t semMptr = state.gpr[3];
 			if (semMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
@@ -524,7 +554,7 @@ namespace PoyoBridge
 			if (!sem->threadQueue.isEmpty()) [[unlikely]]
 			{
 				__OSUnlockScheduler();
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			const sint32 prevCount = sem->count;
@@ -541,7 +571,7 @@ namespace PoyoBridge
 			const uint32_t semMptr = state.gpr[3];
 			if (semMptr == 0) [[unlikely]]
 			{
-				t_deferredHleFuncId = hleFuncId;
+				SetDeferredHleFuncId(hleFuncId);
 				return poyo::HookResult::Exit;
 			}
 			auto* sem = reinterpret_cast<coreinit::OSSemaphore*>(memory_getPointerFromVirtualOffset(semMptr));
@@ -614,7 +644,7 @@ namespace PoyoBridge
 				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
 				if (!GX2::HasCmdBufferSpaceForLeaf(coreIndex, 256)) [[unlikely]]
 				{
-					t_deferredHleFuncId = hleFuncId;
+					SetDeferredHleFuncId(hleFuncId);
 					return poyo::HookResult::Exit;
 				}
 			}
@@ -987,10 +1017,10 @@ namespace PoyoBridge
 				st.remainingCycles = 50'000'000;
 				res = g_engine->Run(st, st.pc);
 			}
-			else if (res.kind == poyo::ExitKind::HookExit && t_deferredHleFuncId >= 0)
+			else if (res.kind == poyo::ExitKind::HookExit && GetDeferredHleFuncId() >= 0)
 			{
-				const int32_t deferredId = t_deferredHleFuncId;
-				t_deferredHleFuncId = -1;
+				const int32_t deferredId = GetDeferredHleFuncId();
+				SetDeferredHleFuncId(-1);
 				PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
 				SyncPoyoToHcpu(st, hCPU);
 				InvokeHle(hCPU, deferredId);
@@ -1196,10 +1226,9 @@ namespace PoyoBridge
 			switch (res.kind)
 			{
 			case poyo::ExitKind::HookExit:
-				if (t_deferredHleFuncId >= 0) [[unlikely]]
+				if (const int32_t deferredId = GetDeferredHleFuncId(); deferredId >= 0) [[unlikely]]
 				{
-					const int32_t deferredId = t_deferredHleFuncId;
-					t_deferredHleFuncId = -1;
+					SetDeferredHleFuncId(-1);
 					InvokeHle(hCPU, deferredId);
 					hCPU = PPCInterpreter_getCurrentInstance();
 					break;

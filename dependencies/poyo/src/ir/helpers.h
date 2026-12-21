@@ -22,6 +22,10 @@ enum class HelperId : uint16_t {
     // mfspr / mftb of TBL (268) or TBU (269), exactly as the interpreter's mfspr: one time-base read written whole
     // into State::spr[268] / spr[269], then the requested half returned. (imm = 268 or 269) -> I32
     MfTb,
+    // Multi-core atomic LL/SC (PowerPC lwarx / stwcx.) using host atomic load + compare-exchange so
+    // guest spinlocks, refcounts, and lock-free structures stay race-free across concurrent Espresso cores.
+    Lwarx,  // (a: I32 ea) -> I32 loaded word
+    Stwcx,  // (a: I32 ea, b: I32 newVal) -> I32 (1 if CAS stored, 0 if failed)
     Count
 };
 

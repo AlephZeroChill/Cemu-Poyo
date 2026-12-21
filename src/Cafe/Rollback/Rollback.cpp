@@ -77,6 +77,7 @@ namespace Rollback
 			uint64_t alarmEpoch = 0;
 			int32_t coreIndex = 0;
 			uint64_t virtualCycles = 0;
+			std::array<uint64_t, 3> coreVirtualCycles{};
 			uint64_t nextVsyncCycle = 0;
 			uint64_t nextAxCycle = 0;
 			uint64_t decStart = 0;
@@ -196,6 +197,10 @@ namespace Rollback
 		std::atomic<bool> g_resimulating{false};
 		std::atomic<bool> g_pendingBoundary{false};
 		std::atomic<uint64_t> g_virtualCycles{0};
+		std::array<std::atomic<uint64_t>, 3> g_coreVirtualCycles{0, 0, 0};
+		std::atomic<uint64_t> g_barrierCount{0};
+		std::atomic<uint64_t> g_barrierTotalNs{0};
+		std::atomic<uint64_t> g_barrierMaxNs{0};
 		uint64_t g_nextVsyncCycle = 0;
 		uint64_t g_nextAxCycle = 0;
 		uint64_t g_resimFrameStartCycle = 0;
@@ -608,6 +613,8 @@ namespace Rollback
 			snap.simFrame = g_simFrame;
 			snap.coreIndex = coreIndex;
 			snap.virtualCycles = g_virtualCycles.load(std::memory_order_relaxed);
+			for (size_t c = 0; c < 3; ++c)
+				snap.coreVirtualCycles[c] = g_coreVirtualCycles[c].load(std::memory_order_relaxed);
 			snap.nextVsyncCycle = g_nextVsyncCycle;
 			snap.nextAxCycle = g_nextAxCycle;
 			snap.decStart = ppcMainThreadDECCycleStart;
@@ -683,8 +690,13 @@ namespace Rollback
 
 			// Ensure async GPU execution is fully idle before rewinding guest RAM.
 			// Abort remaining unexecuted draws/present of the abandoned frame so LatteThread drains immediately.
+			// Track whether any GPU work was in-flight or wrote to guest RAM before/during drain:
+			// if so, hot guest pages may have been mutated after the newest Snapshot(), so disable
+			// the liveClean shortcut that skips SyncShadowToLive.
 			const uint64_t tgpu0 = NowNs();
+			const bool hadInFlightGpu = (g_prevRenderedHostMarker != 0) || TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			TCL::Rollback_WaitGpuIdle(true);
+			const bool gpuWroteDuringDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			const double preRestoreGpuMs = static_cast<double>(NowNs() - tgpu0) / 1e6;
 			g_prevRenderedHostMarker = 0;
 
@@ -692,15 +704,18 @@ namespace Rollback
 			const FrameSnapshot& snap = g_history[targetIdx];
 			CowRestoreProfile cowProf{};
 			double hleMs = 0.0;
+			const bool effectiveLiveClean = liveCleanHint && !hadInFlightGpu && !gpuWroteDuringDrain;
 
 			// Restore guest RAM first (coreinit::Rollback_RestoreThreads walks guest g_coreRunQueue linked lists!).
-			if (!g_cow.Restore(snap.cowSnapId, liveCleanHint, &cowProf))
+			if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf))
 				return false;
 
 			const uint64_t th0 = NowNs();
 			g_simFrame = snap.simFrame;
 			coreIndexOut = snap.coreIndex;
 			g_virtualCycles.store(snap.virtualCycles, std::memory_order_relaxed);
+			for (size_t c = 0; c < 3; ++c)
+				g_coreVirtualCycles[c].store(snap.coreVirtualCycles[c], std::memory_order_relaxed);
 			g_nextVsyncCycle = snap.nextVsyncCycle;
 			g_nextAxCycle = snap.nextAxCycle;
 			ppcMainThreadDECCycleStart = snap.decStart;
@@ -855,6 +870,8 @@ namespace Rollback
 		InitConfigOnce();
 		constexpr uint64_t kBootStartCycles = 1'000'000'000ULL;
 		g_virtualCycles.store(kBootStartCycles, std::memory_order_relaxed);
+		for (auto& cc : g_coreVirtualCycles)
+			cc.store(kBootStartCycles, std::memory_order_relaxed);
 		g_nextVsyncCycle = kBootStartCycles + kVsyncPeriodCycles;
 		g_nextAxCycle = kBootStartCycles + kAxPeriodCycles;
 		g_resimFrameStartCycle = kBootStartCycles;
@@ -905,6 +922,53 @@ namespace Rollback
 		g_virtualCycles.fetch_add(coreCycles, std::memory_order_relaxed);
 	}
 
+	bool IsMulticoreRollbackEnabled()
+	{
+		static const bool s_mc = []() {
+			const char* v = std::getenv("CEMU_ROLLBACK_MC");
+			return v && v[0] != '\0' && v[0] != '0' && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
+		}();
+		return s_mc;
+	}
+
+	void AdvanceCoreExecutedCycles(int32_t coreIndex, uint64_t coreCycles)
+	{
+		if (!g_active.load(std::memory_order_relaxed))
+			return;
+		if (!IsMulticoreRollbackEnabled() || !coreinit::__CemuIsMulticoreMode())
+		{
+			g_virtualCycles.fetch_add(coreCycles, std::memory_order_relaxed);
+			return;
+		}
+		const size_t idx = (coreIndex >= 0 && coreIndex < 3) ? static_cast<size_t>(coreIndex) : 1u;
+		const uint64_t nextVal = g_coreVirtualCycles[idx].fetch_add(coreCycles, std::memory_order_acq_rel) + coreCycles;
+		uint64_t cur = g_virtualCycles.load(std::memory_order_relaxed);
+		while (nextVal > cur && !g_virtualCycles.compare_exchange_weak(cur, nextVal, std::memory_order_acq_rel, std::memory_order_relaxed))
+		{
+		}
+	}
+
+	void SyncCoreClockOnWake(int32_t srcCoreIndex, int32_t dstCoreIndex)
+	{
+		if (!g_active.load(std::memory_order_relaxed) || !IsMulticoreRollbackEnabled())
+			return;
+		if (srcCoreIndex < 0 || srcCoreIndex >= 3 || dstCoreIndex < 0 || dstCoreIndex >= 3 || srcCoreIndex == dstCoreIndex)
+			return;
+		const uint64_t srcCycles = g_coreVirtualCycles[static_cast<size_t>(srcCoreIndex)].load(std::memory_order_acquire);
+		auto& dstAtom = g_coreVirtualCycles[static_cast<size_t>(dstCoreIndex)];
+		uint64_t dstCur = dstAtom.load(std::memory_order_acquire);
+		while (srcCycles > dstCur && !dstAtom.compare_exchange_weak(dstCur, srcCycles, std::memory_order_acq_rel, std::memory_order_acquire))
+		{
+		}
+	}
+
+	uint64_t GetCoreVirtualCycles(int32_t coreIndex)
+	{
+		if (!IsMulticoreRollbackEnabled() || coreIndex < 0 || coreIndex >= 3)
+			return g_virtualCycles.load(std::memory_order_relaxed);
+		return g_coreVirtualCycles[static_cast<size_t>(coreIndex)].load(std::memory_order_acquire);
+	}
+
 	namespace
 	{
 		inline bool ShouldSkipAxNow(uint64_t cur)
@@ -947,6 +1011,13 @@ namespace Rollback
 		if (target <= cur)
 			target = cur + 2000ULL;
 		g_virtualCycles.store(target, std::memory_order_relaxed);
+		for (auto& cc : g_coreVirtualCycles)
+		{
+			uint64_t c = cc.load(std::memory_order_relaxed);
+			while (target > c && !cc.compare_exchange_weak(c, target, std::memory_order_acq_rel, std::memory_order_relaxed))
+			{
+			}
+		}
 	}
 
 	void TickDeterministicEvents()
@@ -1139,6 +1210,8 @@ namespace Rollback
 		if (!wasActive)
 		{
 			g_virtualCycles.store(nowCycles, std::memory_order_relaxed);
+			for (auto& cc : g_coreVirtualCycles)
+				cc.store(nowCycles, std::memory_order_relaxed);
 			g_nextVsyncCycle = nowCycles + kVsyncPeriodCycles;
 			g_nextAxCycle = nowCycles + kAxPeriodCycles;
 			g_active.store(true, std::memory_order_seq_cst);
@@ -1156,6 +1229,8 @@ namespace Rollback
 		g_baseHle.simFrame = 0;
 		g_baseHle.coreIndex = coreIndex;
 		g_baseHle.virtualCycles = nowCycles;
+		for (size_t c = 0; c < 3; ++c)
+			g_baseHle.coreVirtualCycles[c] = g_coreVirtualCycles[c].load(std::memory_order_relaxed);
 		g_baseHle.nextVsyncCycle = g_nextVsyncCycle;
 		g_baseHle.nextAxCycle = g_nextAxCycle;
 		g_baseHle.decStart = ppcMainThreadDECCycleStart;
@@ -1212,6 +1287,8 @@ namespace Rollback
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		coreIndex = g_baseHle.coreIndex;
 		g_virtualCycles.store(g_baseHle.virtualCycles, std::memory_order_relaxed);
+		for (size_t c = 0; c < 3; ++c)
+			g_coreVirtualCycles[c].store(g_baseHle.coreVirtualCycles[c], std::memory_order_relaxed);
 		g_nextVsyncCycle = g_baseHle.nextVsyncCycle;
 		g_nextAxCycle = g_baseHle.nextAxCycle;
 		ppcMainThreadDECCycleStart = g_baseHle.decStart;
@@ -1244,6 +1321,8 @@ namespace Rollback
 		{
 			const uint64_t nowCycles = PPCTimer_getFromRDTSC();
 			g_virtualCycles.store(nowCycles, std::memory_order_relaxed);
+			for (auto& cc : g_coreVirtualCycles)
+				cc.store(nowCycles, std::memory_order_relaxed);
 			g_nextVsyncCycle = nowCycles + kVsyncPeriodCycles;
 			g_nextAxCycle = nowCycles + kAxPeriodCycles;
 			g_active.store(true, std::memory_order_seq_cst);
@@ -1616,6 +1695,32 @@ namespace Rollback
 
 	void HandleBoundary(int32_t& coreIndex)
 	{
+		// In multi-core rollback mode, quiesce Core 0 and Core 2 at clean scheduler boundaries
+		// before snapshot capture, restore, or netplay handshake so guest RAM is race-free.
+		struct QuiesceCoresGuard
+		{
+			bool active = false;
+			QuiesceCoresGuard()
+			{
+				if (coreinit::__CemuIsMulticoreMode())
+				{
+					const uint64_t t0 = NowNs();
+					coreinit::Rollback_QuiesceAllCores();
+					const uint64_t dt = NowNs() - t0;
+					g_barrierCount.fetch_add(1, std::memory_order_relaxed);
+					g_barrierTotalNs.fetch_add(dt, std::memory_order_relaxed);
+					uint64_t curMax = g_barrierMaxNs.load(std::memory_order_relaxed);
+					while (dt > curMax && !g_barrierMaxNs.compare_exchange_weak(curMax, dt, std::memory_order_relaxed)) {}
+					active = true;
+				}
+			}
+			~QuiesceCoresGuard()
+			{
+				if (active)
+					coreinit::Rollback_ResumeAllCores();
+			}
+		} quiesceCoresGuard;
+
 		struct FrameStartResetGuard
 		{
 			~FrameStartResetGuard()
@@ -1717,6 +1822,8 @@ namespace Rollback
 				// flipExecuteCountBE / event queues mid-copy!).
 				const uint64_t nowCycles = PPCTimer_getFromRDTSC();
 				g_virtualCycles.store(nowCycles, std::memory_order_relaxed);
+				for (auto& cc : g_coreVirtualCycles)
+					cc.store(nowCycles, std::memory_order_relaxed);
 				g_nextVsyncCycle = nowCycles + kVsyncPeriodCycles;
 				g_nextAxCycle = nowCycles + kAxPeriodCycles;
 				g_active.store(true, std::memory_order_seq_cst);

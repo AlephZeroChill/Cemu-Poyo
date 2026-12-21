@@ -33,12 +33,20 @@ static void ConfigureHostFloatingPointEnvironment()
 	_mm_setcsr(_mm_getcsr() | 0x8000);
 #elif defined(__arm64__)
 	// enable flush-to-zero and preserve NaN signs and payloads (FZ=1, DN=0)
+	constexpr uint64 fpcr_fz = 1ull << 24;
+	constexpr uint64 fpcr_dn = 1ull << 25;
 #if defined(__clang__)
-	__arm_wsr64("fpcr", (__arm_rsr64("fpcr") | (1 << 24)) & ~(1 << 25));
+	uint64 fpcr = __arm_rsr64("fpcr");
+	fpcr = (fpcr | fpcr_fz) & ~fpcr_dn;
+	__arm_wsr64("fpcr", fpcr);
 #elif defined(__GNUC__)
-	__builtin_aarch64_set_fpcr((__builtin_aarch64_get_fpcr() | (1 << 24)) & ~(1 << 25));
+	uint64 fpcr = __builtin_aarch64_get_fpcr();
+	fpcr = (fpcr | fpcr_fz) & ~fpcr_dn;
+	__builtin_aarch64_set_fpcr(fpcr);
 #elif defined(_MSC_VER)
-	_WriteStatusReg(ARM64_FPCR, (_ReadStatusReg(ARM64_FPCR) | (1 << 24)) & ~(1 << 25));
+	uint64 fpcr = _ReadStatusReg(ARM64_FPCR);
+	fpcr = (fpcr | fpcr_fz) & ~fpcr_dn;
+	_WriteStatusReg(ARM64_FPCR, fpcr);
 #endif
 #endif
 }
@@ -74,8 +82,58 @@ namespace coreinit
 
 	bool g_isMulticoreMode;
 
+	// Tri-core quiesce barrier state for QuiescentBarrier3Core rollback snapshots/restores.
+	std::atomic<bool> s_quiesceRequested{false};
+	std::atomic<uint32_t> s_quiesceParkedMask{0}; // bit 0 = Core 0, bit 2 = Core 2
+	std::atomic<uint32_t> s_activeNonMainCores{0};
+	std::mutex s_quiesceMtx;
+	std::condition_variable s_quiesceCv;
+
+	// Fiber-safe per-OS-thread core index & scheduler fiber slots.
+	// On Windows clang-cl (which lacks MSVC /GT fiber-safe TLS), C++ thread_local addresses
+	// can be hoisted into callee-saved registers across Fiber::Switch() when a multi-affinity
+	// guest thread migrates between Core 0/1/2. Win32 TlsGetValue/TlsSetValue cannot be hoisted.
+#if BOOST_OS_WINDOWS
+	static DWORD GetCoreIndexTlsSlot() noexcept
+	{
+		static const DWORD s_slot = ::TlsAlloc();
+		return s_slot;
+	}
+
+	static DWORD GetSchedulerFiberTlsSlot() noexcept
+	{
+		static const DWORD s_slot = ::TlsAlloc();
+		return s_slot;
+	}
+
+	__declspec(noinline) static uint32 GetAssignedCoreIndex() noexcept
+	{
+		return static_cast<uint32>(reinterpret_cast<uintptr_t>(::TlsGetValue(GetCoreIndexTlsSlot())));
+	}
+
+	__declspec(noinline) static void SetAssignedCoreIndex(uint32 coreIdx) noexcept
+	{
+		::TlsSetValue(GetCoreIndexTlsSlot(), reinterpret_cast<LPVOID>(static_cast<uintptr_t>(coreIdx)));
+	}
+
+	__declspec(noinline) static Fiber* GetSchedulerFiber() noexcept
+	{
+		return static_cast<Fiber*>(::TlsGetValue(GetSchedulerFiberTlsSlot()));
+	}
+
+	__declspec(noinline) static void SetSchedulerFiber(Fiber* f) noexcept
+	{
+		::TlsSetValue(GetSchedulerFiberTlsSlot(), f);
+	}
+#else
 	thread_local uint32 t_assignedCoreIndex;
 	thread_local Fiber* t_schedulerFiber;
+
+	__attribute__((noinline)) static uint32 GetAssignedCoreIndex() noexcept { return t_assignedCoreIndex; }
+	__attribute__((noinline)) static void SetAssignedCoreIndex(uint32 coreIdx) noexcept { t_assignedCoreIndex = coreIdx; }
+	__attribute__((noinline)) static Fiber* GetSchedulerFiber() noexcept { return t_schedulerFiber; }
+	__attribute__((noinline)) static void SetSchedulerFiber(Fiber* f) noexcept { t_schedulerFiber = f; }
+#endif
 
 	struct OSHostThread;
 
@@ -823,6 +881,7 @@ namespace coreinit
 			return;
 		if (thread->suspendCounter != 0)
 			return;
+		const sint32 srcCore = g_isMulticoreMode ? static_cast<sint32>(GetAssignedCoreIndex()) : -1;
 		for (sint32 i = 0; i < PPC_CORE_COUNT; i++)
 		{
 			if (thread->currentRunQueue[i] != nullptr)
@@ -830,6 +889,8 @@ namespace coreinit
 			// check affinity
 			if(!thread->context.hasCoreAffinitySet(i))
 				continue;
+			if (srcCore >= 0 && srcCore != i && Rollback::IsActive())
+				Rollback::SyncCoreClockOnWake(srcCore, i);
 			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
 			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
 			g_coreRunQueueThreadCount[i].increment();
@@ -1217,7 +1278,10 @@ namespace coreinit
 		if (Rollback::IsActive())
 		{
 			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 2ULL;
-			Rollback::AdvanceExecutedCycles(adv);
+			if (g_isMulticoreMode && Rollback::IsMulticoreRollbackEnabled())
+				Rollback::AdvanceCoreExecutedCycles(static_cast<int32_t>(GetAssignedCoreIndex()), adv);
+			else
+				Rollback::AdvanceExecutedCycles(adv);
 		}
 		// store context and set current thread to null
 		__OSThreadStoreContext(hCPU, thread);
@@ -1314,23 +1378,52 @@ namespace coreinit
 	// this is necessary since we can't block in __OSThreadSwitchToNext() (__OSStoreThread + thread switch must happen inside same scheduler lock)
 	void __OSThreadCoreIdle(void* unusedParam)
 	{
-		bool isMainCore = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
-		sint32 coreIndex = t_assignedCoreIndex;
+		const uint32 assignedCore = GetAssignedCoreIndex();
+		bool isMainCore = g_isMulticoreMode == false || assignedCore == 1;
+		sint32 coreIndex = static_cast<sint32>(assignedCore);
 		__OSUnlockScheduler();
 		if (g_isMulticoreMode == false)
 			SetCurrentThreadIsSingleCoreSched(true);
+		auto parkIfQuiesceRequested = [&]() {
+			if (!g_isMulticoreMode || isMainCore)
+				return;
+			if (!s_quiesceRequested.load(std::memory_order_acquire))
+				return;
+			const uint32_t bit = 1u << static_cast<uint32_t>(coreIndex);
+			std::unique_lock qlk(s_quiesceMtx);
+			s_quiesceParkedMask.fetch_or(bit, std::memory_order_acq_rel);
+			s_quiesceCv.notify_all();
+			s_quiesceCv.wait(qlk, []() {
+				return !s_quiesceRequested.load(std::memory_order_acquire) ||
+				       !sSchedulerActive.load(std::memory_order_relaxed);
+			});
+			s_quiesceParkedMask.fetch_and(~bit, std::memory_order_acq_rel);
+			s_quiesceCv.notify_all();
+		};
+		static const bool s_skipCore0Resim = []() {
+			const char* v = std::getenv("CEMU_ROLLBACK_MC_SKIP_CORE0_RESIM");
+			return v && v[0] != '\0' && v[0] != '0' && std::strcmp(v, "off") != 0;
+		}();
 		while (true)
 		{
-			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
+			parkIfQuiesceRequested();
+			if (!sSchedulerActive.load(std::memory_order::relaxed))
+				Fiber::Switch(*GetSchedulerFiber());
+			const bool skipCore0Now = (g_isMulticoreMode && coreIndex == 0 && s_skipCore0Resim && Rollback::IsResimulating());
+			if (!skipCore0Now && !g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
 			{
 				__OSLockScheduler();
 				OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex);
 				if (nextThread)
 				{
 					cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
+					if (g_isMulticoreMode && !isMainCore)
+						s_activeNonMainCores.fetch_add(1u, std::memory_order_acq_rel);
 					FrameTelemetry::CoreBusyBegin(coreIndex);
 					__OSSwitchToThreadFiber(nextThread, coreIndex);
 					FrameTelemetry::CoreBusyEnd(coreIndex);
+					if (g_isMulticoreMode && !isMainCore)
+						s_activeNonMainCores.fetch_sub(1u, std::memory_order_acq_rel);
 				}
 				__OSUnlockScheduler();
 			}
@@ -1339,14 +1432,22 @@ namespace coreinit
 				if (Rollback::HasPendingBoundary())
 				{
 					Rollback::HandleBoundary(coreIndex);
+					if (g_isMulticoreMode)
+						coreIndex = static_cast<sint32>(GetAssignedCoreIndex());
 				}
 				if (Rollback::IsActive())
 				{
-					if (g_coreRunQueueThreadCount[0].isZero() &&
+					const bool nonMainIdle = (!g_isMulticoreMode || s_activeNonMainCores.load(std::memory_order_acquire) == 0u);
+					if (nonMainIdle &&
+						g_coreRunQueueThreadCount[0].isZero() &&
 						g_coreRunQueueThreadCount[1].isZero() &&
 						g_coreRunQueueThreadCount[2].isZero())
 					{
 						Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+					}
+					else if (!nonMainIdle && g_coreRunQueueThreadCount[1].isZero())
+					{
+						std::this_thread::yield();
 					}
 					Rollback::TickDeterministicEvents();
 				}
@@ -1359,23 +1460,27 @@ namespace coreinit
 			}
 			else
 			{
+				parkIfQuiesceRequested();
 				// wait for semaphore (only in multicore mode)
-				g_coreRunQueueThreadCount[t_assignedCoreIndex].waitUntilNonZero();
+				g_coreRunQueueThreadCount[GetAssignedCoreIndex()].waitUntilNonZeroOrFlag(s_quiesceRequested);
 				if (!sSchedulerActive.load(std::memory_order::relaxed))
-					Fiber::Switch(*t_schedulerFiber); // switch back to original thread to exit
+					Fiber::Switch(*GetSchedulerFiber()); // switch back to original thread to exit
+				parkIfQuiesceRequested();
 			}
 		}
 	}
 
+#if BOOST_OS_WINDOWS
+	__declspec(noinline)
+#else
+	__attribute__((noinline))
+#endif
 	void __OSThreadSwitchToNext()
 	{
 		cemu_assert_debug(__OSHasSchedulerLock());
 
 		OSHostThread* hostThread = (OSHostThread*)Fiber::GetFiberPrivateData();
         cemu_assert_debug(hostThread);
-
-		//if (ppcInterpreterCurrentInstance)
-		//	debug_printf("Core %d store thread %08x (t = %d)\n", hostThread->ppcInstance.sprNew.UPIR, memory_getVirtualOffsetFromPointer(hostThread->thread), t_assignedCoreIndex);
 
 		// store context of current thread
 		__OSStoreThread(OSGetCurrentThread(), &hostThread->ppcInstance);
@@ -1384,14 +1489,15 @@ namespace coreinit
 		if (!sSchedulerActive.load(std::memory_order::relaxed))
 		{
 			__OSUnlockScheduler();
-			Fiber::Switch(*t_schedulerFiber); // switch back to original thread entry for it to exit
+			Fiber::Switch(*GetSchedulerFiber()); // switch back to original thread entry for it to exit
 		}
 		// choose core
 		static uint32 _coreCounter = 0;
 
+		const uint32 curAssignedCore = GetAssignedCoreIndex();
 		sint32 coreIndex;
 		if (g_isMulticoreMode)
-			coreIndex = t_assignedCoreIndex;
+			coreIndex = static_cast<sint32>(curAssignedCore);
 		else
 		{
 			coreIndex = _coreCounter;
@@ -1399,12 +1505,13 @@ namespace coreinit
 		}
 
 		// if main thread then dont forget to do update checks
-		bool isMainThread = g_isMulticoreMode == false || t_assignedCoreIndex == 1;
+		bool isMainThread = g_isMulticoreMode == false || curAssignedCore == 1;
 
 		// find next thread to run
-		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
-		if(isMainThread)
-			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
+		// for main thread (or non-main core during active rollback / quiesce request) return to the idle loop
+		// so s_activeNonMainCores accurately reflects active slices and quiesce barriers stay sub-10us.
+		if (isMainThread || (g_isMulticoreMode && (Rollback::IsActive() || s_quiesceRequested.load(std::memory_order_acquire))))
+			Fiber::Switch(*g_idleLoopFiber[curAssignedCore]);
 		else if (OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex))
 		{
 			cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
@@ -1412,11 +1519,11 @@ namespace coreinit
 		}
 		else
 		{
-			Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
+			Fiber::Switch(*g_idleLoopFiber[curAssignedCore]);
 		}
 
-		cemu_assert_debug(__OSHasSchedulerLock());	
-		cemu_assert_debug(g_isMulticoreMode == false || hostThread->selectedCore == t_assignedCoreIndex);
+		cemu_assert_debug(__OSHasSchedulerLock());
+		cemu_assert_debug(g_isMulticoreMode == false || hostThread->selectedCore == GetAssignedCoreIndex());
 
 		// received next time slice, load self again
 		__OSLoadThread(hostThread->m_thread, &hostThread->ppcInstance, hostThread->selectedCore);
@@ -1484,8 +1591,9 @@ namespace coreinit
 
 	void OSSchedulerCoreEmulationThread(void* _assignedCoreIndex)
 	{
+		const uint32 myCore = static_cast<uint32>(reinterpret_cast<uintptr_t>(_assignedCoreIndex));
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
-		t_assignedCoreIndex = (sint32)(uintptr_t)_assignedCoreIndex;
+		SetAssignedCoreIndex(myCore);
 
 		ConfigureHostFloatingPointEnvironment();
 
@@ -1504,13 +1612,13 @@ namespace coreinit
 		}
 #endif
 
-		t_schedulerFiber = Fiber::PrepareCurrentThread();
+		SetSchedulerFiber(Fiber::PrepareCurrentThread());
 
 		// create scheduler idle fiber and switch to it
-		g_idleLoopFiber[t_assignedCoreIndex] = new Fiber(__OSThreadCoreIdle, nullptr, nullptr);
+		g_idleLoopFiber[myCore] = new Fiber(__OSThreadCoreIdle, nullptr, nullptr);
 		cemu_assert_debug(PPCInterpreter_getCurrentInstance() == nullptr);
 		__OSLockScheduler();
-		Fiber::Switch(*g_idleLoopFiber[t_assignedCoreIndex]);
+		Fiber::Switch(*g_idleLoopFiber[myCore]);
 		// returned from scheduler loop, exit thread
 		cemu_assert_debug(!__OSHasSchedulerLock());
 	}
@@ -1528,13 +1636,24 @@ namespace coreinit
 		std::unique_lock _lock(sSchedulerStateMtx);
 		if (sSchedulerActive.exchange(true))
 			return;
-		if (Rollback::IsEnabled() && numCPUEmulationThreads > 1)
+		if (Rollback::IsEnabled())
 		{
-			cemuLog_log(LogType::Force, "[Rollback] Forcing Singlecore-Recompiler (1 deterministic scheduler thread)");
-			numCPUEmulationThreads = 1;
+			if (Rollback::IsMulticoreRollbackEnabled())
+			{
+				if (numCPUEmulationThreads < 3)
+					numCPUEmulationThreads = 3;
+				cemuLog_log(LogType::Force, "[Rollback] Enabling QuiescentBarrier3Core deterministic multicore (3 scheduler threads)");
+			}
+			else if (numCPUEmulationThreads > 1)
+			{
+				cemuLog_log(LogType::Force, "[Rollback] Forcing Singlecore-Recompiler (1 deterministic scheduler thread)");
+				numCPUEmulationThreads = 1;
+			}
 		}
 		cemu_assert_debug(numCPUEmulationThreads == 1 || numCPUEmulationThreads == 3);
 		g_isMulticoreMode = numCPUEmulationThreads > 1;
+		if (g_isMulticoreMode)
+			SetSingleThreadSchedulerBypass(false);
 		if (numCPUEmulationThreads == 1)
 			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
 		else if (numCPUEmulationThreads == 3)
@@ -1553,6 +1672,8 @@ namespace coreinit
 	{
 		std::unique_lock _lock(sSchedulerStateMtx);
 		sSchedulerActive.store(false);
+		s_quiesceRequested.store(false, std::memory_order_release);
+		s_quiesceCv.notify_all();
 		for (size_t i = 0; i < Espresso::CORE_COUNT; i++)
 			g_coreRunQueueThreadCount[i].increment(); // make sure to wake up cores if they are paused and waiting for runnable threads
 		// wait for threads to stop execution
@@ -2007,5 +2128,48 @@ namespace coreinit
 		}
 		__OSUnlockScheduler();
 		return h;
+	}
+
+	void Rollback_QuiesceAllCores()
+	{
+		if (!g_isMulticoreMode)
+			return;
+		// Disable single-thread scheduler bypass before parking, then re-enable once Core 0 & Core 2 are parked.
+		SetSingleThreadSchedulerBypass(false);
+		constexpr uint32_t kNonMainMask = (1u << 0) | (1u << 2);
+		{
+			std::lock_guard qlk(s_quiesceMtx);
+			s_quiesceRequested.store(true, std::memory_order_release);
+		}
+		g_coreRunQueueThreadCount[0].notifyAll();
+		g_coreRunQueueThreadCount[2].notifyAll();
+		std::unique_lock qlk(s_quiesceMtx);
+		s_quiesceCv.wait(qlk, []() {
+			return ((s_quiesceParkedMask.load(std::memory_order_acquire) & kNonMainMask) == kNonMainMask) ||
+			       !sSchedulerActive.load(std::memory_order_relaxed);
+		});
+	}
+
+	void Rollback_ResumeAllCores()
+	{
+		if (!g_isMulticoreMode)
+			return;
+		SetSingleThreadSchedulerBypass(false);
+		constexpr uint32_t kNonMainMask = (1u << 0) | (1u << 2);
+		{
+			std::lock_guard qlk(s_quiesceMtx);
+			s_quiesceRequested.store(false, std::memory_order_release);
+		}
+		s_quiesceCv.notify_all();
+		std::unique_lock qlk(s_quiesceMtx);
+		s_quiesceCv.wait(qlk, []() {
+			return ((s_quiesceParkedMask.load(std::memory_order_acquire) & kNonMainMask) == 0u) ||
+			       !sSchedulerActive.load(std::memory_order_relaxed);
+		});
+	}
+
+	uint32_t Rollback_GetActiveNonMainCores() noexcept
+	{
+		return s_activeNonMainCores.load(std::memory_order_acquire);
 	}
 }

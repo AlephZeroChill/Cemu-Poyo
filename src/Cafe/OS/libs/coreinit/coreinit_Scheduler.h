@@ -1,13 +1,16 @@
 #pragma once
 
+#include <atomic>
+
 namespace coreinit
 {
-	extern bool g_singleThreadSchedulerBypass;
-	extern thread_local sint32 s_schedulerLockCount;
-	extern thread_local bool t_isSingleCoreSchedThread;
+	extern std::atomic<bool> g_singleThreadSchedulerBypass;
 
 	void SetSingleThreadSchedulerBypass(bool enabled);
 	void SetCurrentThreadIsSingleCoreSched(bool isSched);
+	bool IsCurrentThreadSingleCoreSched();
+	sint32 GetSchedulerLockCount();
+	void AdjustSchedulerLockCount(sint32 delta);
 }
 
 void __OSLockSchedulerSlow(void* obj = nullptr);
@@ -16,9 +19,9 @@ void __OSUnlockSchedulerSlow(void* obj = nullptr);
 
 inline void __OSLockScheduler(void* obj = nullptr)
 {
-	if (coreinit::g_singleThreadSchedulerBypass && coreinit::t_isSingleCoreSchedThread) [[likely]]
+	if (coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) && coreinit::IsCurrentThreadSingleCoreSched()) [[likely]]
 	{
-		coreinit::s_schedulerLockCount++;
+		coreinit::AdjustSchedulerLockCount(+1);
 		return;
 	}
 	__OSLockSchedulerSlow(obj);
@@ -26,14 +29,14 @@ inline void __OSLockScheduler(void* obj = nullptr)
 
 inline bool __OSHasSchedulerLock()
 {
-	return coreinit::s_schedulerLockCount > 0;
+	return coreinit::GetSchedulerLockCount() > 0;
 }
 
 inline bool __OSTryLockScheduler(void* obj = nullptr)
 {
-	if (coreinit::g_singleThreadSchedulerBypass && coreinit::t_isSingleCoreSchedThread) [[likely]]
+	if (coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) && coreinit::IsCurrentThreadSingleCoreSched()) [[likely]]
 	{
-		coreinit::s_schedulerLockCount++;
+		coreinit::AdjustSchedulerLockCount(+1);
 		return true;
 	}
 	return __OSTryLockSchedulerSlow(obj);
@@ -41,9 +44,9 @@ inline bool __OSTryLockScheduler(void* obj = nullptr)
 
 inline void __OSUnlockScheduler(void* obj = nullptr)
 {
-	if (coreinit::g_singleThreadSchedulerBypass && coreinit::t_isSingleCoreSchedThread) [[likely]]
+	if (coreinit::g_singleThreadSchedulerBypass.load(std::memory_order_acquire) && coreinit::IsCurrentThreadSingleCoreSched()) [[likely]]
 	{
-		coreinit::s_schedulerLockCount--;
+		coreinit::AdjustSchedulerLockCount(-1);
 		return;
 	}
 	__OSUnlockSchedulerSlow(obj);

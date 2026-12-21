@@ -60,6 +60,12 @@ namespace Rollback
 	// Advance virtual clock by executed guest cycles after a timeslice on coreIndex.
 	void AdvanceExecutedCycles(uint64_t coreCycles);
 
+	// Deterministic 3-core QuiescentBarrier3Core mode (CEMU_ROLLBACK_MC=1).
+	bool IsMulticoreRollbackEnabled();
+	void AdvanceCoreExecutedCycles(int32_t coreIndex, uint64_t coreCycles);
+	void SyncCoreClockOnWake(int32_t srcCoreIndex, int32_t dstCoreIndex);
+	uint64_t GetCoreVirtualCycles(int32_t coreIndex);
+
 	// Called from __OSThreadCoreIdle on the single scheduler thread when all 3 cores are idle.
 	// Advances virtual clock directly to the next scheduled event (VSync / AX / Alarm).
 	void AdvanceIdleToNextEvent(uint64_t soonestAlarmTimerTick);
@@ -213,6 +219,10 @@ namespace coreinit
 	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
 	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch);
 	uint64_t Rollback_GetSoonestAlarmTick();
+	// Tri-core quiesce barrier for multi-core rollback snapshots and restores.
+	void Rollback_QuiesceAllCores();
+	void Rollback_ResumeAllCores();
+	uint32_t Rollback_GetActiveNonMainCores() noexcept;
 }
 
 namespace GX2

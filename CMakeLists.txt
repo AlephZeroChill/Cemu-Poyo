@@ -308,6 +308,29 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
+
+	add_executable(CemuRollbackMulticoreTest
+		tests/rollback_multicore_tests.cpp
+		src/Cafe/Rollback/RollbackCow.cpp
+	)
+	target_include_directories(CemuRollbackMulticoreTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/tests/rollback_test_stubs
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuRollbackMulticoreTest PRIVATE
+		poyo_runtime
+		poyo_mem
+	)
+	if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:--rtlib=compiler-rt /clang:-print-libgcc-file-name
+			RESULT_VARIABLE _cemu_test_rt_result
+			OUTPUT_VARIABLE _cemu_test_rt_lib
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+		if(_cemu_test_rt_result EQUAL 0 AND EXISTS "${_cemu_test_rt_lib}")
+			target_link_libraries(CemuRollbackMulticoreTest PRIVATE "${_cemu_test_rt_lib}")
+		endif()
+	endif()
+	add_test(NAME CemuRollbackMulticore COMMAND CemuRollbackMulticoreTest)
 endif()
 
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)

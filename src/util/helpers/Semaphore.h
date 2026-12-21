@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 
@@ -110,6 +111,19 @@ public:
 		std::unique_lock lock(m_mutex);
 		while (m_count == 0)
 			m_condition.wait(lock);
+	}
+
+	void waitUntilNonZeroOrFlag(const std::atomic<bool>& flag)
+	{
+		std::unique_lock lock(m_mutex);
+		while (m_count == 0 && !flag.load(std::memory_order_acquire))
+			m_condition.wait(lock);
+	}
+
+	void notifyAll()
+	{
+		std::lock_guard lock(m_mutex);
+		m_condition.notify_all();
 	}
 
 	bool isZero() const
