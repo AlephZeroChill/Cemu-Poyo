@@ -96,6 +96,7 @@ backend::RuntimeSymbols Runtime::MakeRuntimeSymbols() const noexcept {
     symbols.lookup = &PoyoRtLookup;
     symbols.hook = &PoyoRtHook;
     symbols.hookFallback = &PoyoRtHookFallback;
+    symbols.quantum = &PoyoRtQuantum;
     symbols.gqrWrite = &PoyoRtGqrWrite;
     symbols.gatherPipe = pipe_;
     symbols.skipUnchangedCodeStores = true;
@@ -278,6 +279,15 @@ Region* Runtime::BuildIrLocked(uint32_t pc, bool original) noexcept {
 Region* Runtime::CompileNativeLocked(uint32_t pc, bool* exhausted, bool original) noexcept {
     *exhausted = false;
     frontend::RegionOptions opt = CompileOptionsLocked();
+    if (!original && memory_->TestCode(pc, 4)) {
+        // Mid-function resume point (e.g. quantum preemption at a loop back-edge or post-`bl` return
+        // after a host-stack teardown) inside an already-compiled region: cap region size so we do
+        // not re-compile the entire enclosing mega-function (5-10 ms / 40-75 KB) for a one-shot exit.
+        opt.maxInstructions = std::min<uint32_t>(opt.maxInstructions, 128);
+        opt.maxBlocks = std::min<uint32_t>(opt.maxBlocks, 16);
+        opt.followWindow = std::min<uint32_t>(opt.followWindow, 0x1000u);
+        opt.inlineMaxInstructions = 0;
+    }
     const ir::TargetRegs& target = backend_->Target();
     std::string error;
     auto readBusWord = [](void* u, uint32_t addr, uint32_t* out) noexcept -> bool {
@@ -963,6 +973,16 @@ void Runtime::SetTimebase(TimebaseFn timebase, void* user) noexcept {
     timebaseSeq_.store(seq + 2u, std::memory_order_release);
 }
 
+void Runtime::SetQuantumHandler(QuantumFn fn, void* user) noexcept {
+    std::lock_guard<std::mutex> lock(callbackMu_);
+    const uint32_t seq = quantumSeq_.load(std::memory_order_relaxed);
+    quantumSeq_.store(seq + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    quantumFn_.store(fn, std::memory_order_relaxed);
+    quantumUser_.store(user, std::memory_order_relaxed);
+    quantumSeq_.store(seq + 2u, std::memory_order_release);
+}
+
 uint64_t Runtime::ReadTimebase() const noexcept {
     TimebaseFn fn = nullptr;
     void* user = nullptr;
@@ -1458,6 +1478,8 @@ void Runtime::RegisterHostUnwind() noexcept {
     add(stubs_.hookCallBegin, stubs_.hookCallEnd, infoShadow32);
     if (stubs_.leafFallbackCallEnd > stubs_.leafFallbackCallBegin)
         add(stubs_.leafFallbackCallBegin, stubs_.leafFallbackCallEnd, infoShadow32);
+    if (stubs_.quantumCallEnd > stubs_.quantumCallBegin)
+        add(stubs_.quantumCallBegin, stubs_.quantumCallEnd, infoShadow32);
     if (infoHelper != 0 && stubs_.storeCallEnd > stubs_.storeCallBegin)
         add(stubs_.storeCallBegin, stubs_.storeCallEnd, infoHelper);
     if (infoHelper != 0 && stubs_.gqrCallEnd > stubs_.gqrCallBegin)

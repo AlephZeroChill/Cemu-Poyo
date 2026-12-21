@@ -237,3 +237,65 @@ TEST(RuntimeCacheMt_EngineDestroyedWhilePrecompiling) {
         m.reset();
     }
 }
+
+TEST(Runtime_AtomicLwarxStwcxMultithread) {
+    ForBothModes([](Mode mode) {
+        auto m = Machine::Create(mode);
+        constexpr uint32_t kFn = 0x80040000u;
+        constexpr uint32_t kCounterAddr = 0x80420000u;
+        constexpr uint32_t kThreads = 3;
+        constexpr uint32_t kItersPerThread = 20000;
+
+        // void atomic_inc(r3 = counterAddr, r4 = iters):
+        //   mtctr r4
+        // outer:
+        // retry:
+        //   lwarx  r5, 0, r3
+        //   addi   r5, r5, 1
+        //   stwcx. r5, 0, r3
+        //   bne-   retry
+        //   bdnz   outer
+        //   blr
+        Asm a(kFn);
+        const int outer = a.Label(), retry = a.Label();
+        a.mtctr(r4);
+        a.Bind(outer);
+        a.Bind(retry);
+        a.Word(poyo_test::ppc::XForm(Opcode::Lwarx, r5, 0, r3));
+        a.addi(r5, r5, 1);
+        a.Word(poyo_test::ppc::XForm(Opcode::Stwcx, r5, 0, r3, /*rc=*/true));
+        a.bne(retry);
+        a.bdnz(outer);
+        a.blr();
+        a.Finish();
+        m->Load(a);
+
+        const uint32_t zero = 0;
+        m->engine->Write(kCounterAddr, &zero, 4);
+
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (uint32_t t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                State s = NewState();
+                s.gpr[1] = 0x80E00000u - t * 0x10000u;
+                s.gpr[3] = kCounterAddr;
+                s.gpr[4] = kItersPerThread;
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                const RunResult r = m->engine->Call(s, kFn);
+                if (r.kind != ExitKind::Returned) failures.fetch_add(1);
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < kThreads) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& th : threads) th.join();
+
+        CHECK_EQ(failures.load(), 0);
+        CHECK_EQ(m->Read32(kCounterAddr), kThreads * kItersPerThread);
+        CHECK_EQ(m->mem().DirtyMap()[(kCounterAddr & poyo::layout::kWindowMask) >> poyo::layout::kDirtyShift], 1u);
+    });
+}

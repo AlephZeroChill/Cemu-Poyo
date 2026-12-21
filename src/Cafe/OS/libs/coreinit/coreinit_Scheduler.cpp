@@ -4,6 +4,51 @@
 namespace coreinit
 {
 	bool g_singleThreadSchedulerBypass = false;
+
+#if BOOST_OS_WINDOWS
+	namespace
+	{
+		DWORD GetSchedulerLockCountTlsSlot() noexcept
+		{
+			static const DWORD s_slot = ::TlsAlloc();
+			return s_slot;
+		}
+
+		DWORD GetSingleCoreSchedTlsSlot() noexcept
+		{
+			static const DWORD s_slot = ::TlsAlloc();
+			return s_slot;
+		}
+	}
+
+	TLS_WORKAROUND_NOINLINE bool IsCurrentThreadSingleCoreSched() noexcept
+	{
+		return ::TlsGetValue(GetSingleCoreSchedTlsSlot()) != nullptr;
+	}
+
+	TLS_WORKAROUND_NOINLINE sint32 GetSchedulerLockCount() noexcept
+	{
+		return static_cast<sint32>(reinterpret_cast<intptr_t>(::TlsGetValue(GetSchedulerLockCountTlsSlot())));
+	}
+
+	TLS_WORKAROUND_NOINLINE void AdjustSchedulerLockCount(sint32 delta) noexcept
+	{
+		const DWORD slot = GetSchedulerLockCountTlsSlot();
+		const sint32 next = static_cast<sint32>(reinterpret_cast<intptr_t>(::TlsGetValue(slot))) + delta;
+		::TlsSetValue(slot, reinterpret_cast<void*>(static_cast<intptr_t>(next)));
+	}
+
+	void SetSingleThreadSchedulerBypass(bool enabled)
+	{
+		cemu_assert_debug(GetSchedulerLockCount() == 0);
+		g_singleThreadSchedulerBypass = enabled;
+	}
+
+	TLS_WORKAROUND_NOINLINE void SetCurrentThreadIsSingleCoreSched(bool isSched)
+	{
+		::TlsSetValue(GetSingleCoreSchedTlsSlot(), reinterpret_cast<void*>(static_cast<uintptr_t>(isSched ? 1u : 0u)));
+	}
+#else
 	thread_local sint32 s_schedulerLockCount = 0;
 	thread_local bool t_isSingleCoreSchedThread = false;
 
@@ -17,6 +62,7 @@ namespace coreinit
 	{
 		t_isSingleCoreSchedThread = isSched;
 	}
+#endif
 }
 
 #if BOOST_OS_WINDOWS
@@ -34,8 +80,8 @@ void __OSLockSchedulerSlow(void* obj)
 #else
 	pthread_mutex_lock(&s_ptmSchedulerLock);
 #endif
-	coreinit::s_schedulerLockCount++;
-	cemu_assert_debug(coreinit::s_schedulerLockCount <= 1); // >= 2 should not happen. Scheduler lock does not allow recursion
+	coreinit::AdjustSchedulerLockCount(1);
+	cemu_assert_debug(coreinit::GetSchedulerLockCount() <= 1); // >= 2 should not happen. Scheduler lock does not allow recursion
 }
 
 bool __OSTryLockSchedulerSlow(void* obj)
@@ -48,7 +94,7 @@ bool __OSTryLockSchedulerSlow(void* obj)
 #endif
 	if (r)
 	{
-		coreinit::s_schedulerLockCount++;
+		coreinit::AdjustSchedulerLockCount(1);
 		return true;
 	}
 	return false;
@@ -56,8 +102,8 @@ bool __OSTryLockSchedulerSlow(void* obj)
 
 void __OSUnlockSchedulerSlow(void* obj)
 {
-	coreinit::s_schedulerLockCount--;
-	cemu_assert_debug(coreinit::s_schedulerLockCount >= 0);
+	coreinit::AdjustSchedulerLockCount(-1);
+	cemu_assert_debug(coreinit::GetSchedulerLockCount() >= 0);
 #if BOOST_OS_WINDOWS
 	LeaveCriticalSection(&s_csSchedulerLock);
 #else

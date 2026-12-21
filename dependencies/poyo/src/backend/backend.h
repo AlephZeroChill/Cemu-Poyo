@@ -23,6 +23,8 @@ struct RuntimeSymbols {
     uint32_t (*hook)(State* s, uint32_t pc) noexcept = nullptr;    // PoyoRtHook (0 = guest return, else an offset)
     // PoyoRtHookFallback: cold fallback for a direct leaf-hook trampoline whose callback returned non-Return.
     uint32_t (*hookFallback)(State* s, uint32_t pc, uint32_t hookResult) noexcept = nullptr;
+    // PoyoRtQuantum: in-place quantum-expiry callback (0 = exit with ExitReason::Quantum, else target code offset).
+    uint32_t (*quantum)(State* s, uint32_t pc) noexcept = nullptr;
     // PoyoRtGqrWrite: a compiled StoreReg of GQRn wrote a value the GQR table says the runtime must hear about
     // (jit_abi.h "GQR table"). Null: the stubs skip the call (backend tests without a runtime).
     void (*gqrWrite)(State* s, uint32_t n) noexcept = nullptr;
@@ -50,6 +52,7 @@ struct StubOffsets {
     uint32_t compileCallBegin = 0, compileCallEnd = 0;
     uint32_t hookCallBegin = 0, hookCallEnd = 0;
     uint32_t leafFallbackCallBegin = 0, leafFallbackCallEnd = 0;
+    uint32_t quantumCallBegin = 0, quantumCallEnd = 0;
     uint32_t storeCallBegin = 0, storeCallEnd = 0;
     uint32_t gqrCallBegin = 0, gqrCallEnd = 0;
     uint32_t helperFrameBytes = 0;

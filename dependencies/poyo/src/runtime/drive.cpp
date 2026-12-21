@@ -81,11 +81,6 @@ RunResult Result(ExitKind kind) noexcept {
     return r;
 }
 
-// Tracks the innermost live Entry on the current host thread so nested same-State Enter() calls can verify that
-// s.scratch[kSlotRuntime] points to a live outer activation on this thread without ever dereferencing a stale or
-// copied pointer (including across fiber switches or AbandonState).
-thread_local Entry* t_activeEntry = nullptr;
-
 }  // namespace
 
 RunResult Runtime::Call(State& state, uint32_t pc) noexcept { return Enter(state, pc, true); }
@@ -98,9 +93,7 @@ void Runtime::AbandonState(const State& state) noexcept {
         for (Entry* cur = activations_; cur;) {
             Entry* const next = cur->nextActive;
             if (cur->state == &state) {
-                if (t_activeEntry == cur) t_activeEntry = nullptr;
                 for (Entry* n = cur->nested.load(std::memory_order_acquire); n; n = n->prevNested) {
-                    if (t_activeEntry == n) t_activeEntry = nullptr;
                     if (n->releaseIr) {
                         n->releaseIr(n->releaseIrCtx);
                         n->releaseIr = nullptr;
@@ -135,7 +128,6 @@ void Runtime::RebuildActivations(const State* const* states, size_t count) noexc
     std::lock_guard<SpinLock> lock(activeMu_);
     activations_ = nullptr;
     uint32_t activeCount = 0;
-    t_activeEntry = nullptr;
     for (size_t i = 0; i < count; ++i) {
         const State* st = states[i];
         if (!st) continue;
@@ -176,21 +168,37 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     s.scratch[abi::kSlotStackLimit] = e.stackLimit;
     s.scratch[abi::kSlotFlags] = 0;
     PipeBegin(e);
-    Entry* const prevThreadEntry = t_activeEntry;
     Entry* const outer = reinterpret_cast<Entry*>(saved[abi::kSlotRuntime]);
-    const bool isNested = (outer != nullptr && outer == prevThreadEntry && outer->rt == this && outer->state == &s);
-    if (isNested) {
-        Entry* const root = outer->root;
-        e.root = root;
-        e.prevNested = root->nested.load(std::memory_order_relaxed);
-        root->nested.store(&e, std::memory_order_release);
-    } else {
-        e.root = &e;
+    bool isNested = false;
+    {
         std::lock_guard<SpinLock> lock(activeMu_);
-        RegisterActivationLocked(e);
-        active_.store(active_.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+        if (outer != nullptr) {
+            for (Entry* cur = activations_; cur; cur = cur->nextActive) {
+                if (cur->state != &s) continue;
+                if (cur == outer) {
+                    isNested = true;
+                } else {
+                    for (Entry* n = cur->nested.load(std::memory_order_acquire); n; n = n->prevNested) {
+                        if (n == outer) {
+                            isNested = true;
+                            break;
+                        }
+                    }
+                }
+                if (isNested) {
+                    e.root = cur;
+                    e.prevNested = cur->nested.load(std::memory_order_relaxed);
+                    cur->nested.store(&e, std::memory_order_release);
+                    break;
+                }
+            }
+        }
+        if (!isNested) {
+            e.root = &e;
+            RegisterActivationLocked(e);
+            active_.store(active_.load(std::memory_order_relaxed) + 1u, std::memory_order_release);
+        }
     }
-    t_activeEntry = &e;
     if (call) s.lr = abi::kSentinelPc;
 
     RunResult result;
@@ -206,7 +214,6 @@ RunResult Runtime::Enter(State& s, uint32_t pc, bool call) noexcept {
     }
     PipeDrain(e);  // the embedder looks after Run / Call returns (engine.h ordering rule)
 
-    t_activeEntry = prevThreadEntry;
     bool lastActive = false;
     if (isNested) {
         e.root->nested.store(e.prevNested, std::memory_order_release);
@@ -669,6 +676,55 @@ uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint
     return FinishHookLocked(lock, e, s, pc & ~3u, static_cast<HookResult>(hookResult), /*syncGqr=*/false);
 }
 
+uint32_t Runtime::QuantumFromCode(Entry& e, State& s, uint32_t pc) noexcept {
+    pc &= ~3u;
+    s.pc = pc;
+    QuantumFn fn = nullptr;
+    void* user = nullptr;
+    for (;;) {
+        const uint32_t seq1 = quantumSeq_.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        fn = quantumFn_.load(std::memory_order_relaxed);
+        user = quantumUser_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (quantumSeq_.load(std::memory_order_relaxed) == seq1) break;
+    }
+    if (!fn) return 0;
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    LeaveCodeFast(e);
+    if (pipe_ && reinterpret_cast<uint8_t*>(s.scratch[abi::kSlotPipeCursor]) != e.pipe) PipeDrain(e);
+    const uint32_t savedFpscr = s.fpscr;
+    const bool resume = fn(s, user);
+    if (s.fpscr != savedFpscr) [[unlikely]] isa::ApplyFpscr(s.fpscr);
+    if (!resume) {
+        auto lock = LockForeground();
+        WaitWorldLocked(lock);
+        GqrSyncLocked(s);
+        EnterCodeLocked(e);
+        return 0;
+    }
+    if (!StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
+        const uint32_t to = s.pc & ~3u;
+        if (guest::IsFetchable(to) && TryEnterCodeFast(e, s)) {
+            const uint32_t toCanon = guest::Canonical(to);
+            const uint32_t offset = ObserveOffset(memory_->DispatchEntry(toCanon));
+            if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
+                HookEntry tmp{nullptr, nullptr, false};
+                const HookSnapshot* curSnap = hookSnap_.load(std::memory_order_acquire);
+                if (!curSnap || !curSnap->Find(toCanon, &tmp)) {
+                    s.pc = to;
+                    return offset;
+                }
+            }
+            LeaveCodeFast(e);
+        }
+    }
+    auto lock = LockForeground();
+    WaitWorldLocked(lock);
+    return FinishHookLocked(lock, e, s, pc, HookResult::ContinueAt, /*syncGqr=*/true);
+}
+
 uint32_t Runtime::FinishHookLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc,
                                    HookResult result, bool syncGqr) noexcept {
     uint32_t offset = 0;  // a guest return
@@ -872,6 +928,11 @@ uint32_t PoyoRtHook(poyo::State* s, uint32_t pc) noexcept {
 uint32_t PoyoRtHookFallback(poyo::State* s, uint32_t pc, uint32_t hookResult) noexcept {
     auto* e = reinterpret_cast<poyo::rt::Entry*>(s->scratch[poyo::abi::kSlotRuntime]);
     return e->rt->LeafHookFallbackFromCode(*e, *s, pc, hookResult);
+}
+
+uint32_t PoyoRtQuantum(poyo::State* s, uint32_t pc) noexcept {
+    auto* e = reinterpret_cast<poyo::rt::Entry*>(s->scratch[poyo::abi::kSlotRuntime]);
+    return e->rt->QuantumFromCode(*e, *s, pc);
 }
 
 }  // extern "C"

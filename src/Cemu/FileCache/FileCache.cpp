@@ -87,6 +87,8 @@ private:
 #define FILECACHE_FILETABLE_NAME2			0xFEFEFEFEFEFEFEFEULL
 #define FILECACHE_FILETABLE_FREE_NAME		0ULL
 
+constexpr uint32 kFileCacheMaxEntrySize = 256u * 1024u * 1024u;
+
 FileCache* FileCache::Create(const fs::path& path, uint32 extraVersion)
 {
 	FileStream* fs = FileStream::createFile2(path);
@@ -169,6 +171,14 @@ FileCache* FileCache::_OpenExisting(const fs::path& path, bool compareExtraVersi
 		delete fs;
 		return nullptr;
 	}
+	uint64 streamSize = fs->GetSize();
+	if (headerDataOffset > streamSize || headerFileTableOffset > streamSize - headerDataOffset ||
+		headerFileTableSize > streamSize - (headerDataOffset + headerFileTableOffset))
+	{
+		cemuLog_log(LogType::Force, "\"{}\" is corrupted (file table out of bounds)", _pathToUtf8(path));
+		delete fs;
+		return nullptr;
+	}
 	uint32 fileTableEntryCount = 0;
 	bool invalidFileTableSize = false;
 	// V2 and V3
@@ -216,6 +226,27 @@ FileCache* FileCache::_OpenExisting(const fs::path& path, bool compareExtraVersi
 		delete fileCache;
 		return nullptr;
 	}
+	uint32 droppedCorruptEntries = 0;
+	for (uint32 i = 0; i < fileTableEntryCount; i++)
+	{
+		auto& e = fileCache->fileTableEntries[i];
+		if (e.name1 == FILECACHE_FILETABLE_FREE_NAME && e.name2 == FILECACHE_FILETABLE_FREE_NAME)
+			continue;
+		if (e.name1 == FILECACHE_FILETABLE_NAME1 && e.name2 == FILECACHE_FILETABLE_NAME2)
+			continue;
+		if (e.fileSize > kFileCacheMaxEntrySize ||
+			e.fileOffset > streamSize - fileCache->dataOffset ||
+			e.fileSize > streamSize - (fileCache->dataOffset + e.fileOffset))
+		{
+			e.name1 = FILECACHE_FILETABLE_FREE_NAME;
+			e.name2 = FILECACHE_FILETABLE_FREE_NAME;
+			e.fileOffset = 0;
+			e.fileSize = 0;
+			droppedCorruptEntries++;
+		}
+	}
+	if (droppedCorruptEntries > 0)
+		cemuLog_log(LogType::Force, "\"{}\": ignored {} corrupted out-of-bounds file table entries", _pathToUtf8(path), droppedCorruptEntries);
 	return fileCache;
 }
 
@@ -312,6 +343,11 @@ bool _uncompressFileData(const uint8* rawData, size_t rawSize, std::vector<uint8
 	fileSize |= ((uint32)rawData[1] << 16);
 	fileSize |= ((uint32)rawData[2] << 8);
 	fileSize |= ((uint32)rawData[3] << 0);
+	if (fileSize > kFileCacheMaxEntrySize)
+	{
+		dataOut.clear();
+		return false;
+	}
 	// allocate buffer
 	Bytef* compressedInput = (Bytef*)rawData + 4;
 	uLongf compressedLen = (uLongf)(rawSize - 4);
@@ -513,10 +549,24 @@ void FileCache::AddFileAsync(const FileName& name, const uint8* fileData, sint32
 
 bool FileCache::_getFileDataInternal(const FileTableEntry* entry, std::vector<uint8>& dataOut)
 {
+	const uint64 streamSize = fileStream->GetSize();
+	if (entry->fileSize > kFileCacheMaxEntrySize ||
+		this->dataOffset > streamSize ||
+		entry->fileOffset > streamSize - this->dataOffset ||
+		entry->fileSize > streamSize - (this->dataOffset + entry->fileOffset))
+	{
+		dataOut.clear();
+		return false;
+	}
+
 	std::vector<uint8> rawData(entry->fileSize);
 
 	fileStream->SetPosition(this->dataOffset + entry->fileOffset);
-	fileStream->readData(rawData.data(), entry->fileSize);
+	if (fileStream->readData(rawData.data(), entry->fileSize) != entry->fileSize)
+	{
+		dataOut.clear();
+		return false;
+	}
 
 	if ((entry->flags&FileTableEntry::FLAG_COMPRESSED) == 0)
 	{
