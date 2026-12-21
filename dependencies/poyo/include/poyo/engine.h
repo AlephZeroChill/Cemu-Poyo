@@ -81,6 +81,12 @@ using TimebaseFn = uint64_t (*)(void* user) noexcept;
 // guest code; must not call Run / Call, switch fibers, or throw.
 using DmaWriteHandler = void (*)(void* user, uint32_t address, uint32_t size) noexcept;
 
+// Optional in-place quantum-expiry callback (EngineOptions::enableQuantum). Called at a C++ boundary when
+// State::remainingCycles <= 0 with State::pc = next guest pc, leaving the host return stack intact. May switch guest
+// fibers (e.g. reschedule and refill State::remainingCycles). Return true to resume compiled execution at State::pc
+// without tearing down the host call stack; return false to exit Run / Call with ExitKind::Quantum as usual.
+using QuantumFn = bool (*)(State& state, void* user) noexcept;
+
 struct EngineOptions {
 #if defined(__aarch64__) || defined(_M_ARM64)
     uint64_t codeBytes = 128ull << 20;  // 128 MiB: every offset fits AArch64's +-128 MiB B/BL reach
@@ -193,6 +199,8 @@ public:
     virtual void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept = 0;
     // Time base source for mftb (deterministic clock of the embedder); null = 0.
     virtual void SetTimebase(TimebaseFn timebase, void* user) noexcept = 0;
+    // Optional in-place quantum-expiry handler (QuantumFn). Null: exit Run / Call with ExitKind::Quantum.
+    virtual void SetQuantumHandler(QuantumFn fn, void* user) noexcept = 0;
     // Asks running guest code to stop at its next dispatch (thread-safe).
     virtual void RequestStop() noexcept = 0;
     // Drops all compiled code. Callable anywhere: between runs (the memory is reused at once), or from a hook, a store

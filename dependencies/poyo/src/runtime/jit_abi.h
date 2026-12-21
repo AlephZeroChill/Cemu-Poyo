@@ -200,6 +200,8 @@ uint32_t PoyoRtLookup(poyo::State* s, uint32_t pc) noexcept;
 uint32_t PoyoRtHook(poyo::State* s, uint32_t pc) noexcept;
 // Cold fallback for a direct leaf-hook trampoline whose callback returned a non-Return HookResult.
 uint32_t PoyoRtHookFallback(poyo::State* s, uint32_t pc, uint32_t hookResult) noexcept;
+// In-place quantum-expiry handler (0: exit Run / Call with ExitKind::Quantum; otherwise target code offset).
+uint32_t PoyoRtQuantum(poyo::State* s, uint32_t pc) noexcept;
 // State::gqr[n] was just written with a value the GQR table flags (see "GQR table"). Returns to the caller.
 void PoyoRtGqrWrite(poyo::State* s, uint32_t n) noexcept;
 }

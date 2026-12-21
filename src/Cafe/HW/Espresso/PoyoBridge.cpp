@@ -23,6 +23,11 @@
 #include <thread>
 #include <vector>
 
+namespace coreinit
+{
+	void __OSThreadSwitchToNext();
+}
+
 namespace PoyoBridge
 {
 	namespace
@@ -163,6 +168,27 @@ namespace PoyoBridge
 		uint64_t CemuTimebase(void*) noexcept
 		{
 			return PPCInterpreter_GetMFTB();
+		}
+
+		bool CemuQuantumYieldInPlace(poyo::State& state, void*) noexcept
+		{
+			PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+			if (!hCPU || !hCPU->poyoAllowQuantumYield)
+				return false;
+			SyncPoyoToHcpu(state, hCPU);
+			if (hCPU->instructionPointer == 0)
+				return false;
+			// Match __OSFiberThreadEntry's exact quantum-expiry reschedule while keeping Poyo's host return stack intact.
+			hCPU->reservedMemAddr = 0;
+			hCPU->reservedMemValue = 0;
+			__OSLockScheduler();
+			coreinit::__OSThreadSwitchToNext();
+			__OSUnlockScheduler();
+			hCPU = PPCInterpreter_getCurrentInstance();
+			if (!hCPU || hCPU->remainingCycles <= 0 || hCPU->instructionPointer == 0)
+				return false;
+			SyncHcpuToPoyo(hCPU, state);
+			return true;
 		}
 
 		FORCE_INLINE void InvokeHle(PPCInterpreter_t* hCPU, int32_t hleFuncId) noexcept
@@ -783,8 +809,22 @@ namespace PoyoBridge
 			{
 				SyncHcpuToPoyo(hCPU, state);
 			}
-			if (hCPU->instructionPointer == 0 || hCPU->remainingCycles <= 0)
+			if (hCPU->instructionPointer == 0)
 				return poyo::HookResult::Exit;
+			if (hCPU->remainingCycles <= 0)
+			{
+				if (!hCPU->poyoAllowQuantumYield)
+					return poyo::HookResult::Exit;
+				hCPU->reservedMemAddr = 0;
+				hCPU->reservedMemValue = 0;
+				__OSLockScheduler();
+				coreinit::__OSThreadSwitchToNext();
+				__OSUnlockScheduler();
+				hCPU = PPCInterpreter_getCurrentInstance();
+				if (!hCPU || hCPU->remainingCycles <= 0 || hCPU->instructionPointer == 0)
+					return poyo::HookResult::Exit;
+				SyncHcpuToPoyo(hCPU, state);
+			}
 			if (hCPU->instructionPointer == hCPU->spr.LR)
 				return poyo::HookResult::Return;
 			state.pc = hCPU->instructionPointer;
@@ -880,6 +920,7 @@ namespace PoyoBridge
 			return;
 		}
 		g_engine->SetTimebase(&CemuTimebase, nullptr);
+		g_engine->SetQuantumHandler(&CemuQuantumYieldInPlace, nullptr);
 
 		// Replay any HLE trampolines & generic guest hooks registered before Engine::Create.
 		std::lock_guard lock(g_trampolineMtx);
@@ -1211,11 +1252,27 @@ namespace PoyoBridge
 		if (!s) [[unlikely]]
 			s = &fallbackState;
 
+		struct QuantumYieldGuard
+		{
+			PPCInterpreter_t* cpu;
+			bool prev;
+			QuantumYieldGuard(PPCInterpreter_t* c, bool enable) : cpu(c), prev(c->poyoAllowQuantumYield)
+			{
+				cpu->poyoAllowQuantumYield = enable;
+			}
+			~QuantumYieldGuard()
+			{
+				if (cpu)
+					cpu->poyoAllowQuantumYield = prev;
+			}
+		} qGuard(hCPU, threadState != nullptr);
+
 		while (hCPU->remainingCycles > 0 && hCPU->instructionPointer != 0)
 		{
 			SyncHcpuToPoyo(hCPU, *s);
 			const poyo::RunResult res = g_engine->Run(*s, hCPU->instructionPointer);
 			SyncPoyoToHcpu(*s, hCPU);
+			qGuard.cpu = hCPU;
 
 			switch (res.kind)
 			{

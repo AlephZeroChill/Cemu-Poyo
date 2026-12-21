@@ -179,6 +179,7 @@ public:
     void Write(uint32_t address, const void* data, uint32_t size) noexcept override;
     void WriteDeferred(uint32_t address, const void* data, uint32_t size) noexcept override;
     void SetTimebase(TimebaseFn timebase, void* user) noexcept override;
+    void SetQuantumHandler(QuantumFn fn, void* user) noexcept override;
     void RequestStop() noexcept override;
     void Flush() noexcept override;
     void Precompile(const uint32_t* pcs, size_t count, bool highPriority = false) noexcept override;
@@ -195,6 +196,7 @@ public:
     uint32_t LookupFromCode(Entry& e, State& s, uint32_t pc) noexcept;  // PoyoRtLookup
     uint32_t HookFromCode(Entry& e, State& s, uint32_t pc) noexcept;    // PoyoRtHook
     uint32_t LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint32_t hookResult) noexcept;  // PoyoRtHookFallback
+    uint32_t QuantumFromCode(Entry& e, State& s, uint32_t pc) noexcept;  // PoyoRtQuantum
     void GqrWrite(State& s, uint32_t n) noexcept;  // PoyoRtGqrWrite (gqr.cpp)
     GqrStats GqrStatsSnapshot() const noexcept;
 
@@ -426,6 +428,9 @@ private:
     std::atomic<uint32_t> dmaWriteSeq_{0};
     std::atomic<DmaWriteHandler> dmaWriteFn_{nullptr};
     std::atomic<void*> dmaWriteUser_{nullptr};
+    std::atomic<uint32_t> quantumSeq_{0};
+    std::atomic<QuantumFn> quantumFn_{nullptr};
+    std::atomic<void*> quantumUser_{nullptr};
     uint32_t pipe_ = 0;  // EngineOptions::gatherPipeAddress (0: no pipe), validated by Init
 
     static uint64_t MonoNowNs() noexcept {

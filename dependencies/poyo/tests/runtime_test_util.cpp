@@ -153,6 +153,8 @@ const char* KindName(poyo::ExitKind k) {
         case poyo::ExitKind::Invalid: return "Invalid";
         case poyo::ExitKind::HookExit: return "HookExit";
         case poyo::ExitKind::Stopped: return "Stopped";
+        case poyo::ExitKind::Quantum: return "Quantum";
+        case poyo::ExitKind::Hle: return "Hle";
     }
     return "?";
 }
@@ -165,6 +167,8 @@ poyo::ExitKind KindOf(poyo::ir::ExitReason r) {
         case poyo::ir::ExitReason::Trap: return poyo::ExitKind::Trap;
         case poyo::ir::ExitReason::Invalid: return poyo::ExitKind::Invalid;
         case poyo::ir::ExitReason::Breakpoint: return poyo::ExitKind::Stopped;
+        case poyo::ir::ExitReason::Quantum: return poyo::ExitKind::Quantum;
+        case poyo::ir::ExitReason::Hle: return poyo::ExitKind::Hle;
     }
     return poyo::ExitKind::Stopped;
 }

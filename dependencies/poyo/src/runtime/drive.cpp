@@ -676,6 +676,55 @@ uint32_t Runtime::LeafHookFallbackFromCode(Entry& e, State& s, uint32_t pc, uint
     return FinishHookLocked(lock, e, s, pc & ~3u, static_cast<HookResult>(hookResult), /*syncGqr=*/false);
 }
 
+uint32_t Runtime::QuantumFromCode(Entry& e, State& s, uint32_t pc) noexcept {
+    pc &= ~3u;
+    s.pc = pc;
+    QuantumFn fn = nullptr;
+    void* user = nullptr;
+    for (;;) {
+        const uint32_t seq1 = quantumSeq_.load(std::memory_order_acquire);
+        if (seq1 & 1u) continue;
+        fn = quantumFn_.load(std::memory_order_relaxed);
+        user = quantumUser_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (quantumSeq_.load(std::memory_order_relaxed) == seq1) break;
+    }
+    if (!fn) return 0;
+    e.topSp = static_cast<uintptr_t>(s.scratch[abi::kSlotFrameSp]);
+    e.resetSp = static_cast<uintptr_t>(s.scratch[abi::kSlotResetSp]);
+    LeaveCodeFast(e);
+    if (pipe_ && reinterpret_cast<uint8_t*>(s.scratch[abi::kSlotPipeCursor]) != e.pipe) PipeDrain(e);
+    const uint32_t savedFpscr = s.fpscr;
+    const bool resume = fn(s, user);
+    if (s.fpscr != savedFpscr) [[unlikely]] isa::ApplyFpscr(s.fpscr);
+    if (!resume) {
+        auto lock = LockForeground();
+        WaitWorldLocked(lock);
+        GqrSyncLocked(s);
+        EnterCodeLocked(e);
+        return 0;
+    }
+    if (!StopRequested(e) && !reclaiming_.load(std::memory_order_relaxed)) {
+        const uint32_t to = s.pc & ~3u;
+        if (guest::IsFetchable(to) && TryEnterCodeFast(e, s)) {
+            const uint32_t toCanon = guest::Canonical(to);
+            const uint32_t offset = ObserveOffset(memory_->DispatchEntry(toCanon));
+            if (offset != 0 && offset != stubs_.hookStub && offset != stubs_.sentinelStub) {
+                HookEntry tmp{nullptr, nullptr, false};
+                const HookSnapshot* curSnap = hookSnap_.load(std::memory_order_acquire);
+                if (!curSnap || !curSnap->Find(toCanon, &tmp)) {
+                    s.pc = to;
+                    return offset;
+                }
+            }
+            LeaveCodeFast(e);
+        }
+    }
+    auto lock = LockForeground();
+    WaitWorldLocked(lock);
+    return FinishHookLocked(lock, e, s, pc, HookResult::ContinueAt, /*syncGqr=*/true);
+}
+
 uint32_t Runtime::FinishHookLocked(std::unique_lock<std::mutex>& lock, Entry& e, State& s, uint32_t pc,
                                    HookResult result, bool syncGqr) noexcept {
     uint32_t offset = 0;  // a guest return
@@ -879,6 +928,11 @@ uint32_t PoyoRtHook(poyo::State* s, uint32_t pc) noexcept {
 uint32_t PoyoRtHookFallback(poyo::State* s, uint32_t pc, uint32_t hookResult) noexcept {
     auto* e = reinterpret_cast<poyo::rt::Entry*>(s->scratch[poyo::abi::kSlotRuntime]);
     return e->rt->LeafHookFallbackFromCode(*e, *s, pc, hookResult);
+}
+
+uint32_t PoyoRtQuantum(poyo::State* s, uint32_t pc) noexcept {
+    auto* e = reinterpret_cast<poyo::rt::Entry*>(s->scratch[poyo::abi::kSlotRuntime]);
+    return e->rt->QuantumFromCode(*e, *s, pc);
 }
 
 }  // extern "C"
