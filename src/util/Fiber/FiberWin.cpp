@@ -6,7 +6,26 @@
 #include <cstring>
 #include <mutex>
 
-thread_local Fiber* sCurrentFiber{};
+namespace
+{
+	// clang-cl does not implement MSVC /GT fiber-safe TLS; use explicit Win32 TLS slots behind
+	// noinline helpers so the active fiber pointer is always fetched from the current OS thread.
+	DWORD GetCurrentFiberTlsSlot() noexcept
+	{
+		static const DWORD s_slot = ::TlsAlloc();
+		return s_slot;
+	}
+
+	__declspec(noinline) Fiber* ReadActiveFiber() noexcept
+	{
+		return static_cast<Fiber*>(::TlsGetValue(GetCurrentFiberTlsSlot()));
+	}
+
+	__declspec(noinline) void WriteActiveFiber(Fiber* fiber) noexcept
+	{
+		::TlsSetValue(GetCurrentFiberTlsSlot(), fiber);
+	}
+}
 
 #if defined(_M_X64) || defined(__x86_64__)
 
@@ -189,16 +208,16 @@ Fiber::~Fiber()
 
 Fiber* Fiber::PrepareCurrentThread(void* privateData)
 {
-	cemu_assert_debug(sCurrentFiber == nullptr); // thread already prepared
+	cemu_assert_debug(ReadActiveFiber() == nullptr); // thread already prepared
 	Fiber* currentFiber = new Fiber(privateData);
-	sCurrentFiber = currentFiber;
+	WriteActiveFiber(currentFiber);
 	return currentFiber;
 }
 
 void Fiber::Switch(Fiber& targetFiber)
 {
-	Fiber* leavingFiber = sCurrentFiber;
-	sCurrentFiber = &targetFiber;
+	Fiber* leavingFiber = ReadActiveFiber();
+	WriteActiveFiber(&targetFiber);
 	std::atomic_thread_fence(std::memory_order_seq_cst);
 	GetWinFiberThunks().swapFn(
 		static_cast<WinFiberCtx*>(leavingFiber->m_implData),
@@ -208,12 +227,12 @@ void Fiber::Switch(Fiber& targetFiber)
 
 void* Fiber::GetFiberPrivateData()
 {
-	return sCurrentFiber->m_privateData;
+	return ReadActiveFiber()->m_privateData;
 }
 
 bool Fiber::CaptureState(FiberSnapshot& out) const
 {
-	if (!m_implData || !m_stackPtr || this == sCurrentFiber)
+	if (!m_implData || !m_stackPtr || this == ReadActiveFiber())
 		return false;
 	const auto* ctx = static_cast<const WinFiberCtx*>(m_implData);
 	out.contextBytes.resize(sizeof(WinFiberCtx));
@@ -234,7 +253,7 @@ bool Fiber::CaptureState(FiberSnapshot& out) const
 
 bool Fiber::RestoreState(const FiberSnapshot& in)
 {
-	if (!m_implData || !m_stackPtr || this == sCurrentFiber)
+	if (!m_implData || !m_stackPtr || this == ReadActiveFiber())
 		return false;
 	if (in.contextBytes.size() != sizeof(WinFiberCtx))
 		return false;
@@ -270,21 +289,21 @@ Fiber::~Fiber()
 
 Fiber* Fiber::PrepareCurrentThread(void* privateData)
 {
-	cemu_assert_debug(sCurrentFiber == nullptr); // thread already prepared
+	cemu_assert_debug(ReadActiveFiber() == nullptr); // thread already prepared
 	Fiber* currentFiber = new Fiber(privateData);
-	sCurrentFiber = currentFiber;
+	WriteActiveFiber(currentFiber);
 	return currentFiber;
 }
 
 void Fiber::Switch(Fiber& targetFiber)
 {
-	sCurrentFiber = &targetFiber;
+	WriteActiveFiber(&targetFiber);
 	SwitchToFiber((HANDLE)targetFiber.m_implData);
 }
 
 void* Fiber::GetFiberPrivateData()
 {
-	return sCurrentFiber->m_privateData;
+	return ReadActiveFiber()->m_privateData;
 }
 
 bool Fiber::CaptureState(FiberSnapshot&) const
