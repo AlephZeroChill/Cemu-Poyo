@@ -34,6 +34,30 @@ namespace Rollback
 	// True while re-simulating rolled-back frames (enables GPU-skip and audio output mute).
 	bool IsResimulating();
 
+	// Generic whole-catalogue resim-skip toggle (CEMU_ROLLBACK_RESIM_SKIP=0|1, default 1).
+	// When enabled during IsResimulating(), suppresses heavy GX2 draw/present submission to
+	// Vulkan/OpenGL and AX host audio output while preserving deterministic GX2 timestamps
+	// and AX frame callbacks across all Wii U titles.
+	bool IsResimSkipEnabled();
+	bool ShouldSkipRenderOnResim();
+	bool ShouldSkipAudioOnResim();
+
+	struct ResimSkipCounters
+	{
+		uint64_t gx2CmdSkips = 0;
+		uint64_t gx2SubmitSkips = 0;
+		uint64_t gx2SwapSkips = 0;
+		uint64_t gx2DrawDoneFastReturns = 0;
+		uint64_t audioSubmitSkips = 0;
+	};
+	void RecordResimGx2CmdSkip() noexcept;
+	void RecordResimGx2SubmitSkip() noexcept;
+	void RecordResimGx2SwapSkip() noexcept;
+	void RecordResimGx2DrawDoneFastReturn() noexcept;
+	void RecordResimAudioSkip() noexcept;
+	ResimSkipCounters GetResimSkipCounters() noexcept;
+	void ResetResimSkipCounters() noexcept;
+
 	// Opt-in via CEMU_ROLLBACK_SKIP_DSP=1: skip AX audio/DSP frame ticks during silent resimulation.
 	// Cuts ~0.8-1.0 ms/frame on software-DSP games (e.g. Smash 4 Core 2), at the cost of diverging
 	// guest audio RAM/timebase between peers (incompatible with full-RAM GekkoNet desync hashing).
@@ -159,6 +183,7 @@ namespace TCL
 	void Rollback_CaptureState(std::vector<uint8_t>& out);
 	void Rollback_RestoreState(const std::vector<uint8_t>& in);
 	void Rollback_AdvanceRetireMarkerFake(void* timestampOutBe64);
+	void Rollback_SyncRetireMarkerToSubmitted(uint64_t submittedTs);
 	void Rollback_WaitGpuIdle(bool abortPendingDraws = false);
 	bool Rollback_ShouldAbortDraws();
 	void Rollback_WaitGpuMarker(uint64_t targetHostSeq);

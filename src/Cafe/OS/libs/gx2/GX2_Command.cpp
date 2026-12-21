@@ -236,11 +236,12 @@ namespace GX2
 
 	void GX2Command_SubmitCommandBuffer(uint32be* buffer, uint32 sizeInU32s, MEMPTR<uint32be>* completionGPUReadPointer, bool triggerMarkerInterrupt)
 	{
-		if (Rollback::IsResimulating())
+		if (Rollback::ShouldSkipRenderOnResim())
 		{
 			if (completionGPUReadPointer)
 				*completionGPUReadPointer = buffer + sizeInU32s;
 			TCL::Rollback_AdvanceRetireMarkerFake(&s_commandState->lastSubmissionTime);
+			Rollback::RecordResimGx2SubmitSkip();
 			return;
 		}
 		uint32be cmd[10];
@@ -286,7 +287,7 @@ namespace GX2
 		if ((writeDistance&7) != 0)
 		{
 			uint32 distanceToPad = 0x8 - (writeDistance & 0x7);
-			if (Rollback::IsResimulating() && !coreCBState.isDisplayList)
+			if (Rollback::ShouldSkipRenderOnResim() && !coreCBState.isDisplayList)
 			{
 				coreCBState.currentWritePtr += distanceToPad;
 				return;

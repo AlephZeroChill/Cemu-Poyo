@@ -95,6 +95,11 @@ namespace TCL
 				uint64 currentTimestamp = retireTimestamp.load();
 				if (currentTimestamp >= waitTs)
 					return 0;
+				if (Rollback::ShouldSkipRenderOnResim())
+				{
+					Rollback_SyncRetireMarkerToSubmitted(waitTs);
+					return 0;
+				}
 				if (Rollback::IsActive())
 				{
 					std::this_thread::sleep_for(std::chrono::microseconds(25));
@@ -287,6 +292,19 @@ namespace TCL
 		{
 			uint64be* outPtr = static_cast<uint64be*>(timestampOutBe64);
 			*outPtr = s_currentRetireMarker;
+		}
+	}
+
+	void Rollback_SyncRetireMarkerToSubmitted(uint64_t submittedTs)
+	{
+		if (submittedTs > s_currentRetireMarker)
+			s_currentRetireMarker = submittedTs;
+		if (s_tclStatePPC.IsAllocated())
+		{
+			stdx::atomic_ref<uint64be> retireTimestamp(s_tclStatePPC->gpuRetireMarker);
+			uint64 current = retireTimestamp.load();
+			if (s_currentRetireMarker > current)
+				retireTimestamp.store(s_currentRetireMarker);
 		}
 	}
 

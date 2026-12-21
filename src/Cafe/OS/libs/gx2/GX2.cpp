@@ -83,12 +83,20 @@ void gx2Export_GX2SwapScanBuffers(PPCInterpreter_t* hCPU)
 		}
 	}
 
-	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));
-	gx2WriteGather_submitU32AsBE(0); // reserved
+	const bool skipSwapPm4 = Rollback::ShouldSkipRenderOnResim() && GX2::GX2TrySkipCmdWrite(5 + 2, 4);
+	if (skipSwapPm4)
+	{
+		Rollback::RecordResimGx2SwapSkip();
+	}
+	else
+	{
+		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_REQUEST_SWAP_BUFFERS, 1));
+		gx2WriteGather_submitU32AsBE(0); // reserved
 
-	// swap frames
-	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_TRIGGER_SCANBUFFER_SWAP, 1));
-	gx2WriteGather_submitU32AsBE(0); // reserved
+		// swap frames
+		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_TRIGGER_SCANBUFFER_SWAP, 1));
+		gx2WriteGather_submitU32AsBE(0); // reserved
+	}
 
 	const bool rollbackBoundary = Rollback::IsEnabled() && (GX2::sGX2MainCoreIndex == coreIndex);
 	if (rollbackBoundary)

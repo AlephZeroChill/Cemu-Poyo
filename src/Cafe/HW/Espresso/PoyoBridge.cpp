@@ -176,7 +176,7 @@ namespace PoyoBridge
 		poyo::HookResult ResimSkipGuestHook(poyo::State& state, void* user) noexcept
 		{
 			auto* slot = reinterpret_cast<ResimSkipSlot*>(user);
-			if (!Rollback::IsResimulating())
+			if (!Rollback::ShouldSkipRenderOnResim())
 			{
 				slot->normalHits++;
 				return poyo::HookResult::RunOriginal;
@@ -544,7 +544,7 @@ namespace PoyoBridge
 			const uint32_t skipWritten = static_cast<uint32_t>((packed >> 24) & 0xFFu);
 			const bool skipZeroR3 = ((packed >> 32) & 1u) != 0;
 
-			if (skipWritten != 0 && Rollback::IsResimulating())
+			if (skipWritten != 0 && Rollback::ShouldSkipRenderOnResim())
 			{
 				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
 				auto& cb = GX2::s_perCoreCBState[coreIndex];
@@ -557,6 +557,7 @@ namespace PoyoBridge
 							GX2::GX2Command_Flush(skipReserve, true);
 						cb.currentWritePtr += skipWritten;
 					}
+					Rollback::RecordResimGx2CmdSkip();
 					if (skipZeroR3)
 						state.gpr[3] = 0;
 					return poyo::HookResult::Return;
@@ -602,7 +603,7 @@ namespace PoyoBridge
 		// Direct zero-copy leaf fast path for gx2.GX2Invalidate during rollback resimulation.
 		poyo::HookResult HleGX2InvalidateLeafThunk(poyo::State& state, void* user) noexcept
 		{
-			if (Rollback::IsResimulating())
+			if (Rollback::ShouldSkipRenderOnResim())
 			{
 				const uint32_t coreIndex = state.spr[poyo::spr::kUpir];
 				auto& cb = GX2::s_perCoreCBState[coreIndex];
@@ -621,6 +622,7 @@ namespace PoyoBridge
 							cb.currentWritePtr += 5u;
 						}
 					}
+					Rollback::RecordResimGx2CmdSkip();
 					return poyo::HookResult::Return;
 				}
 			}

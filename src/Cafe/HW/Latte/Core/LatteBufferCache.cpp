@@ -1856,7 +1856,7 @@ void LatteBufferCache_notifyDCFlush(MPTR address, uint32 size)
 	if (endAddr > 0xFFFFFFFFULL)
 		endAddr = 0xFFFFFFFFULL;
 	const uint32 lastPage = static_cast<uint32>(endAddr / CACHE_PAGE_SIZE);
-	if (Rollback::IsResimulating())
+	if (Rollback::ShouldSkipRenderOnResim())
 	{
 		// GPU thread is idle throughout rollback resimulation; avoid atomic spinlock traffic.
 		s_DCFlushQueue->SetRange(firstPage, lastPage);

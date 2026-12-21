@@ -96,18 +96,22 @@ namespace GX2
 	// stay bit-exact between normal and resimulated frames.
 	inline bool GX2TrySkipCmdWrite(uint32 reserveU32s, uint32 writtenU32s)
 	{
-		if (!Rollback::IsResimulating()) [[likely]]
+		if (!Rollback::ShouldSkipRenderOnResim()) [[likely]]
 			return false;
 		uint32 coreIndex = PPCInterpreter_getCurrentCoreIndex();
 		auto& cb = s_perCoreCBState[coreIndex];
 		if (cb.isDisplayList) [[unlikely]]
 			return false;
 		if (cb.currentWritePtr == nullptr) [[unlikely]]
+		{
+			Rollback::RecordResimGx2CmdSkip();
 			return true;
+		}
 		uint32 writeDistance = static_cast<uint32>(cb.currentWritePtr - cb.bufferPtr);
 		if (writeDistance + reserveU32s > cb.bufferSizeInU32s) [[unlikely]]
 			GX2Command_Flush(reserveU32s, true);
 		cb.currentWritePtr += writtenU32s;
+		Rollback::RecordResimGx2CmdSkip();
 		return true;
 	}
 

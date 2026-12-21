@@ -185,7 +185,9 @@ namespace snd_core
 		tempAudioBlockCounter++;
 		if (tempAudioBlockCounter == AX_FRAMES_PER_GROUP)
 		{
-			if(g_tvAudio && !LaunchSettings::MuteAudioEnabled())
+			if (Rollback::ShouldSkipAudioOnResim())
+				Rollback::RecordResimAudioSkip();
+			else if (g_tvAudio && !LaunchSettings::MuteAudioEnabled())
 				g_tvAudio->FeedBlock(tempTVChannelData);
 
 			tempAudioBlockCounter = 0;
@@ -220,8 +222,11 @@ namespace snd_core
 
 	void AXOut_SubmitTVFrame(sint32 frameIndex)
 	{
-		if (Rollback::IsResimulating())
+		if (Rollback::ShouldSkipAudioOnResim())
+		{
+			Rollback::RecordResimAudioSkip();
 			return;
+		}
 		sint32 numSamples = AIGetSamplesPerChannel(AX_DEV_TV);
 		if (__AXMode[AX_DEV_TV] == AX_MODE_6CH)
 		{
@@ -323,7 +328,9 @@ namespace snd_core
 		tempDRCAudioBlockCounter++;
 		if (tempDRCAudioBlockCounter == AX_FRAMES_PER_GROUP)
 		{
-			if (g_padAudio && !LaunchSettings::MuteAudioEnabled())
+			if (Rollback::ShouldSkipAudioOnResim())
+				Rollback::RecordResimAudioSkip();
+			else if (g_padAudio && !LaunchSettings::MuteAudioEnabled())
 				g_padAudio->FeedBlock(tempDRCChannelData);
 
 			tempDRCAudioBlockCounter = 0;
@@ -332,8 +339,11 @@ namespace snd_core
 
 	void AXOut_SubmitDRCFrame(sint32 frameIndex)
 	{
-		if (Rollback::IsResimulating())
+		if (Rollback::ShouldSkipAudioOnResim())
+		{
+			Rollback::RecordResimAudioSkip();
 			return;
+		}
 		sint32 numSamples = AIGetSamplesPerChannel(AX_DEV_DRC);
 		if (__AXMode[AX_DEV_DRC] == AX_MODE_6CH)
 		{
@@ -543,7 +553,7 @@ namespace snd_core
 			return;
 		if (numQueuedFramesSndGeneric == snd_core::getNumProcessedFrames())
 		{
-			if (!Rollback::IsResimulating())
+			if (!Rollback::ShouldSkipAudioOnResim())
 				AXOut_updateDevicePlayState(true);
 			snd_core::AXIst_QueueFrame();
 			numQueuedFramesSndGeneric++;

@@ -699,6 +699,81 @@ namespace Rollback
 		return g_resimulating.load(std::memory_order_relaxed);
 	}
 
+	namespace
+	{
+		std::atomic<uint64_t> g_resimGx2CmdSkips{0};
+		std::atomic<uint64_t> g_resimGx2SubmitSkips{0};
+		std::atomic<uint64_t> g_resimGx2SwapSkips{0};
+		std::atomic<uint64_t> g_resimGx2DrawDoneFastReturns{0};
+		std::atomic<uint64_t> g_resimAudioSubmitSkips{0};
+	}
+
+	bool IsResimSkipEnabled()
+	{
+		static const bool s_enabled = []() {
+			const char* v = std::getenv("CEMU_ROLLBACK_RESIM_SKIP");
+			if (!v || !v[0])
+				return true;
+			return v[0] != '0' && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0;
+		}();
+		return s_enabled;
+	}
+
+	bool ShouldSkipRenderOnResim()
+	{
+		return g_resimulating.load(std::memory_order_relaxed) && IsResimSkipEnabled();
+	}
+
+	bool ShouldSkipAudioOnResim()
+	{
+		return g_resimulating.load(std::memory_order_relaxed) && IsResimSkipEnabled();
+	}
+
+	void RecordResimGx2CmdSkip() noexcept
+	{
+		g_resimGx2CmdSkips.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void RecordResimGx2SubmitSkip() noexcept
+	{
+		g_resimGx2SubmitSkips.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void RecordResimGx2SwapSkip() noexcept
+	{
+		g_resimGx2SwapSkips.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void RecordResimGx2DrawDoneFastReturn() noexcept
+	{
+		g_resimGx2DrawDoneFastReturns.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void RecordResimAudioSkip() noexcept
+	{
+		g_resimAudioSubmitSkips.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	ResimSkipCounters GetResimSkipCounters() noexcept
+	{
+		ResimSkipCounters out{};
+		out.gx2CmdSkips = g_resimGx2CmdSkips.load(std::memory_order_relaxed);
+		out.gx2SubmitSkips = g_resimGx2SubmitSkips.load(std::memory_order_relaxed);
+		out.gx2SwapSkips = g_resimGx2SwapSkips.load(std::memory_order_relaxed);
+		out.gx2DrawDoneFastReturns = g_resimGx2DrawDoneFastReturns.load(std::memory_order_relaxed);
+		out.audioSubmitSkips = g_resimAudioSubmitSkips.load(std::memory_order_relaxed);
+		return out;
+	}
+
+	void ResetResimSkipCounters() noexcept
+	{
+		g_resimGx2CmdSkips.store(0, std::memory_order_relaxed);
+		g_resimGx2SubmitSkips.store(0, std::memory_order_relaxed);
+		g_resimGx2SwapSkips.store(0, std::memory_order_relaxed);
+		g_resimGx2DrawDoneFastReturns.store(0, std::memory_order_relaxed);
+		g_resimAudioSubmitSkips.store(0, std::memory_order_relaxed);
+	}
+
 	bool IsSkipDspOnResimEnabled()
 	{
 		static const int s_envOverride = []() -> int {

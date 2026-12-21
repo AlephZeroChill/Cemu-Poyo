@@ -21,6 +21,8 @@ namespace GX2
 
 	void GX2SetGPUFence(uint32be* fencePtr, uint32 mask, uint32 compareOp, uint32 compareValue)
 	{
+		if (GX2TrySkipCmdWrite(7, 7))
+			return;
 		GX2ReserveCmdSpace(7);
 		uint8 compareOpTable[] = { 0x7,0x1,0x3,0x2,0x6,0x4,0x5,0x0 };
 		gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_WAIT_REG_MEM, 6));
@@ -310,6 +312,16 @@ namespace GX2
 
 	bool GX2DrawDone()
 	{
+		if (Rollback::ShouldSkipRenderOnResim())
+		{
+			// Flush any pending command buffer (advances deterministic fake retire marker without
+			// submitting to Vulkan/OpenGL) and sync retired timestamp to last submitted immediately.
+			GX2Command_Flush(0x100, true);
+			const uint64 ts = GX2GetLastSubmittedTimeStamp();
+			TCL::Rollback_SyncRetireMarkerToSubmitted(ts);
+			Rollback::RecordResimGx2DrawDoneFastReturn();
+			return true;
+		}
 		// optional force full sync (texture readback and occlusion queries)
 		bool forceFullSync = false;
 		if (g_renderer && g_renderer->GetType() == RendererAPI::Vulkan)
