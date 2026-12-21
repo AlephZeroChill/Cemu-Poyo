@@ -683,9 +683,14 @@ namespace Rollback
 
 			// Ensure async GPU execution is fully idle before rewinding guest RAM.
 			// Abort remaining unexecuted draws/present of the abandoned frame so LatteThread drains immediately.
+			// If a GPU->guest-RAM write occurred before or during the drain (e.g. occlusion query / readback),
+			// it may have mutated an already-hot page after the latest snapshot without triggering a CoW fault,
+			// so force a full hot-page restore instead of the liveClean fast path.
+			const bool gpuWroteBeforeDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			const uint64_t tgpu0 = NowNs();
 			TCL::Rollback_WaitGpuIdle(true);
 			const double preRestoreGpuMs = static_cast<double>(NowNs() - tgpu0) / 1e6;
+			const bool gpuWroteDuringDrain = TCL::Rollback_ConsumeFrameHasGpuGuestWrite();
 			g_prevRenderedHostMarker = 0;
 
 			const uint64_t t0 = NowNs();
@@ -694,7 +699,8 @@ namespace Rollback
 			double hleMs = 0.0;
 
 			// Restore guest RAM first (coreinit::Rollback_RestoreThreads walks guest g_coreRunQueue linked lists!).
-			if (!g_cow.Restore(snap.cowSnapId, liveCleanHint, &cowProf))
+			const bool effectiveLiveClean = liveCleanHint && !gpuWroteBeforeDrain && !gpuWroteDuringDrain;
+			if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf))
 				return false;
 
 			const uint64_t th0 = NowNs();
