@@ -218,6 +218,7 @@ namespace Rollback
 		bool g_gameplayLocalMatch = false;
 		std::deque<FrameSnapshot> g_history;
 		std::vector<FrameSnapshot> g_freeSnapshots;
+		std::vector<FrameSnapshot> g_deferredRecycle;
 
 		FrameSnapshot TakeSnapshotSlot()
 		{
@@ -238,8 +239,18 @@ namespace Rollback
 			g_freeSnapshots.push_back(std::move(s));
 		}
 
+		void DrainDeferredRecycle()
+		{
+			while (!g_deferredRecycle.empty())
+			{
+				RecycleSnapshotSlot(std::move(g_deferredRecycle.back()));
+				g_deferredRecycle.pop_back();
+			}
+		}
+
 		void ClearHistory()
 		{
+			DrainDeferredRecycle();
 			while (!g_history.empty())
 			{
 				RecycleSnapshotSlot(std::move(g_history.back()));
@@ -249,6 +260,7 @@ namespace Rollback
 
 		void TrimHistory()
 		{
+			DrainDeferredRecycle();
 			bool dropped = false;
 			while (g_history.size() > kMaxHistoryFrames)
 			{
@@ -577,9 +589,9 @@ namespace Rollback
 			snap.fsaSnap = iosu::fsa::Rollback_CaptureState();
 		}
 
-		void RestoreHleBlobs(const FrameSnapshot& snap)
+		void RestoreHleBlobsHostState(const FrameSnapshot& snap)
 		{
-			coreinit::Rollback_RestoreThreads(snap.threadsSnap);
+			coreinit::Rollback_RestoreThreadsHostState(snap.threadsSnap);
 			coreinit::Rollback_RestoreAlarms(snap.alarmsBlob);
 			GX2::Rollback_RestoreState(snap.gx2Blob);
 			TCL::Rollback_RestoreState(snap.tclBlob);
@@ -591,6 +603,12 @@ namespace Rollback
 			LatteTiming_RestoreRollbackState(snap.latteTimingBlob);
 			H264::Rollback_RestoreState(snap.h264Snap);
 			iosu::fsa::Rollback_RestoreState(snap.fsaSnap);
+		}
+
+		void RestoreHleBlobs(const FrameSnapshot& snap)
+		{
+			RestoreHleBlobsHostState(snap);
+			coreinit::Rollback_RebuildCoreRunQueueCounts();
 		}
 
 		bool OverlapHleEnabled()
@@ -621,17 +639,25 @@ namespace Rollback
 			if (captureMemoryDelta)
 			{
 				const bool isResim = g_resimulating.load(std::memory_order_relaxed);
+				// Compute incremental full-RAM XOR hash only when a consumer needs it (determinism verify /
+				// fuzz verify / non-plugin generic netplay). StressLoop and gameplay-checksum plugins skip it.
+				const bool needRamHash =
+					g_test.phase == TestPhase::RunA ||
+					g_test.phase == TestPhase::RunBVerify ||
+					g_test.phase == TestPhase::RunCDiverge ||
+					(g_test.phase == TestPhase::FuzzLoop && g_fuzz.verify) ||
+					(g_net.IsConnected() && !OnlinePlugin::IsGameplayRollbackEnabled());
 				if (OverlapHleEnabled())
 				{
 					snap.cowSnapId = g_cow.Snapshot(&cowProf, [&]() {
 						const uint64_t th0 = NowNs();
 						CaptureHleBlobs(snap);
 						hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-					}, isResim);
+					}, isResim, needRamHash);
 				}
 				else
 				{
-					snap.cowSnapId = g_cow.Snapshot(&cowProf, {}, isResim);
+					snap.cowSnapId = g_cow.Snapshot(&cowProf, {}, isResim, needRamHash);
 					const uint64_t th0 = NowNs();
 					CaptureHleBlobs(snap);
 					hleMs = static_cast<double>(NowNs() - th0) / 1e6;
@@ -698,27 +724,41 @@ namespace Rollback
 			CowRestoreProfile cowProf{};
 			double hleMs = 0.0;
 
-			// Restore guest RAM first (coreinit::Rollback_RestoreThreads walks guest g_coreRunQueue linked lists!).
+			// Overlap pure-host HLE restore (fibers, Poyo state, alarms, GX2, TCL, audio, input, H264, FSA)
+			// on part 0 concurrently with helper threads rewinding guest RAM! Then rebuild guest-RAM-dependent
+			// g_coreRunQueueThreadCount[0..2] (~0.5us) once guest RAM is restored.
 			const bool effectiveLiveClean = liveCleanHint && !gpuWroteBeforeDrain && !gpuWroteDuringDrain;
-			if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf))
-				return false;
+			auto restoreHostAlongside = [&]() {
+				const uint64_t th0 = NowNs();
+				g_simFrame = snap.simFrame;
+				coreIndexOut = snap.coreIndex;
+				g_virtualCycles.store(snap.virtualCycles, std::memory_order_relaxed);
+				g_nextVsyncCycle = snap.nextVsyncCycle;
+				g_nextAxCycle = snap.nextAxCycle;
+				ppcMainThreadDECCycleStart = snap.decStart;
+				ppcMainThreadDECCycleValue = snap.decValue;
+				ppcCyclesSince2000TimerClock = snap.cyclesSince2000Timer;
+				RestoreHleBlobsHostState(snap);
+				hleMs = static_cast<double>(NowNs() - th0) / 1e6;
+			};
+			if (OverlapHleEnabled())
+			{
+				if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf, restoreHostAlongside))
+					return false;
+				coreinit::Rollback_RebuildCoreRunQueueCounts();
+			}
+			else
+			{
+				if (!g_cow.Restore(snap.cowSnapId, effectiveLiveClean, &cowProf))
+					return false;
+				restoreHostAlongside();
+				coreinit::Rollback_RebuildCoreRunQueueCounts();
+			}
 
-			const uint64_t th0 = NowNs();
-			g_simFrame = snap.simFrame;
-			coreIndexOut = snap.coreIndex;
-			g_virtualCycles.store(snap.virtualCycles, std::memory_order_relaxed);
-			g_nextVsyncCycle = snap.nextVsyncCycle;
-			g_nextAxCycle = snap.nextAxCycle;
-			ppcMainThreadDECCycleStart = snap.decStart;
-			ppcMainThreadDECCycleValue = snap.decValue;
-			ppcCyclesSince2000TimerClock = snap.cyclesSince2000Timer;
-			RestoreHleBlobs(snap);
-			hleMs = static_cast<double>(NowNs() - th0) / 1e6;
-
-			// Recycle snapshots after targetIdx (keep targetIdx so it can be restored again).
+			// Defer snapshot slot teardown off the restore critical path (drained on next TrimHistory).
 			while (g_history.size() > targetIdx + 1)
 			{
-				RecycleSnapshotSlot(std::move(g_history.back()));
+				g_deferredRecycle.push_back(std::move(g_history.back()));
 				g_history.pop_back();
 			}
 
