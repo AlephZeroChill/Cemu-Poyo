@@ -91,12 +91,16 @@ void FileStream::SetPosition(uint64 pos)
 uint64 FileStream::GetSize()
 {
 	cemu_assert(m_isValid);
+	if (m_fileStream.fail() && !m_fileStream.bad())
+		m_fileStream.clear();
 	auto currentPos = m_fileStream.tellg();
 	m_fileStream.seekg(0, std::ios::end);
 	auto fileSize = m_fileStream.tellg();
-	m_fileStream.seekg(currentPos, std::ios::beg);
-	uint64 fs = (uint64)fileSize;
-	return fs;
+	if (currentPos != std::streampos(-1))
+		m_fileStream.seekg(currentPos, std::ios::beg);
+	if (fileSize < 0)
+		return 0;
+	return (uint64)fileSize;
 }
 
 bool FileStream::SetEndOfFile()
