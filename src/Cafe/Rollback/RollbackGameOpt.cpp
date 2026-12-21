@@ -185,7 +185,7 @@ namespace RollbackGameOpt
 	// Smash 4 low-latency main loop. Stock main loop iteration:
 	//   wait(render done) + endRender(swap req) -> prepare(S[j-1]) -> signal render -> update j (pad read + sim)
 	// so a simulated state is drawn one iteration later and swapped two iterations later.
-	// Patched (gated to active matches via BattleUiManager::update):
+	// Patched (gated to active matches via BattleApp::update):
 	//   prepare(S[j-1]) -> signal render -> wait(render done) + endRender + submit -> GX2WaitForVsync -> update j
 	// i.e. each state is drawn and swapped right after it is simulated, and the frame is paced right before the pad read.
 	// Enabled by default when earlySwap is active; override via CEMU_SMASH_LOOPTOP=0 (off), 1 (loop-top), 2 (reorder only).
@@ -212,13 +212,14 @@ namespace RollbackGameOpt
 		constexpr uint32_t kSubmitFrame = 0x03302840u;   // hands the ended frame to NU::CommandManager; always called right after kWaitEndRender
 		constexpr uint32_t kSignalRender = 0x03302e88u;
 		constexpr uint32_t kSceneMgrInstance = 0x03302104u;
-		constexpr uint32_t kMeleeSceneUpdateSlot = 0x100b1d74u; // BattleUiManager vtable slot -> BattleUiManager::update (runs only while a match is live, not during its loading screen)
-		constexpr uint32_t kMeleeSceneUpdate = 0x028fa184u;
+		// BattleApp::update (runs on every live match simulation frame, never during loading/menus, and never skipped
+		// by Level-1/Level-2 resim hooks like 0x02ff53fc which bypass BattleUiManager::update).
+		constexpr uint32_t kBattleAppUpdate = 0x02ff4df8u;
 		auto blTo = [](uint32_t from, uint32_t to) { return 0x48000001u | ((to - from) & 0x03fffffcu); };
 		auto bTo = [](uint32_t from, uint32_t to) { return 0x48000000u | ((to - from) & 0x03fffffcu); };
 		if (memory_readU32(kSignalSite) != blTo(kSignalSite, kSignalRender) || memory_readU32(kWaitEndRender) != 0x7c0802a6u || memory_readU32(kWaitEndRender + 4) != 0x90010004u ||
 			memory_readU32(kSubmitFrame) != 0x3c601042u || memory_readU32(kSubmitFrame + 4) != 0x80633dccu ||
-			memory_readU32(kMeleeSceneUpdateSlot) != kMeleeSceneUpdate)
+			memory_readU32(kBattleAppUpdate) != 0x9421ffc8u || memory_readU32(kBattleAppUpdate + 4) != 0xbea1000cu)
 		{
 			cemuLog_log(LogType::Force, "[Smash4LoopTop] signature mismatch; not applied");
 			return;
@@ -256,12 +257,20 @@ namespace RollbackGameOpt
 		const uint16_t doneLo = (uint16_t)(done & 0xffff);
 		const uint16_t tokenLo = (uint16_t)(token & 0xffff);
 		const uint16_t meleeLo = (uint16_t)(inMelee & 0xffff);
-		// caveMelee: wraps the MeleeScene per-frame update (vtable slot) to note that a match is running
+		// caveMelee: new entry of BattleApp::update. Marks inMelee = 1 when the match is actively running
+		// (BattleApp+4 != 0 && BattleApp+5 == 0, matching BattleUiManager::update's active-match gate).
 		const uint32_t caveMelee = pc;
+		emit(0x89630004u);                   // lbz   r11, 4(r3)
+		emit(0x2c0b0000u);                   // cmpwi r11, 0
+		emit(0x4182001cu);                   // beq   displaced (+7 instructions)
+		emit(0x89630005u);                   // lbz   r11, 5(r3)
+		emit(0x2c0b0000u);                   // cmpwi r11, 0
+		emit(0x40820010u);                   // bne   displaced (+4 instructions)
 		emit(0x3d600000u | ha);              // lis   r11, inMelee@ha
 		emit(0x39800001u);                   // li    r12, 1
 		emit(0x918b0000u | meleeLo);         // stw   r12, inMelee@l(r11)
-		emitJump(kMeleeSceneUpdate);
+		emit(0x9421ffc8u);                   // displaced: stwu r1, -56(r1)
+		emitJump(kBattleAppUpdate + 4);
 		// caveEntry: new entry of waitEndRender. If the main loop already did it (and the submit) for the outstanding render, skip it
 		const uint32_t caveEntry = pc;
 		emit(0x3d600000u | ha);              // lis   r11, done@ha
@@ -318,7 +327,12 @@ namespace RollbackGameOpt
 		emit(0x7c0803a6u);                   // mtlr  r0
 		emit(0x38210010u);                   // addi  r1, r1, 16
 		emit(0x4e800020u);                   // blr
-		if ((int64_t)caveSignal - (int64_t)kSignalSite < -0x2000000 || (int64_t)caveEntry - (int64_t)kWaitEndRender < -0x2000000 || (int64_t)caveSubmitEntry - (int64_t)kSubmitFrame < -0x2000000)
+		auto inBranchRange = [](uint32_t from, uint32_t to) {
+			const int64_t diff = (int64_t)to - (int64_t)from;
+			return diff >= -0x2000000 && diff < 0x2000000;
+		};
+		if (!inBranchRange(kSignalSite, caveSignal) || !inBranchRange(kWaitEndRender, caveEntry) ||
+			!inBranchRange(kSubmitFrame, caveSubmitEntry) || !inBranchRange(kBattleAppUpdate, caveMelee))
 		{
 			cemuLog_log(LogType::Force, "[Smash4LoopTop] code cave out of branch range; not applied");
 			return;
@@ -326,7 +340,7 @@ namespace RollbackGameOpt
 		memory_writeU32(kWaitEndRender, bTo(kWaitEndRender, caveEntry));
 		memory_writeU32(kSubmitFrame, bTo(kSubmitFrame, caveSubmitEntry));
 		memory_writeU32(kSignalSite, blTo(kSignalSite, caveSignal));
-		memory_writeU32(kMeleeSceneUpdateSlot, caveMelee);
+		memory_writeU32(kBattleAppUpdate, bTo(kBattleAppUpdate, caveMelee));
 		if (pacedHere)
 			GX2::SetLoopTopPacing(token);
 		cemuLog_log(LogType::Force, "[Smash4LoopTop] applied (cave=0x{:08x}, state=0x{:08x}, mode={})", caveMem.GetMPTR(), base, pacedHere ? "loop-top pacing" : "reorder only");
