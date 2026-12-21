@@ -1051,6 +1051,8 @@ bool VulkanRenderer::IsPadWindowActive()
 
 void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView)
 {
+	if (m_screenshot_include_overlay)
+		return;
 	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
 		return;
 
@@ -1318,6 +1320,108 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 
 	if (formatValid)
 		SaveScreenshot(rgb_data, width, height, !padView);
+}
+
+void VulkanRenderer::HandleOverlayScreenshotRequest(bool padView)
+{
+	if (!m_screenshot_requested || !m_screenshot_include_overlay || padView)
+		return;
+	if (!m_mainSwapchainInfo)
+		return;
+
+	const VkImage rtImage = GetRenderTargetImage(true);
+	const VkExtent2D extent = GetRenderTargetExtent(true);
+	const int width = static_cast<int>(extent.width);
+	const int height = static_cast<int>(extent.height);
+	if (rtImage == VK_NULL_HANDLE || width <= 0 || height <= 0)
+		return;
+
+	const VkFormat fmt = m_mainSwapchainInfo->m_surfaceFormat.format;
+	const bool isBgra = (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_B8G8R8A8_SRGB);
+	const bool isRgba = (fmt == VK_FORMAT_R8G8B8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_SRGB);
+	if (!isBgra && !isRgba)
+	{
+		cemuLog_log(LogType::Force, "Overlay screenshot unsupported swapchain format {}", static_cast<int>(fmt));
+		return;
+	}
+
+	const uint32 size = static_cast<uint32>(4 * width * height);
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory bufferMemory = VK_NULL_HANDLE;
+	void* bufferPtr = nullptr;
+	memoryManager->CreateBuffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+		buffer, bufferMemory);
+	vkMapMemory(m_logicalDevice, bufferMemory, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+
+	const VkImageLayout origLayout = m_mainDecoupledPresent
+		? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+		: VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+	VkImageSubresourceRange range{};
+	range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	range.baseMipLevel = 0;
+	range.levelCount = 1;
+	range.baseArrayLayer = 0;
+	range.layerCount = 1;
+
+	if (origLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+	{
+		barrier_image<IMAGE_WRITE | TRANSFER_WRITE, TRANSFER_READ>(rtImage, range, origLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	}
+	else
+	{
+		barrier_image<IMAGE_WRITE, TRANSFER_READ>(rtImage, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	}
+
+	VkBufferImageCopy region{};
+	region.bufferOffset = 0;
+	region.bufferRowLength = static_cast<uint32>(width);
+	region.bufferImageHeight = static_cast<uint32>(height);
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.mipLevel = 0;
+	region.imageSubresource.baseArrayLayer = 0;
+	region.imageSubresource.layerCount = 1;
+	region.imageOffset = { 0, 0, 0 };
+	region.imageExtent = { static_cast<uint32>(width), static_cast<uint32>(height), 1 };
+
+	vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, rtImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+
+	if (origLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+	{
+		barrier_image<TRANSFER_READ, IMAGE_WRITE | TRANSFER_WRITE>(rtImage, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, origLayout);
+	}
+
+	SubmitCommandBuffer();
+	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+
+	std::vector<uint8> rgb_data;
+	rgb_data.reserve(static_cast<size_t>(3) * width * height);
+	const uint8* src = static_cast<const uint8*>(bufferPtr);
+	if (isBgra)
+	{
+		for (uint32 i = 0; i < size; i += 4)
+		{
+			rgb_data.emplace_back(src[i + 2]);
+			rgb_data.emplace_back(src[i + 1]);
+			rgb_data.emplace_back(src[i + 0]);
+		}
+	}
+	else
+	{
+		for (uint32 i = 0; i < size; i += 4)
+		{
+			rgb_data.emplace_back(src[i + 0]);
+			rgb_data.emplace_back(src[i + 1]);
+			rgb_data.emplace_back(src[i + 2]);
+		}
+	}
+
+	vkUnmapMemory(m_logicalDevice, bufferMemory);
+	vkFreeMemory(m_logicalDevice, bufferMemory, nullptr);
+	vkDestroyBuffer(m_logicalDevice, buffer, nullptr);
+
+	SaveScreenshot(rgb_data, width, height, true);
 }
 
 static const float kQueuePriority = 1.0f;
