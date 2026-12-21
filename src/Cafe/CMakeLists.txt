@@ -152,6 +152,8 @@ add_library(CemuCafe
   Online/Smash4/Smash4Session.cpp
   Online/Smash4/Smash4StageSelect.cpp
   Online/Smash4/Smash4State.cpp
+  Online/Smash4/Smash4Theme.cpp
+  Online/Smash4/Smash4Theme.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
