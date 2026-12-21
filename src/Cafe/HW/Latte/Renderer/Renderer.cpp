@@ -120,8 +120,9 @@ uint8 Renderer::RGBComponentToSRGB(uint8 cli)
 	return (uint8)(cs * 255.0f);
 }
 
-void Renderer::RequestScreenshot(ScreenshotSaveFunction onSaveScreenshot)
+void Renderer::RequestScreenshot(ScreenshotSaveFunction onSaveScreenshot, bool includeOverlay)
 {
+	m_screenshot_include_overlay = includeOverlay;
 	m_screenshot_requested = true;
 	m_on_save_screenshot = onSaveScreenshot;
 }
@@ -129,12 +130,14 @@ void Renderer::RequestScreenshot(ScreenshotSaveFunction onSaveScreenshot)
 void Renderer::CancelScreenshotRequest()
 {
 	m_screenshot_requested = false;
+	m_screenshot_include_overlay = false;
 	m_on_save_screenshot = {};
 }
 
 
 void Renderer::SaveScreenshot(const std::vector<uint8>& rgb_data, int width, int height, bool mainWindow)
 {
+	m_screenshot_include_overlay = false;
 	std::thread(
 		[=, screenshotRequested = std::exchange(m_screenshot_requested, false), onSaveScreenshot = std::exchange(m_on_save_screenshot, {})]() {
 			if (screenshotRequested && onSaveScreenshot)
