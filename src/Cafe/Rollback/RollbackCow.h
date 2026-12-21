@@ -131,4 +131,28 @@ namespace Rollback
 	private:
 		Impl* m_impl = nullptr;
 	};
+
+	// Immutable sparse RAM snapshot for Gameplay-Only Rollback (captured once at clean idle CSS,
+	// restored before every Game 1 / Game 2+ / Salty Runback with zero CoW overhead in menus).
+	class BaseRamSnapshot
+	{
+	public:
+		BaseRamSnapshot();
+		~BaseRamSnapshot();
+
+		BaseRamSnapshot(const BaseRamSnapshot&) = delete;
+		BaseRamSnapshot& operator=(const BaseRamSnapshot&) = delete;
+
+		bool Capture(uint8_t* memBase, const std::vector<WritableSpan>& spans);
+		bool Restore(uint8_t* memBase, size_t* outRestoredPages = nullptr, size_t* outZeroedPages = nullptr) const;
+		void Clear();
+
+		bool IsValid() const noexcept;
+		size_t SavedPageCount() const noexcept;
+		size_t SavedBytes() const noexcept;
+
+		struct Impl;
+	private:
+		Impl* m_impl = nullptr;
+	};
 } // namespace Rollback

@@ -128,6 +128,30 @@ add_library(CemuCafe
   Rollback/RollbackHarness.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
+  Online/OnlinePlugin.cpp
+  Online/OnlinePlugin.h
+  Online/PeerUdpSocket.cpp
+  Online/PeerUdpSocket.h
+  Online/Smash4/Smash4Addresses.h
+  Online/Smash4/Smash4BootAndMenu.cpp
+  Online/Smash4/Smash4Css.cpp
+  Online/Smash4/Smash4InputRouter.cpp
+  Online/Smash4/Smash4Internal.h
+  Online/Smash4/Smash4LumenBridge.cpp
+  Online/Smash4/Smash4MatchHooks.cpp
+  Online/Smash4/Smash4MatchSetup.cpp
+  Online/Smash4/Smash4Online.h
+  Online/Smash4/Smash4OverlayUi.cpp
+  Online/Smash4/Smash4OverlayUi.h
+  Online/Smash4/Smash4PeerTransport.cpp
+  Online/Smash4/Smash4Persistence.cpp
+  Online/Smash4/Smash4Persistence.h
+  Online/Smash4/Smash4Plugin.cpp
+  Online/Smash4/Smash4Replay.cpp
+  Online/Smash4/Smash4RulesUi.cpp
+  Online/Smash4/Smash4Session.cpp
+  Online/Smash4/Smash4StageSelect.cpp
+  Online/Smash4/Smash4State.cpp
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -664,6 +688,16 @@ else()
 	set(glslang_target "glslang::glslang")
 endif()
 
+add_library(CemuBrawlOnlineCore STATIC
+  Online/BrawlOnlineCoreAdapter.cpp
+  Online/BrawlOnlineCoreAdapter.h
+)
+target_include_directories(CemuBrawlOnlineCore PRIVATE "../")
+if(CEMU_HAS_BRAWL_ONLINE_CORE)
+  target_compile_definitions(CemuBrawlOnlineCore PRIVATE CEMU_HAS_BRAWL_ONLINE_CORE=1)
+  target_link_libraries(CemuBrawlOnlineCore PRIVATE brawl_online_core_standalone)
+endif()
+
 target_link_libraries(CemuCafe PRIVATE
 	CemuCommon
   CemuGui
@@ -676,6 +710,7 @@ target_link_libraries(CemuCafe PRIVATE
   poyo_runtime
   GekkoNet
   brawlonline::enet
+  CemuBrawlOnlineCore
   zstd::zstd
   ${glslang_target}
   PUBLIC

@@ -3,6 +3,7 @@
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -101,6 +102,26 @@ void padscoreExport_WPADGetBatteryLevel(PPCInterpreter_t* hCPU)
 	osLib_returnFromFunction(hCPU, (uint32)WPADBatteryLevel::FULL);
 }
 
+static bool g_virtualConnectReported[InputManager::kMaxWPADControllers] = {};
+static bool g_virtualExtReported[InputManager::kMaxWPADControllers] = {};
+
+static bool IsVirtualRollbackProChannel(uint32 channel, int& outRollbackSlot)
+{
+	if (channel >= 3) // KPAD 0..2 <-> rollback slots 1..3 (P2..P4)
+		return false;
+	outRollbackSlot = static_cast<int>(channel) + 1;
+	const uint8_t slotBit = static_cast<uint8_t>(1u << outRollbackSlot);
+	if ((Rollback::GetGCModeSlotMask() & slotBit) != 0)
+		return false;
+	if (Rollback::IsNetConnected() && (Rollback::GetNetActiveSlotMask() & slotBit) != 0)
+		return true;
+	if (OnlinePlugin::IsMatchActiveForSlot(slotBit))
+		return true;
+	if (!OnlinePlugin::IsGameplayRollbackEnabled())
+		return (channel == 0 && Rollback::IsNetEnabled());
+	return false;
+}
+
 void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 {
 	ppcDefineParamU32(channel, 0);
@@ -108,7 +129,8 @@ void padscoreExport_WPADProbe(PPCInterpreter_t* hCPU)
 
 	cemuLog_log(LogType::InputAPI, "WPADProbe({})", channel);
 
-	if (channel == 0 && Rollback::IsNetEnabled())
+	int rbSlot = -1;
+	if (IsVirtualRollbackProChannel(channel, rbSlot))
 	{
 		if (type)
 			*type = kWAPDevURCC;
@@ -156,7 +178,8 @@ void padscoreExport_WPADGetInfoAsync(PPCInterpreter_t* hCPU)
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if ((channel == 0 && Rollback::IsNetEnabled()) || InputManager::instance().get_wpad_controller(channel))
+		int rbSlot = -1;
+		if (IsVirtualRollbackProChannel(channel, rbSlot) || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -227,7 +250,8 @@ void padscoreExport_WPADGetDataFormat(PPCInterpreter_t* hCPU)
 	sint32 dataFormat = kDataFormat_CORE;
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if (channel == 0 && Rollback::IsNetEnabled())
+		int rbSlot = -1;
+		if (IsVirtualRollbackProChannel(channel, rbSlot))
 			dataFormat = kDataFormat_URCC;
 		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 			dataFormat = controller->get_data_format();
@@ -248,7 +272,8 @@ void padscoreExport_WPADGetInfo(PPCInterpreter_t* hCPU)
 
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if ((channel == 0 && Rollback::IsNetEnabled()) || InputManager::instance().get_wpad_controller(channel))
+		int rbSlot = -1;
+		if (IsVirtualRollbackProChannel(channel, rbSlot) || InputManager::instance().get_wpad_controller(channel))
 		{
 			wpadInfo->dpd = FALSE;
 			wpadInfo->speaker = FALSE;
@@ -282,10 +307,41 @@ void padscoreExport_WPADControlMotor(PPCInterpreter_t* hCPU)
 	ppcDefineParamU32(channel, 0);
 	ppcDefineParamU32(command, 1);
 	cemuLog_log(LogType::InputAPI, "WPADControlMotor({}, {})", channel, command);
-	
+
+	if (Rollback::IsResimulating())
+	{
+		osLib_returnFromFunction(hCPU, 0);
+		return;
+	}
+
 	if (channel < InputManager::kMaxWPADControllers)
 	{
-		if (const auto controller = InputManager::instance().get_wpad_controller(channel))
+		if (Rollback::IsNetConnected())
+		{
+			const int guestSlot = static_cast<int>(channel) + 1;
+			if (!Rollback::ShouldDeliverHostRumbleForSlot(guestSlot))
+			{
+				osLib_returnFromFunction(hCPU, 0);
+				return;
+			}
+			// Route local P2..P4 Pro rumble to the user's actual host controller (WPAD 0 or VPAD 0).
+			if (const auto localWpad = InputManager::instance().get_wpad_controller(0))
+			{
+				if (command == kStartRumble) localWpad->start_rumble();
+				else localWpad->stop_rumble();
+			}
+			else if (const auto localVpad = InputManager::instance().get_vpad_controller(0))
+			{
+				if (command == kStartRumble)
+				{
+					uint8_t kFullPattern[1] = { 0xFFu };
+					localVpad->push_rumble(kFullPattern, 10);
+				}
+				else
+					localVpad->clear_rumble();
+			}
+		}
+		else if (const auto controller = InputManager::instance().get_wpad_controller(channel))
 		{
 			if( command == kStartRumble )
 				controller->start_rumble();
@@ -554,10 +610,12 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	}
 
 	Rollback::PadInput rbPad{};
-	const bool useRollbackP2 = (channel == 0) && (Rollback::TryGetRollbackInput(1, rbPad) || Rollback::IsNetEnabled());
-	if (useRollbackP2)
+	int rbSlot = -1;
+	const bool isVirtual = IsVirtualRollbackProChannel(channel, rbSlot);
+	const bool hasRbInput = (channel < 3) && Rollback::TryGetRollbackInput(static_cast<int32_t>(channel) + 1, rbPad);
+	if (hasRbInput || isVirtual)
 	{
-		if (!Rollback::TryGetRollbackInput(1, rbPad))
+		if (!hasRbInput)
 			ApplyScriptedKpad(rbPad);
 		uint64 currentTime = coreinit::OSGetTime();
 		uint64 timeDif = currentTime - g_kpadLastRead[channel];
@@ -573,20 +631,25 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		samplingBufs->wpadErr = WPAD_ERR_NONE;
 		samplingBufs->data_format = kDataFormat_URCC;
 		samplingBufs->devType = kWAPDevURCC;
+		// Do NOT OR 0x10000..0x80000 stick-emulation bits here: 0x10000/0x20000 collide with kProButton_StickR/StickL!
 		uint32 hold = ConvertVpadButtonsToPro(rbPad.buttons);
-		if (rbPad.lx <= -0.5f) hold |= 0x00040000u;
-		else if (rbPad.lx >= 0.5f) hold |= 0x00020000u;
-		if (rbPad.ly <= -0.5f) hold |= 0x00080000u;
-		else if (rbPad.ly >= 0.5f) hold |= 0x00010000u;
 		const uint32 prev = g_rollbackKpadPrevHold[channel];
 		g_rollbackKpadPrevHold[channel] = hold;
+		uint32_t trig = hold & ~prev;
+		uint32_t release = ~hold & prev;
+		float lx = rbPad.lx;
+		float ly = rbPad.ly;
+		float rx = rbPad.rx;
+		float ry = rbPad.ry;
+		if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+			OnlinePlugin::FilterKpadInput(channel, kWAPDevURCC, hold, trig, release, lx, ly, rx, ry);
 		samplingBufs->ex_status.uc.hold = hold;
-		samplingBufs->ex_status.uc.trig = hold & ~prev;
-		samplingBufs->ex_status.uc.release = ~hold & prev;
-		samplingBufs->ex_status.uc.lstick.x = rbPad.lx;
-		samplingBufs->ex_status.uc.lstick.y = rbPad.ly;
-		samplingBufs->ex_status.uc.rstick.x = rbPad.rx;
-		samplingBufs->ex_status.uc.rstick.y = rbPad.ry;
+		samplingBufs->ex_status.uc.trig = trig;
+		samplingBufs->ex_status.uc.release = release;
+		samplingBufs->ex_status.uc.lstick.x = lx;
+		samplingBufs->ex_status.uc.lstick.y = ly;
+		samplingBufs->ex_status.uc.rstick.x = rx;
+		samplingBufs->ex_status.uc.rstick.y = ry;
 		samplingBufs->ex_status.uc.charge = FALSE;
 		samplingBufs->ex_status.uc.cable = TRUE;
 		if (errResult)
@@ -624,6 +687,42 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 	{
 		const auto btn_repeat = padscore::g_padscore.controller_data[channel].btn_repeat;
 		controller->KPADRead(*samplingBufs, btn_repeat);
+	}
+	if (samplingBufs->devType == kWAPDevClassic)
+	{
+		uint32 h = samplingBufs->ex_status.cl.hold;
+		uint32 t = samplingBufs->ex_status.cl.trig;
+		uint32 r = samplingBufs->ex_status.cl.release;
+		float lx = samplingBufs->ex_status.cl.lstick.x, ly = samplingBufs->ex_status.cl.lstick.y;
+		float rx = samplingBufs->ex_status.cl.rstick.x, ry = samplingBufs->ex_status.cl.rstick.y;
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		{
+			samplingBufs->ex_status.cl.hold = h;
+			samplingBufs->ex_status.cl.trig = t;
+			samplingBufs->ex_status.cl.release = r;
+			samplingBufs->ex_status.cl.lstick.x = lx;
+			samplingBufs->ex_status.cl.lstick.y = ly;
+			samplingBufs->ex_status.cl.rstick.x = rx;
+			samplingBufs->ex_status.cl.rstick.y = ry;
+		}
+	}
+	else if (samplingBufs->devType == kWAPDevURCC)
+	{
+		uint32 h = samplingBufs->ex_status.uc.hold;
+		uint32 t = samplingBufs->ex_status.uc.trig;
+		uint32 r = samplingBufs->ex_status.uc.release;
+		float lx = samplingBufs->ex_status.uc.lstick.x, ly = samplingBufs->ex_status.uc.lstick.y;
+		float rx = samplingBufs->ex_status.uc.rstick.x, ry = samplingBufs->ex_status.uc.rstick.y;
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		{
+			samplingBufs->ex_status.uc.hold = h;
+			samplingBufs->ex_status.uc.trig = t;
+			samplingBufs->ex_status.uc.release = r;
+			samplingBufs->ex_status.uc.lstick.x = lx;
+			samplingBufs->ex_status.uc.lstick.y = ly;
+			samplingBufs->ex_status.uc.rstick.x = rx;
+			samplingBufs->ex_status.uc.rstick.y = ry;
+		}
 	}
 
 	if (errResult)
@@ -855,12 +954,12 @@ namespace padscore
 					continue;
 				}
 
-				if (i == 0 && Rollback::IsNetEnabled())
+				int rbSlot = -1;
+				if (IsVirtualRollbackProChannel(i, rbSlot))
 				{
-					static bool s_virtualConnectReported = false;
-					if (!s_virtualConnectReported)
+					if (!g_virtualConnectReported[i])
 					{
-						s_virtualConnectReported = true;
+						g_virtualConnectReported[i] = true;
 						PPCCoreCallback(g_padscore.controller_data[i].connectCallback, i, WPAD_ERR_NONE);
 					}
 				}
@@ -889,12 +988,12 @@ namespace padscore
 		{
 			if (g_padscore.controller_data[i].extension_callback) 
 			{
-				if (i == 0 && Rollback::IsNetEnabled())
+				int rbSlot = -1;
+				if (IsVirtualRollbackProChannel(i, rbSlot))
 				{
-					static bool s_virtualExtReported = false;
-					if (!s_virtualExtReported)
+					if (!g_virtualExtReported[i])
 					{
-						s_virtualExtReported = true;
+						g_virtualExtReported[i] = true;
 						PPCCoreCallback(g_padscore.controller_data[i].extension_callback, i, kWAPDevURCC);
 					}
 				}
@@ -1000,19 +1099,27 @@ namespace padscore
 
 	void Rollback_CaptureState(std::vector<uint8_t>& out)
 	{
-		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold);
+		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold) +
+		                     sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported);
 		out.resize(bytes);
-		std::memcpy(out.data(), g_kpadLastRead, sizeof(g_kpadLastRead));
-		std::memcpy(out.data() + sizeof(g_kpadLastRead), g_rollbackKpadPrevHold, sizeof(g_rollbackKpadPrevHold));
+		size_t off = 0;
+		std::memcpy(out.data() + off, g_kpadLastRead, sizeof(g_kpadLastRead)); off += sizeof(g_kpadLastRead);
+		std::memcpy(out.data() + off, g_rollbackKpadPrevHold, sizeof(g_rollbackKpadPrevHold)); off += sizeof(g_rollbackKpadPrevHold);
+		std::memcpy(out.data() + off, g_virtualConnectReported, sizeof(g_virtualConnectReported)); off += sizeof(g_virtualConnectReported);
+		std::memcpy(out.data() + off, g_virtualExtReported, sizeof(g_virtualExtReported));
 	}
 
 	void Rollback_RestoreState(const std::vector<uint8_t>& in)
 	{
-		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold);
+		const size_t bytes = sizeof(g_kpadLastRead) + sizeof(g_rollbackKpadPrevHold) +
+		                     sizeof(g_virtualConnectReported) + sizeof(g_virtualExtReported);
 		if (in.size() < bytes)
 			return;
-		std::memcpy(g_kpadLastRead, in.data(), sizeof(g_kpadLastRead));
-		std::memcpy(g_rollbackKpadPrevHold, in.data() + sizeof(g_kpadLastRead), sizeof(g_rollbackKpadPrevHold));
+		size_t off = 0;
+		std::memcpy(g_kpadLastRead, in.data() + off, sizeof(g_kpadLastRead)); off += sizeof(g_kpadLastRead);
+		std::memcpy(g_rollbackKpadPrevHold, in.data() + off, sizeof(g_rollbackKpadPrevHold)); off += sizeof(g_rollbackKpadPrevHold);
+		std::memcpy(g_virtualConnectReported, in.data() + off, sizeof(g_virtualConnectReported)); off += sizeof(g_virtualConnectReported);
+		std::memcpy(g_virtualExtReported, in.data() + off, sizeof(g_virtualExtReported));
 	}
 
 	COSModule* GetModule()

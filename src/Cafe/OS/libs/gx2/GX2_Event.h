@@ -14,6 +14,7 @@ namespace GX2
 	void SetLoopTopPacing(MPTR swapTokenAddr);
 	bool LoopTopPacingEnabled();
 	bool ConsumeLoopTopSwap();
+	bool IsLoopTopDrained();
 	void GX2WaitForVsyncAfterSwap();
 
 	enum class GX2CallbackEventType

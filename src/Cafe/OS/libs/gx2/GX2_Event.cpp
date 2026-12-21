@@ -250,6 +250,12 @@ namespace GX2
 		return r;
 	}
 
+	bool IsLoopTopDrained()
+	{
+		return s_loopTopToken == MPTR_NULL ||
+		       (s_swapThread != MPTR_NULL && memory_readU32(s_loopTopToken) == s_loopTopConsumed && !s_loopTopSwapPending);
+	}
+
 	bool EarlySwapEnabled()
 	{
 		static const int s_envOverride = [] {

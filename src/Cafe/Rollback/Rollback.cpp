@@ -4,6 +4,7 @@
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
@@ -18,9 +19,11 @@
 #include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
 #include "input/InputManager.h"
 #include "input/emulated/VPADController.h"
+#include "input/emulated/WPADController.h"
 
 #include <algorithm>
 #include <atomic>
@@ -201,6 +204,7 @@ namespace Rollback
 		uint64_t g_simFrame = 0;
 		uint64_t g_bootSwapCount = 0;
 		std::atomic<uint64_t> g_simFrameAtomic{0};
+		std::atomic<uint64_t> g_lastMatchRamHashAtomic{0};
 		std::atomic<uint64_t> g_bootSwapCountAtomic{0};
 		std::mutex g_boundaryCvMtx;
 		std::condition_variable g_boundaryCv;
@@ -209,6 +213,9 @@ namespace Rollback
 		uint64_t g_prevRenderedHostMarker = 0;
 
 		CowTracker g_cow;
+		BaseRamSnapshot g_baseRam;
+		FrameSnapshot g_baseHle;
+		bool g_gameplayLocalMatch = false;
 		std::deque<FrameSnapshot> g_history;
 		std::vector<FrameSnapshot> g_freeSnapshots;
 
@@ -252,8 +259,15 @@ namespace Rollback
 			}
 			if (dropped && !g_history.empty())
 			{
-				coreinit::Rollback_PruneThreads(g_history.front().threadEpoch);
-				coreinit::Rollback_PruneAlarms(g_history.front().alarmEpoch);
+				uint64_t pruneThreadEpoch = g_history.front().threadEpoch;
+				uint64_t pruneAlarmEpoch = g_history.front().alarmEpoch;
+				if (g_baseRam.IsValid())
+				{
+					pruneThreadEpoch = std::min(pruneThreadEpoch, g_baseHle.threadEpoch);
+					pruneAlarmEpoch = std::min(pruneAlarmEpoch, g_baseHle.alarmEpoch);
+				}
+				coreinit::Rollback_PruneThreads(pruneThreadEpoch);
+				coreinit::Rollback_PruneAlarms(pruneAlarmEpoch);
 			}
 		}
 
@@ -264,6 +278,30 @@ namespace Rollback
 		GekkoAdvanceOp g_activeNetOp{};
 		bool g_hasActiveNetOp = false;
 		bool g_netFinishedLogged = false;
+
+		struct ReplayRingEntry
+		{
+			bool valid = false;
+			uint32_t frame = 0;
+			uint8_t activeSlotMask = 0;
+			uint8_t gcSlotMask = 0;
+			PadInput inputs[4]{};
+			GameCube::PadStatus gcInputs[4]{};
+			uint32_t checksum = 0;
+		};
+		std::array<ReplayRingEntry, 128> g_replayRing{};
+		uint64_t g_replayCommittedNext = 0;
+		uint64_t g_replayMaxSavedFrame = 0;
+		bool g_replayHaveSaved = false;
+
+		std::mutex g_replayPlayMtx;
+		bool g_replayPlaybackActive = false;
+		std::atomic<bool> g_replayPlaybackActiveAtomic{ false };
+		bool g_gameplayLocalJustEngaged = false;
+		uint8_t g_replayPlaybackPortsMask = 0;
+		uint8_t g_replayPlaybackGcMask = 0;
+		std::vector<ReplayPlaybackFrame> g_replayPlaybackFrames;
+		uint32_t g_replayPlaybackMismatches = 0;
 
 		// Self-test / fuzzer state machine (CEMU_ROLLBACK_TEST=1 or CEMU_ROLLBACK_FUZZ=1)
 		enum class TestPhase : uint8_t
@@ -420,6 +458,28 @@ namespace Rollback
 			}
 		}
 
+		uint32_t ConvertProButtonsToVpad(uint32_t p) noexcept
+		{
+			uint32_t v = 0;
+			if (p & 0x0010u) v |= 0x8000u; // A
+			if (p & 0x0040u) v |= 0x4000u; // B
+			if (p & 0x0008u) v |= 0x2000u; // X
+			if (p & 0x0020u) v |= 0x1000u; // Y
+			if (p & 0x2000u) v |= 0x0020u; // L
+			if (p & 0x0200u) v |= 0x0010u; // R
+			if (p & 0x0080u) v |= 0x0080u; // ZL
+			if (p & 0x0004u) v |= 0x0040u; // ZR
+			if (p & 0x0400u) v |= 0x0008u; // PLUS
+			if (p & 0x1000u) v |= 0x0004u; // MINUS
+			if (p & 0x0001u) v |= 0x0200u; // UP
+			if (p & 0x4000u) v |= 0x0100u; // DOWN
+			if (p & 0x0002u) v |= 0x0800u; // LEFT
+			if (p & 0x8000u) v |= 0x0400u; // RIGHT
+			return v;
+		}
+
+		std::atomic<int> g_liveDelayOverride{ -1 };
+
 		PadInput SampleLocalNetInput(uint64_t frameIdx, double subframePhase)
 		{
 			PadInput out{};
@@ -427,7 +487,7 @@ namespace Rollback
 				return out;
 			if (g_net.TryReadLocalScriptInput(frameIdx, subframePhase, out))
 				return out;
-			if (g_net.IsGCMode())
+			if (g_net.IsSlotGC(g_net.LocalPlayer()))
 			{
 				GameCube::PadStatus gc{};
 				if (RollbackHarness::TryGetInjectedGCPad(g_net.LocalPlayer(), frameIdx, gc))
@@ -436,23 +496,67 @@ namespace Rollback
 					out.rawGC = gc;
 					return out;
 				}
-				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(0, gc, true))
+				if (nsyshid::GameCubeAdapterDevice::SampleLocalHostPad(g_net.GcLocalPort(), gc, true))
 				{
 					out.hasRawGC = true;
 					out.rawGC = gc;
 					return out;
 				}
+				out.hasRawGC = true;
+				out.rawGC = GameCube::PadStatus::Neutral();
+				return out;
 			}
-			if (const auto controller = InputManager::instance().get_vpad_controller(0))
+			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
+			auto sampleVpad0 = [&]() -> bool {
+				if (const auto controller = InputManager::instance().get_vpad_controller(0))
+				{
+					VPADStatus_t st{};
+					BtnRepeat dummyRepeat{};
+					controller->VPADRead(st, dummyRepeat);
+					out.buttons = static_cast<uint32_t>(st.hold) & 0xFFFFu;
+					out.lx = static_cast<float>(st.leftStick.x);
+					out.ly = static_cast<float>(st.leftStick.y);
+					out.rx = static_cast<float>(st.rightStick.x);
+					out.ry = static_cast<float>(st.rightStick.y);
+					return true;
+				}
+				return false;
+			};
+			auto sampleWpad0 = [&]() -> bool {
+				if (const auto controller = InputManager::instance().get_wpad_controller(0))
+				{
+					KPADStatus_t ks{};
+					BtnRepeat dummyRepeat{};
+					controller->KPADRead(ks, dummyRepeat);
+					if (ks.devType == kWAPDevClassic)
+					{
+						out.buttons = ConvertProButtonsToVpad(ks.ex_status.cl.hold);
+						out.lx = static_cast<float>(ks.ex_status.cl.lstick.x);
+						out.ly = static_cast<float>(ks.ex_status.cl.lstick.y);
+						out.rx = static_cast<float>(ks.ex_status.cl.rstick.x);
+						out.ry = static_cast<float>(ks.ex_status.cl.rstick.y);
+					}
+					else
+					{
+						out.buttons = ConvertProButtonsToVpad(ks.ex_status.uc.hold);
+						out.lx = static_cast<float>(ks.ex_status.uc.lstick.x);
+						out.ly = static_cast<float>(ks.ex_status.uc.lstick.y);
+						out.rx = static_cast<float>(ks.ex_status.uc.rstick.x);
+						out.ry = static_cast<float>(ks.ex_status.uc.rstick.y);
+					}
+					return true;
+				}
+				return false;
+			};
+			if (activeSrc == OnlinePlugin::LocalPadSource::Kpad)
 			{
-				VPADStatus_t st{};
-				BtnRepeat dummyRepeat{};
-				controller->VPADRead(st, dummyRepeat);
-				out.buttons = static_cast<uint32_t>(st.hold) & 0xFFFFu;
-				out.lx = static_cast<float>(st.leftStick.x);
-				out.ly = static_cast<float>(st.leftStick.y);
-				out.rx = static_cast<float>(st.rightStick.x);
-				out.ry = static_cast<float>(st.rightStick.y);
+				if (!sampleWpad0())
+					sampleVpad0();
+			}
+			else
+			{
+				if (!sampleVpad0())
+					sampleWpad0();
 			}
 			return out;
 		}
@@ -646,9 +750,12 @@ namespace Rollback
 			const char* b = std::getenv("CEMU_ROLLBACK_TEST");
 			const char* c = std::getenv("CEMU_NET_PEER");
 			const char* d = std::getenv("CEMU_ROLLBACK_FUZZ");
+			const char* e = std::getenv("CEMU_SMASH4_GP_ROLLBACK");
+			const char* f = std::getenv("CEMU_SMASH4_GP_TEST");
 			return LaunchSettings::HasBrawlOnlineRollbackMode() ||
 			       LaunchSettings::GetHarnessPort().has_value() ||
-			       (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) || (d && d[0] && d[0] != '0');
+			       (a && a[0] && a[0] != '0') || (b && b[0] && b[0] != '0') || (c && c[0]) ||
+			       (d && d[0] && d[0] != '0') || (e && e[0] && e[0] != '0') || (f && f[0] && f[0] != '0');
 		}();
 		return enabled;
 	}
@@ -660,6 +767,75 @@ namespace Rollback
 			return LaunchSettings::HasBrawlOnlineRollbackMode() || (c && c[0] != '\0');
 		}();
 		return netEnabled;
+	}
+
+	bool IsNetConnected()
+	{
+		return g_net.IsConnected();
+	}
+
+	bool IsSessionRunning()
+	{
+		return g_sessionRunning.load(std::memory_order_relaxed);
+	}
+
+	int GetLocalPlayerSlot()
+	{
+		return g_net.LocalPlayer();
+	}
+
+	int GetNetNumPlayers()
+	{
+		return g_net.NumPlayers();
+	}
+
+	uint8_t GetNetActiveSlotMask()
+	{
+		return g_net.ActiveSlotMask();
+	}
+
+	bool IsGCMode()
+	{
+		return g_net.IsGCMode();
+	}
+
+	uint8_t GetGCModeSlotMask()
+	{
+		return g_net.GcSlotMask();
+	}
+
+	uint32_t GetLocalGCPhysicalPort()
+	{
+		return g_net.GcLocalPort();
+	}
+
+	int GetEffectiveInputDelay()
+	{
+		const int live = g_liveDelayOverride.load(std::memory_order_acquire);
+		if (live >= 0)
+			return std::clamp(live, 0, 9);
+		if (const char* envDelay = std::getenv("CEMU_NET_DELAY"); envDelay && envDelay[0])
+			return std::clamp(std::atoi(envDelay), 0, 9);
+		if (const auto cliDelay = LaunchSettings::GetInputDelay(); cliDelay.has_value())
+			return std::clamp(*cliDelay, 0, 9);
+		return std::clamp<int>(GetConfig().rollback_input_delay.GetValue(), 0, 9);
+	}
+
+	void SetUserInputDelay(int delay)
+	{
+		const int clamped = std::clamp(delay, 0, 9);
+		GetConfig().rollback_input_delay = clamped;
+		g_liveDelayOverride.store(clamped, std::memory_order_release);
+		g_net.SetInputDelay(clamped);
+	}
+
+	bool ShouldDeliverHostRumbleForSlot(int guestRollbackSlot)
+	{
+		if (IsResimulating())
+			return false;
+		if (g_net.IsConnected())
+			return guestRollbackSlot == g_net.LocalPlayer();
+		return true;
 	}
 
 	uint64_t GetDeterministicRtcSecondsSince2000()
@@ -877,7 +1053,9 @@ namespace Rollback
 
 	void NotifyBrawlOnlineInputDelay(int delay)
 	{
-		g_net.SetInputDelay(delay);
+		const int clamped = std::clamp(delay, 0, 9);
+		g_liveDelayOverride.store(clamped, std::memory_order_release);
+		g_net.SetInputDelay(clamped);
 	}
 
 	void NotifyBrawlOnlineController(const std::string& controller)
@@ -942,9 +1120,321 @@ namespace Rollback
 
 	void ShutdownAll()
 	{
+		OnlinePlugin::Shutdown();
+		g_baseRam.Clear();
 		g_net.Shutdown();
 		RollbackHarness::Shutdown();
 		BrawlOnline::Shutdown();
+	}
+
+	bool CaptureBaseSnapshot(int32_t coreIndex)
+	{
+		const uint64_t t0 = NowNs();
+		// Freeze virtual clock and async host VSync/AX timers BEFORE draining GPU and copying RAM/HLE,
+		// otherwise LatteThread / host timers can mutate flip counters or queues mid-capture.
+		const bool wasActive = g_active.load(std::memory_order_relaxed);
+		const uint64_t nowCycles = wasActive
+			? g_virtualCycles.load(std::memory_order_relaxed)
+			: PPCTimer_getFromRDTSC();
+		if (!wasActive)
+		{
+			g_virtualCycles.store(nowCycles, std::memory_order_relaxed);
+			g_nextVsyncCycle = nowCycles + kVsyncPeriodCycles;
+			g_nextAxCycle = nowCycles + kAxPeriodCycles;
+			g_active.store(true, std::memory_order_seq_cst);
+		}
+
+		TCL::Rollback_WaitGpuIdle();
+		RollbackGameOpt::OnRollbackArmed();
+		if (PoyoBridge::IsEnabled())
+		{
+			PoyoBridge::WaitForPrecompile();
+			PoyoBridge::InstallResimSkipHooks();
+		}
+
+		g_baseHle = FrameSnapshot{};
+		g_baseHle.simFrame = 0;
+		g_baseHle.coreIndex = coreIndex;
+		g_baseHle.virtualCycles = nowCycles;
+		g_baseHle.nextVsyncCycle = g_nextVsyncCycle;
+		g_baseHle.nextAxCycle = g_nextAxCycle;
+		g_baseHle.decStart = ppcMainThreadDECCycleStart;
+		g_baseHle.decValue = ppcMainThreadDECCycleValue;
+		g_baseHle.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
+		CaptureHleBlobs(g_baseHle);
+
+		const bool ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+		if (!wasActive)
+			g_active.store(false, std::memory_order_release);
+		if (!ok)
+			return false;
+
+		const double ms = static_cast<double>(NowNs() - t0) / 1e6;
+		cemuLog_log(LogType::Force, "[RollbackBase] Captured immutable BaseSnapshot in {:.2f} ms ({} non-zero pages, {:.1f} MiB, threads={} B)",
+			ms, g_baseRam.SavedPageCount(), static_cast<double>(g_baseRam.SavedBytes()) / (1024.0 * 1024.0),
+			coreinit::Rollback_GetThreadsSnapshotBytes(g_baseHle.threadsSnap));
+		return true;
+	}
+
+	bool HasBaseSnapshot()
+	{
+		return g_baseRam.IsValid();
+	}
+
+	bool RestoreBaseSnapshot(int32_t& coreIndex)
+	{
+		if (!g_baseRam.IsValid())
+			return false;
+
+		const uint64_t t0 = NowNs();
+		// Stop any active per-match CoW tracker before restoring the base RAM image.
+		g_gameplayLocalMatch = false;
+		g_sessionRunning.store(false, std::memory_order_release);
+		g_resimulating.store(false, std::memory_order_release);
+		g_hasActiveNetOp = false;
+		g_netOps.clear();
+		g_netOpCursor = 0;
+		ClearHistory();
+		if (g_cow.IsArmed())
+			g_cow.Shutdown();
+
+		// Drain async GPU work (aborting pending draws of the abandoned frame).
+		TCL::Rollback_WaitGpuIdle(true);
+		g_prevRenderedHostMarker = 0;
+
+		size_t restoredPages = 0;
+		size_t zeroedPages = 0;
+		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
+			return false;
+
+		g_simFrame = 0;
+		g_simFrameAtomic.store(0, std::memory_order_release);
+		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
+		coreIndex = g_baseHle.coreIndex;
+		g_virtualCycles.store(g_baseHle.virtualCycles, std::memory_order_relaxed);
+		g_nextVsyncCycle = g_baseHle.nextVsyncCycle;
+		g_nextAxCycle = g_baseHle.nextAxCycle;
+		ppcMainThreadDECCycleStart = g_baseHle.decStart;
+		ppcMainThreadDECCycleValue = g_baseHle.decValue;
+		ppcCyclesSince2000TimerClock = g_baseHle.cyclesSince2000Timer;
+		g_active.store(true, std::memory_order_seq_cst);
+		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
+		RestoreHleBlobs(g_baseHle);
+
+		const double ms = static_cast<double>(NowNs() - t0) / 1e6;
+		cemuLog_log(LogType::Force, "[RollbackBase] Restored BaseSnapshot in {:.2f} ms (restoredPg={}, zeroedPg={}, vcyc={})",
+			ms, restoredPages, zeroedPages, g_baseHle.virtualCycles);
+		return true;
+	}
+
+	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
+	{
+		TCL::Rollback_WaitGpuIdle();
+		RollbackGameOpt::OnRollbackArmed();
+		if (PoyoBridge::IsEnabled())
+		{
+			PoyoBridge::WaitForPrecompile();
+			PoyoBridge::InstallResimSkipHooks();
+		}
+		if (g_cow.IsArmed())
+			g_cow.Shutdown();
+		ClearHistory();
+
+		if (!g_active.load(std::memory_order_relaxed))
+		{
+			const uint64_t nowCycles = PPCTimer_getFromRDTSC();
+			g_virtualCycles.store(nowCycles, std::memory_order_relaxed);
+			g_nextVsyncCycle = nowCycles + kVsyncPeriodCycles;
+			g_nextAxCycle = nowCycles + kAxPeriodCycles;
+			g_active.store(true, std::memory_order_seq_cst);
+		}
+		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
+
+		if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
+			return false;
+
+		g_simFrame = 0;
+		g_simFrameAtomic.store(0, std::memory_order_release);
+		g_resimulating.store(false, std::memory_order_release);
+		g_prevRenderedHostMarker = 0;
+
+		RollbackGameOpt::OnRollbackArmed();
+		if (PoyoBridge::IsEnabled())
+			PoyoBridge::InstallResimSkipHooks();
+
+		if (startNetSession && g_net.IsConfigured())
+		{
+			ClearReplayRecording();
+			uint64_t ramHash0 = 0;
+			uint64_t thrHash0 = 0;
+			if (OnlinePlugin::IsGameplayRollbackEnabled())
+			{
+				OnlinePlugin::ReseedMatchPrngNow();
+				ramHash0 = static_cast<uint64_t>(OnlinePlugin::ComputeGameplayChecksum(0));
+				thrHash0 = 0ULL;
+			}
+			else
+			{
+				ramHash0 = g_cow.GetRamXorHash();
+				thrHash0 = coreinit::Rollback_HashThreads();
+			}
+			if (!g_net.StartSession(ramHash0, thrHash0))
+			{
+				g_cow.Shutdown();
+				return false;
+			}
+			g_gameplayLocalMatch = false;
+			g_sessionRunning.store(true, std::memory_order_release);
+		}
+		else
+		{
+			bool isReplay = false;
+			{
+				std::lock_guard lk(g_replayPlayMtx);
+				isReplay = g_replayPlaybackActive;
+				if (g_replayPlaybackActive)
+					g_replayPlaybackMismatches = 0;
+			}
+			if (isReplay && OnlinePlugin::IsGameplayRollbackEnabled())
+				OnlinePlugin::ReseedMatchPrngNow();
+			FrameSnapshot s0 = TakeSnapshotSlot();
+			CaptureSnapshot(s0, coreIndex, false);
+			g_history.push_back(std::move(s0));
+			g_gameplayLocalMatch = true;
+			g_gameplayLocalJustEngaged = isReplay;
+			g_sessionRunning.store(true, std::memory_order_release);
+		}
+		const uint64_t initHash = g_cow.GetRamXorHash();
+		g_lastMatchRamHashAtomic.store(initHash, std::memory_order_release);
+		cemuLog_log(LogType::Force, "[RollbackBase] Engaged per-match Gameplay Rollback (net={}, opt={}, ramHash0=0x{:016x})",
+			startNetSession ? 1 : 0, RollbackGameOpt::GetActiveOptLevel(), initHash);
+		return true;
+	}
+
+	void DisengageGameplayMatchRollback()
+	{
+		g_net.StopSession();
+		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
+		if (auto c = InputManager::instance().get_vpad_controller(0))
+			c->clear_rumble();
+		for (int i = 0; i < InputManager::kMaxWPADControllers; ++i)
+			if (auto w = InputManager::instance().get_wpad_controller(i))
+				w->stop_rumble();
+		TCL::Rollback_WaitGpuIdle(true);
+		g_prevRenderedHostMarker = 0;
+		g_gameplayLocalMatch = false;
+		g_gameplayLocalJustEngaged = false;
+		g_sessionRunning.store(false, std::memory_order_release);
+		g_resimulating.store(false, std::memory_order_release);
+		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
+		g_hasActiveNetOp = false;
+		g_netOps.clear();
+		g_netOpCursor = 0;
+		ClearHistory();
+		if (g_cow.IsArmed())
+			g_cow.Shutdown();
+		g_active.store(false, std::memory_order_release);
+		coreinit::SetSingleThreadSchedulerBypass(false);
+		cemuLog_log(LogType::Force, "[RollbackBase] Disengaged per-match Gameplay Rollback (net stopped, CoW disarmed, free-running menus)");
+	}
+
+	uint64_t GetCurrentMatchRamHash()
+	{
+		if (!g_cow.IsArmed())
+			return 0;
+		return g_cow.HashResidentRam();
+	}
+
+	uint64_t GetCachedMatchRamHash()
+	{
+		return g_lastMatchRamHashAtomic.load(std::memory_order_acquire);
+	}
+
+	NetHudMetrics GetNetHudMetrics()
+	{
+		NetHudMetrics m = g_net.BuildNetHudMetrics();
+		const uint64_t simAtomic = g_simFrameAtomic.load(std::memory_order_acquire);
+		if (simAtomic > m.simFrame)
+			m.simFrame = simAtomic;
+		return m;
+	}
+
+	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask, std::vector<ReplayPlaybackFrame> frames)
+	{
+		std::lock_guard lk(g_replayPlayMtx);
+		g_replayPlaybackActive = active;
+		g_replayPlaybackActiveAtomic.store(active, std::memory_order_release);
+		g_replayPlaybackPortsMask = portsMask;
+		g_replayPlaybackGcMask = gcSlotMask;
+		g_replayPlaybackFrames = std::move(frames);
+		g_replayPlaybackMismatches = 0;
+	}
+
+	bool IsReplayPlaybackActive() noexcept
+	{
+		return g_replayPlaybackActiveAtomic.load(std::memory_order_acquire);
+	}
+
+	void GetReplayPlaybackStats(bool& active, uint32_t& totalFrames, uint32_t& mismatches)
+	{
+		std::lock_guard lk(g_replayPlayMtx);
+		active = g_replayPlaybackActive;
+		totalFrames = static_cast<uint32_t>(g_replayPlaybackFrames.size());
+		mismatches = g_replayPlaybackMismatches;
+	}
+
+	void ClearReplayRecording()
+	{
+		for (auto& e : g_replayRing)
+			e.valid = false;
+		g_replayCommittedNext = 0;
+		g_replayMaxSavedFrame = 0;
+		g_replayHaveSaved = false;
+	}
+
+	void FlushReplayRecording()
+	{
+		if (!g_replayHaveSaved)
+			return;
+		while (g_replayCommittedNext <= g_replayMaxSavedFrame)
+		{
+			auto& c = g_replayRing[g_replayCommittedNext % g_replayRing.size()];
+			if (c.valid && c.frame == static_cast<uint32_t>(g_replayCommittedNext))
+			{
+				OnlinePlugin::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
+				c.valid = false;
+			}
+			++g_replayCommittedNext;
+		}
+	}
+
+	bool HasPeerDisconnected()
+	{
+		return g_net.HasPeerDisconnected();
+	}
+
+	std::optional<std::string> ConfigureGameplayNetHandover(int localSlot, uint16_t localPort,
+	                                                        const std::vector<GameplayNetPeer>& peers,
+	                                                        int delay, bool gcMode, uint8_t gcSlotMask)
+	{
+		InitConfigOnce();
+		std::vector<RollbackNet::HandoverPeer> np;
+		np.reserve(peers.size());
+		for (const auto& p : peers)
+		{
+			RollbackNet::HandoverPeer hp{};
+			hp.slot = p.slot;
+			hp.isLocal = p.isLocal;
+			hp.host = p.host;
+			hp.port = p.port;
+			hp.host6 = p.host6;
+			hp.port6 = p.port6;
+			hp.name = p.name;
+			hp.code = p.code;
+			np.push_back(std::move(hp));
+		}
+		const int effectiveDelay = (delay < 0) ? GetEffectiveInputDelay() : delay;
+		return g_net.ConfigureMatchHandover(localSlot, localPort, np, effectiveDelay, gcMode, gcSlotMask);
 	}
 
 	bool TryGetRollbackInput(int32_t channel, PadInput& out)
@@ -952,10 +1442,20 @@ namespace Rollback
 		if (g_net.IsConnected() && g_hasActiveNetOp && channel >= 0 && channel < kMaxNetPlayers &&
 		    (g_activeNetOp.activeSlotMask & (1u << channel)))
 		{
-			if (g_net.IsGCMode())
+			if (g_net.IsSlotGC(channel))
 				return false;
 			out = g_activeNetOp.inputs[channel];
 			return true;
+		}
+		if (!g_net.IsConnected() && channel >= 0 && channel < 4)
+		{
+			std::lock_guard lk(g_replayPlayMtx);
+			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << channel)) &&
+			    !(g_replayPlaybackGcMask & (1u << channel)) && g_simFrame < g_replayPlaybackFrames.size())
+			{
+				out = g_replayPlaybackFrames[g_simFrame].inputs[channel];
+				return true;
+			}
 		}
 		if (!g_net.IsConnected() && channel >= 0 && channel < kMaxNetPlayers)
 		{
@@ -1039,11 +1539,21 @@ namespace Rollback
 
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out)
 	{
-		if (g_net.IsConnected() && g_net.IsGCMode() && g_hasActiveNetOp && port >= 0 && port < kMaxNetPlayers &&
-		    (g_activeNetOp.activeSlotMask & (1u << port)))
+		if (g_net.IsConnected() && g_hasActiveNetOp && port >= 0 && port < kMaxNetPlayers &&
+		    g_net.IsSlotGC(port) && (g_activeNetOp.activeSlotMask & (1u << port)))
 		{
 			out = g_activeNetOp.gcInputs[port];
 			return true;
+		}
+		if (!g_net.IsConnected() && port >= 0 && port < 4)
+		{
+			std::lock_guard lk(g_replayPlayMtx);
+			if (g_replayPlaybackActive && (g_replayPlaybackPortsMask & (1u << port)) &&
+			    (g_replayPlaybackGcMask & (1u << port)) && g_simFrame < g_replayPlaybackFrames.size())
+			{
+				out = g_replayPlaybackFrames[g_simFrame].gcInputs[port];
+				return true;
+			}
 		}
 		if (!g_net.IsConnected() && port >= 0 && port < kMaxNetPlayers)
 		{
@@ -1144,9 +1654,12 @@ namespace Rollback
 			}
 		}
 
+		// Honor Smash4Online Gameplay-Only Rollback transitions cleanly off all guest fiber stacks
+		OnlinePlugin::OnFrameBoundary(coreIndex);
+
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
-			if (g_net.IsConfigured())
+			if (g_net.IsConfigured() && !OnlinePlugin::IsGameplayRollbackEnabled())
 			{
 				if (!g_net.ShouldAutoStartAtBoundary(g_bootSwapCount))
 					return;
@@ -1192,6 +1705,7 @@ namespace Rollback
 					g_activeNetOp = g_netOps[0];
 					g_hasActiveNetOp = true;
 					g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
+					g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 					g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
 				}
 				return;
@@ -1262,6 +1776,70 @@ namespace Rollback
 		}
 
 		// ---- BrawlOnline / GekkoNet networked rollback loop ----
+		if (g_gameplayLocalMatch)
+		{
+			if (g_gameplayLocalJustEngaged)
+			{
+				g_gameplayLocalJustEngaged = false;
+				return;
+			}
+			bool playDone = false;
+			uint32_t playTotal = 0;
+			uint32_t playMismatches = 0;
+			bool hasCheck = false;
+			uint32_t checkFrame = 0;
+			uint32_t expectedChk = 0;
+			{
+				std::lock_guard lk(g_replayPlayMtx);
+				if (g_replayPlaybackActive && g_simFrame < g_replayPlaybackFrames.size())
+				{
+					const auto& rf = g_replayPlaybackFrames[g_simFrame];
+					if (rf.checksum != 0)
+					{
+						hasCheck = true;
+						checkFrame = rf.frame;
+						expectedChk = rf.checksum;
+					}
+				}
+			}
+			if (hasCheck && OnlinePlugin::IsGameplayRollbackEnabled())
+			{
+				const uint32_t actualChk = OnlinePlugin::ComputeGameplayChecksum(static_cast<int32_t>(checkFrame));
+				if (actualChk != expectedChk)
+				{
+					std::lock_guard lk(g_replayPlayMtx);
+					++g_replayPlaybackMismatches;
+					cemuLog_log(LogType::Force, "[Smash4Replay] CHECKSUM MISMATCH at frame={} actual=0x{:08x} expected=0x{:08x}",
+						checkFrame, actualChk, expectedChk);
+				}
+			}
+			g_simFrame++;
+			g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+			{
+				std::lock_guard lk(g_replayPlayMtx);
+				if (g_replayPlaybackActive && g_simFrame >= g_replayPlaybackFrames.size())
+				{
+					g_replayPlaybackActive = false;
+					g_replayPlaybackActiveAtomic.store(false, std::memory_order_release);
+					playDone = true;
+					playTotal = static_cast<uint32_t>(g_replayPlaybackFrames.size());
+					playMismatches = g_replayPlaybackMismatches;
+				}
+			}
+			if (playDone)
+			{
+				cemuLog_log(LogType::Force, "[Smash4Replay] Playback COMPLETE (frames={}, mismatches={}) — returning to CSS",
+					playTotal, playMismatches);
+				OnlinePlugin::RequestReturnToCss();
+			}
+			FrameSnapshot snap = TakeSnapshotSlot();
+			CaptureSnapshot(snap, coreIndex, true);
+			g_history.push_back(std::move(snap));
+			TrimHistory();
+			g_lastMatchRamHashAtomic.store(g_cow.GetRamXorHash(), std::memory_order_release);
+			return;
+		}
+
 		if (g_net.IsConnected())
 		{
 			auto saveFrameSlot = [&](int32_t frame, uint32_t* checksumOut) {
@@ -1274,11 +1852,52 @@ namespace Rollback
 					g_history.push_back(std::move(snap));
 					TrimHistory();
 				}
-				if (checksumOut)
+				const uint64_t rh = g_cow.GetRamXorHash();
+				g_lastMatchRamHashAtomic.store(rh, std::memory_order_release);
+				const bool recordReplayFrame = (frame >= 0 && OnlinePlugin::IsGameplayRollbackEnabled() &&
+				                                g_hasActiveNetOp && g_activeNetOp.frame == frame);
+				uint32_t computedChk = 0;
+				if (checksumOut || recordReplayFrame)
 				{
-					const uint64_t rh = g_cow.GetRamXorHash();
-					const uint64_t th = coreinit::Rollback_HashThreads();
-					*checksumOut = FoldHash64(rh ^ th);
+					if (OnlinePlugin::IsGameplayRollbackEnabled())
+						computedChk = OnlinePlugin::ComputeGameplayChecksum(frame);
+					else if (checksumOut)
+					{
+						const uint64_t th = coreinit::Rollback_HashThreads();
+						computedChk = FoldHash64(rh ^ th);
+					}
+					if (checksumOut)
+						*checksumOut = computedChk;
+				}
+				if (recordReplayFrame)
+				{
+					const uint64_t uFrame = static_cast<uint64_t>(frame);
+					auto& e = g_replayRing[uFrame % g_replayRing.size()];
+					e.valid = true;
+					e.frame = static_cast<uint32_t>(uFrame);
+					e.activeSlotMask = g_activeNetOp.activeSlotMask;
+					e.gcSlotMask = OnlinePlugin::GetGcSlotMask();
+					for (int s = 0; s < 4; ++s)
+					{
+						e.inputs[s] = g_activeNetOp.inputs[s];
+						e.gcInputs[s] = g_activeNetOp.gcInputs[s];
+					}
+					e.checksum = computedChk;
+					if (!g_replayHaveSaved || uFrame > g_replayMaxSavedFrame)
+					{
+						g_replayHaveSaved = true;
+						g_replayMaxSavedFrame = uFrame;
+					}
+					while (g_replayMaxSavedFrame >= 16 && g_replayCommittedNext <= g_replayMaxSavedFrame - 16)
+					{
+						auto& c = g_replayRing[g_replayCommittedNext % g_replayRing.size()];
+						if (c.valid && c.frame == static_cast<uint32_t>(g_replayCommittedNext))
+						{
+							OnlinePlugin::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
+							c.valid = false;
+						}
+						++g_replayCommittedNext;
+					}
 				}
 			};
 
@@ -1291,10 +1910,15 @@ namespace Rollback
 			// Continue executing remaining ops in the current GekkoNet rollback burst, if any.
 			if (g_netOpCursor + 1 < g_netOps.size())
 			{
+				const bool wasResim = g_resimulating.load(std::memory_order_relaxed);
 				g_netOpCursor++;
 				g_activeNetOp = g_netOps[g_netOpCursor];
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
-				g_resimulating.store(g_netOpCursor + 1 < g_netOps.size(), std::memory_order_relaxed);
+				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
+				const bool stillResim = (g_netOpCursor + 1 < g_netOps.size());
+				g_resimulating.store(stillResim, std::memory_order_relaxed);
+				if (wasResim && !stillResim)
+					nsyshid::GameCubeAdapterDevice::SyncHostRumbleFromState();
 				return;
 			}
 
@@ -1335,6 +1959,7 @@ namespace Rollback
 				g_activeNetOp = g_netOps[0];
 				g_hasActiveNetOp = true;
 				g_simFrame = static_cast<uint64_t>(g_activeNetOp.frame);
+				g_simFrameAtomic.store(g_simFrame, std::memory_order_release);
 				g_resimulating.store(g_netOps.size() > 1, std::memory_order_relaxed);
 			}
 			return;

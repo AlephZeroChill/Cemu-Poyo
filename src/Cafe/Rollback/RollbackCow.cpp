@@ -1837,7 +1837,7 @@ namespace Rollback
 	{
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		Impl& t = *m_impl;
-		if (!t.armed.exchange(false, std::memory_order_acq_rel))
+		if (!t.armed.load(std::memory_order_acquire))
 			return;
 		const size_t hpMask = t.hostPageSize - 1;
 		for (const auto& sp : t.spans)
@@ -1847,6 +1847,7 @@ namespace Rollback
 			if (protEnd > protStart)
 				Impl::ProtectRange(t.memBase + protStart, protEnd - protStart, true);
 		}
+		t.armed.store(false, std::memory_order_release);
 #if defined(__linux__) || defined(__APPLE__)
 		if (t.segvInstalled)
 		{
@@ -2892,4 +2893,321 @@ namespace Rollback
 	{
 		return m_impl->pool ? m_impl->pool->Parts() : 1;
 	}
+
+	namespace
+	{
+		struct BasePresentSpan
+		{
+			uint32_t firstPage;
+			uint32_t count;
+		};
+
+		bool PageHasNonZero(const uint8_t* p) noexcept
+		{
+			const auto* w = reinterpret_cast<const uint64_t*>(p);
+			uint64_t acc = 0;
+			for (size_t i = 0; i < CowTracker::kPageSize / sizeof(uint64_t); ++i)
+				acc |= w[i];
+			return acc != 0;
+		}
+
+		void CollectPresentPageSpans(uint8_t* memBase, const std::vector<WritableSpan>& spans,
+		                             std::vector<BasePresentSpan>& outPresent)
+		{
+			outPresent.clear();
+			const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(memBase);
+#if defined(__linux__)
+			const int pmFd = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+			if (pmFd < 0)
+			{
+				for (const auto& sp : spans)
+					outPresent.push_back({ sp.base >> 12, sp.size >> 12 });
+				return;
+			}
+			const size_t hostPageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+			std::vector<page_region> regions(8192);
+			std::vector<uint64_t> pagemapBuf;
+			bool usePagemapScan = true;
+			for (const auto& sp : spans)
+			{
+				uint64_t cur = baseAddr + sp.base;
+				const uint64_t end = cur + sp.size;
+				while (usePagemapScan && cur < end)
+				{
+					pm_scan_arg arg{};
+					arg.size = sizeof(arg);
+					arg.flags = 0;
+					arg.start = cur;
+					arg.end = end;
+					arg.vec = reinterpret_cast<uint64_t>(regions.data());
+					arg.vec_len = regions.size();
+#ifdef PAGE_IS_SWAPPED
+					arg.category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+					arg.return_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED;
+#else
+					arg.category_mask = PAGE_IS_PRESENT;
+					arg.return_mask = PAGE_IS_PRESENT;
+#endif
+					long n;
+					do
+					{
+						n = ::ioctl(pmFd, PAGEMAP_SCAN, &arg);
+					} while (n < 0 && errno == EINTR);
+					if (n < 0)
+					{
+						usePagemapScan = false;
+						break;
+					}
+					uint64_t nextCur = arg.walk_end;
+					for (long i = 0; i < n; ++i)
+					{
+						const uint64_t rStart = std::max<uint64_t>(regions[i].start, cur);
+						const uint64_t rEnd = std::min<uint64_t>(regions[i].end, end);
+						if (rEnd <= rStart)
+							continue;
+						const uint32_t firstPg = static_cast<uint32_t>((rStart - baseAddr) >> 12);
+						const uint32_t numPg = static_cast<uint32_t>((rEnd - rStart) >> 12);
+						if (numPg > 0)
+							outPresent.push_back({ firstPg, numPg });
+						if (rEnd > nextCur)
+							nextCur = rEnd;
+					}
+					if (nextCur <= cur)
+						break;
+					cur = nextCur;
+				}
+				if (!usePagemapScan && cur < end)
+				{
+					const uint64_t hpSize = static_cast<uint64_t>(hostPageSize);
+					const uint64_t hpMask = hpSize - 1;
+					uint64_t hpAddr = cur & ~hpMask;
+					const uint64_t hpEnd = (end + hpMask) & ~hpMask;
+					pagemapBuf.resize(4096);
+					while (hpAddr < hpEnd)
+					{
+						const size_t want = static_cast<size_t>(std::min<uint64_t>((hpEnd - hpAddr) / hpSize, pagemapBuf.size()));
+						const size_t wantBytes = want * sizeof(uint64_t);
+						const off_t baseOff = static_cast<off_t>((hpAddr / hpSize) * sizeof(uint64_t));
+						size_t gotBytes = 0;
+						while (gotBytes < wantBytes)
+						{
+							const ssize_t r = ::pread(pmFd, reinterpret_cast<uint8_t*>(pagemapBuf.data()) + gotBytes,
+							                          wantBytes - gotBytes, baseOff + static_cast<off_t>(gotBytes));
+							if (r < 0)
+							{
+								if (errno == EINTR)
+									continue;
+								break;
+							}
+							if (r == 0)
+								break;
+							gotBytes += static_cast<size_t>(r);
+						}
+						const size_t count = gotBytes / sizeof(uint64_t);
+						if (count == 0)
+							break;
+						size_t i = 0;
+						while (i < count)
+						{
+							if ((pagemapBuf[i] & (uint64_t{3} << 62)) == 0)
+							{
+								++i;
+								continue;
+							}
+							size_t j = i + 1;
+							while (j < count && (pagemapBuf[j] & (uint64_t{3} << 62)) != 0)
+								++j;
+							const uint64_t rStart = std::max<uint64_t>(hpAddr + static_cast<uint64_t>(i) * hpSize, cur);
+							const uint64_t rEnd = std::min<uint64_t>(hpAddr + static_cast<uint64_t>(j) * hpSize, end);
+							if (rEnd > rStart)
+							{
+								const uint32_t firstPg = static_cast<uint32_t>((rStart - baseAddr) >> 12);
+								const uint32_t numPg = static_cast<uint32_t>((rEnd - rStart) >> 12);
+								if (numPg > 0)
+									outPresent.push_back({ firstPg, numPg });
+							}
+							i = j;
+						}
+						hpAddr += static_cast<uint64_t>(count) * hpSize;
+					}
+				}
+			}
+			::close(pmFd);
+#elif defined(__APPLE__)
+			const size_t hostPageSize = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+			const size_t hpMask = hostPageSize - 1;
+			std::vector<char> coreVec;
+			for (const auto& sp : spans)
+			{
+				const size_t alignedStart = static_cast<size_t>(sp.base) & ~hpMask;
+				const size_t alignedEnd = (static_cast<size_t>(sp.base) + sp.size + hpMask) & ~hpMask;
+				const size_t hostCount = (alignedEnd - alignedStart) / hostPageSize;
+				coreVec.resize(hostCount);
+				if (::mincore(memBase + alignedStart, alignedEnd - alignedStart, coreVec.data()) != 0)
+				{
+					outPresent.push_back({ sp.base >> 12, sp.size >> 12 });
+					continue;
+				}
+				const uint32_t spLoPg = sp.base >> 12;
+				const uint32_t spHiPg = (sp.base + sp.size) >> 12;
+				size_t i = 0;
+				while (i < hostCount)
+				{
+					if ((coreVec[i] & 1) == 0)
+					{
+						++i;
+						continue;
+					}
+					size_t j = i + 1;
+					while (j < hostCount && (coreVec[j] & 1) != 0)
+						++j;
+					const uint32_t rLo = std::max(spLoPg, static_cast<uint32_t>((alignedStart + i * hostPageSize) >> 12));
+					const uint32_t rHi = std::min(spHiPg, static_cast<uint32_t>((alignedStart + j * hostPageSize) >> 12));
+					if (rHi > rLo)
+						outPresent.push_back({ rLo, rHi - rLo });
+					i = j;
+				}
+			}
+#else
+			// Windows / fallback: scan full spans (Windows QueryWorkingSetEx can be added if needed).
+			for (const auto& sp : spans)
+				outPresent.push_back({ sp.base >> 12, sp.size >> 12 });
+#endif
+		}
+	} // namespace
+
+	struct BaseRamSnapshot::Impl
+	{
+		bool valid = false;
+		std::vector<WritableSpan> spans;
+		std::vector<uint32_t> savedPageIndices;
+		std::vector<uint8_t> savedData; // savedPageIndices.size() * 4096
+		std::vector<int32_t> pageToSlot; // size kTotalPages, -1 if zero/absent at base
+	};
+
+	BaseRamSnapshot::BaseRamSnapshot() : m_impl(new Impl()) {}
+	BaseRamSnapshot::~BaseRamSnapshot() { delete m_impl; }
+
+	bool BaseRamSnapshot::Capture(uint8_t* memBase, const std::vector<WritableSpan>& spans)
+	{
+		if (!memBase || spans.empty())
+			return false;
+		Impl& b = *m_impl;
+		b.valid = false;
+		b.spans = spans;
+		b.savedPageIndices.clear();
+		b.savedData.clear();
+		b.pageToSlot.assign(CowTracker::kTotalPages, -1);
+
+		std::vector<BasePresentSpan> present;
+		present.reserve(4096);
+		CollectPresentPageSpans(memBase, spans, present);
+
+		size_t totalPresent = 0;
+		for (const auto& ps : present)
+			totalPresent += ps.count;
+		b.savedPageIndices.reserve(totalPresent);
+		b.savedData.reserve(totalPresent * CowTracker::kPageSize);
+
+		for (const auto& ps : present)
+		{
+			for (uint32_t k = 0; k < ps.count; ++k)
+			{
+				const uint32_t pg = ps.firstPage + k;
+				if (pg >= CowTracker::kTotalPages || b.pageToSlot[pg] >= 0)
+					continue;
+				const uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
+				if (!PageHasNonZero(live))
+					continue;
+				const int32_t slot = static_cast<int32_t>(b.savedPageIndices.size());
+				b.pageToSlot[pg] = slot;
+				b.savedPageIndices.push_back(pg);
+				const size_t oldSize = b.savedData.size();
+				b.savedData.resize(oldSize + CowTracker::kPageSize);
+				std::memcpy(b.savedData.data() + oldSize, live, CowTracker::kPageSize);
+			}
+		}
+		b.valid = true;
+		cemuLog_log(LogType::Force, "[BaseSnapshot] Captured {} non-zero 4KiB pages ({:.1f} MiB) from {} present pages",
+			b.savedPageIndices.size(),
+			static_cast<double>(b.savedData.size()) / (1024.0 * 1024.0),
+			totalPresent);
+		return true;
+	}
+
+	bool BaseRamSnapshot::Restore(uint8_t* memBase, size_t* outRestoredPages, size_t* outZeroedPages) const
+	{
+		const Impl& b = *m_impl;
+		if (!b.valid || !memBase)
+			return false;
+
+		std::vector<BasePresentSpan> present;
+		present.reserve(4096);
+		CollectPresentPageSpans(memBase, b.spans, present);
+
+		std::vector<uint8_t> visited(b.savedPageIndices.size(), 0);
+		size_t restored = 0;
+		size_t zeroed = 0;
+
+		for (const auto& ps : present)
+		{
+			for (uint32_t k = 0; k < ps.count; ++k)
+			{
+				const uint32_t pg = ps.firstPage + k;
+				if (pg >= CowTracker::kTotalPages)
+					continue;
+				uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
+				const int32_t slot = b.pageToSlot[pg];
+				if (slot >= 0)
+				{
+					visited[static_cast<size_t>(slot)] = 1;
+					const uint8_t* saved = b.savedData.data() + static_cast<size_t>(slot) * CowTracker::kPageSize;
+					if (std::memcmp(live, saved, CowTracker::kPageSize) != 0)
+					{
+						std::memcpy(live, saved, CowTracker::kPageSize);
+						++restored;
+					}
+				}
+				else if (PageHasNonZero(live))
+				{
+					std::memset(live, 0, CowTracker::kPageSize);
+					++zeroed;
+				}
+			}
+		}
+
+		// Ensure any saved page that wasn't currently resident gets restored too.
+		for (size_t slot = 0; slot < b.savedPageIndices.size(); ++slot)
+		{
+			if (visited[slot])
+				continue;
+			const uint32_t pg = b.savedPageIndices[slot];
+			uint8_t* live = memBase + (static_cast<size_t>(pg) << 12);
+			const uint8_t* saved = b.savedData.data() + slot * CowTracker::kPageSize;
+			std::memcpy(live, saved, CowTracker::kPageSize);
+			++restored;
+		}
+
+		if (outRestoredPages)
+			*outRestoredPages = restored;
+		if (outZeroedPages)
+			*outZeroedPages = zeroed;
+		return true;
+	}
+
+	void BaseRamSnapshot::Clear()
+	{
+		Impl& b = *m_impl;
+		b.valid = false;
+		b.spans.clear();
+		b.savedPageIndices.clear();
+		b.savedData.clear();
+		b.savedData.shrink_to_fit();
+		b.pageToSlot.clear();
+		b.pageToSlot.shrink_to_fit();
+	}
+
+	bool BaseRamSnapshot::IsValid() const noexcept { return m_impl->valid; }
+	size_t BaseRamSnapshot::SavedPageCount() const noexcept { return m_impl->savedPageIndices.size(); }
+	size_t BaseRamSnapshot::SavedBytes() const noexcept { return m_impl->savedData.size(); }
 } // namespace Rollback

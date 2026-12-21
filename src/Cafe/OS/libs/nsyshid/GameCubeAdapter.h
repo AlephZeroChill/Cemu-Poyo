@@ -61,15 +61,19 @@ namespace nsyshid
 		// Sample the local host GameCube controller for `port` (physical USB adapter preferred,
 		// falling back to mapped EmulatedController if configured). Used by RollbackNet for
 		// local input submission and subframe suggestions.
+		static void RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept;
 		static bool SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback = true);
+		static uint32 DetectFirstConnectedPhysicalPort();
 
 		// Sample all 4 effective GameCube controller ports (priority: rollback -> script ->
 		// live physical USB adapter / mapped fallback). Shared by nsyshid WUP-028 & nn_hpad.
 		static void SampleEffectivePorts(std::array<GameCube::PadStatus, GameCube::kNumPorts>& outPorts);
 
 		// Forward a single port's rumble state to the physical USB adapter (suppressed during
-		// rollback re-simulation and gated by per-port rumble config).
+		// rollback re-simulation and gated by per-port rumble config & local player slot).
 		static void ForwardPortRumble(uint32 port, bool rumble);
+		static void SyncHostRumbleFromState();
+		static void StopAllHostRumble();
 
 		// Convert a GameCube::PadStatus to/from Rollback::PadInput (for unified script/net paths).
 		static bool IsEmulationEnabled();
