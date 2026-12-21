@@ -1,5 +1,6 @@
 #include "imgui_extension.h"
 #include "WindowSystem.h"
+#include <atomic>
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "resource/IconsFontAwesome5.h"
 #include "resource/resource.h"
@@ -53,9 +54,31 @@ extern char const g_fontawesome_data[];
 #endif
 std::unordered_map<int, ImFont*> g_imgui_fonts;
 std::stack<int> g_font_requests;
+static ImGuiCustomAtlasRegisterFn g_custom_atlas_register = nullptr;
+static ImGuiCustomAtlasStampFn g_custom_atlas_stamp = nullptr;
+static ImGuiCustomAtlasClearFn g_custom_atlas_clear = nullptr;
+static std::atomic<bool> g_custom_atlas_dirty{ false };
+
+void ImGui_SetCustomAtlasHook(ImGuiCustomAtlasRegisterFn regFn, ImGuiCustomAtlasStampFn stampFn, ImGuiCustomAtlasClearFn clearFn)
+{
+	g_custom_atlas_register = regFn;
+	g_custom_atlas_stamp = stampFn;
+	g_custom_atlas_clear = clearFn;
+}
+
+void ImGui_MarkCustomAtlasDirty()
+{
+	g_custom_atlas_dirty.store(true, std::memory_order_release);
+}
 
 void ImGui_PrecacheFonts()
 {
+	bool rebuilt = false;
+	auto ensureDefaultFont = [&]() {
+		if (g_font_size == 0)
+			g_font_data = extractCafeDefaultFont(&g_font_size);
+	};
+
 	while (!g_font_requests.empty())
 	{
 		const int size = g_font_requests.top();
@@ -64,8 +87,7 @@ void ImGui_PrecacheFonts()
 		auto& io = ImGui::GetIO();
 		cemu_assert(io.Fonts->Locked == false);
 
-		if (g_font_size == 0)
-			g_font_data = extractCafeDefaultFont(&g_font_size);
+		ensureDefaultFont();
 
 		ImFontConfig cfg{};
 		cfg.FontDataOwnedByAtlas = false;
@@ -101,7 +123,30 @@ void ImGui_PrecacheFonts()
 #endif
 
 		g_imgui_fonts[(int)size] = font;
+		rebuilt = true;
+	}
 
+	if (g_custom_atlas_dirty.exchange(false, std::memory_order_acq_rel))
+	{
+		auto& io = ImGui::GetIO();
+		cemu_assert(io.Fonts->Locked == false);
+		ensureDefaultFont();
+		if (g_custom_atlas_register)
+			g_custom_atlas_register(io.Fonts, g_font_data, g_font_size);
+		rebuilt = true;
+	}
+
+	if (rebuilt)
+	{
+		if (g_custom_atlas_stamp)
+		{
+			auto& io = ImGui::GetIO();
+			unsigned char* pixels = nullptr;
+			int atlasW = 0, atlasH = 0;
+			io.Fonts->Build();
+			io.Fonts->GetTexDataAsRGBA32(&pixels, &atlasW, &atlasH);
+			g_custom_atlas_stamp(io.Fonts, pixels, atlasW, atlasH);
+		}
 		// Vulkan doesn't let us destroy resources that are still being used, so we flush here
 		g_renderer->Flush(true);
 		g_renderer->DeleteFontTextures();
@@ -110,6 +155,8 @@ void ImGui_PrecacheFonts()
 
 void ImGui_ClearFonts()
 {
+    if (g_custom_atlas_clear)
+        g_custom_atlas_clear();
     g_imgui_fonts.clear();
 }
 

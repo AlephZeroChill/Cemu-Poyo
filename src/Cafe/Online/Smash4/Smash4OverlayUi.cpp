@@ -1,4 +1,5 @@
 #include "Cafe/Online/Smash4/Smash4OverlayUi.h"
+#include "Cafe/Online/Smash4/Smash4Theme.h"
 
 #include "imgui/imgui_extension.h"
 
@@ -39,21 +40,9 @@ namespace
 	constexpr float kQcMaxWidth = 40.0f;
 	constexpr uint64_t kQcAppearMs = 120;
 
-	// BrawlOnline dark translucent palette (matching QuickChatUI.cpp)
-	constexpr ImU32 kCardFill = IM_COL32(17, 18, 23, 238);
-	constexpr ImU32 kCardFillSoft = IM_COL32(17, 18, 23, 218);
-	constexpr ImU32 kCardBorder = IM_COL32(255, 255, 255, 32);
-	constexpr ImU32 kDividerCol = IM_COL32(255, 255, 255, 22);
-	constexpr ImU32 kTextPrimary = IM_COL32(236, 238, 244, 255);
-	constexpr ImU32 kTextSecondary = IM_COL32(158, 164, 180, 255);
-	constexpr ImU32 kTextMuted = IM_COL32(96, 102, 118, 255);
-	constexpr ImU32 kAccentAmber = IM_COL32(244, 198, 72, 255);
-	constexpr ImU32 kAccentGreen = IM_COL32(72, 214, 132, 255);
-	constexpr ImU32 kAccentBlue = IM_COL32(88, 168, 248, 255);
-	constexpr ImU32 kAccentRed = IM_COL32(236, 86, 86, 255);
-	constexpr ImU32 kAccentOrange = IM_COL32(255, 176, 128, 255);
+	// Active Smash 4 palette (extracted from mounted game files when available, with Smash 4 sampled defaults)
+	const Smash4Theme::Palette& Pal() noexcept { return Smash4Theme::GetPalette(); }
 
-	// ---- Helpers ----
 	bool IsConsonantCodeCharAllowed(char c) noexcept
 	{
 		switch (c)
@@ -70,14 +59,23 @@ namespace
 
 	ImU32 PortColorU32(int slot, uint8_t alpha = 255) noexcept
 	{
-		switch (slot)
-		{
-		case 0: return IM_COL32(235, 72, 72, alpha);   // P1 Red
-		case 1: return IM_COL32(64, 146, 250, alpha);  // P2 Blue
-		case 2: return IM_COL32(248, 204, 52, alpha);  // P3 Yellow
-		case 3: return IM_COL32(56, 208, 112, alpha);  // P4 Green
-		default: return IM_COL32(200, 212, 232, alpha);
-		}
+		const auto& pal = Pal();
+		ImU32 c = (slot >= 0 && slot < 4) ? pal.portColors[static_cast<size_t>(slot)] : IM_COL32(206, 212, 224, 255);
+		return (c & ~IM_COL32_A_MASK) | (static_cast<ImU32>(alpha) << IM_COL32_A_SHIFT);
+	}
+
+	ImU32 MixColor(ImU32 a, ImU32 b, float t) noexcept
+	{
+		const float k = std::clamp(t, 0.0f, 1.0f);
+		const auto ch = [&](int shift) -> ImU32 {
+			const float ca = static_cast<float>((a >> shift) & 0xFF);
+			const float cb = static_cast<float>((b >> shift) & 0xFF);
+			return static_cast<ImU32>(std::clamp(ca + (cb - ca) * k + 0.5f, 0.0f, 255.0f));
+		};
+		return (ch(IM_COL32_R_SHIFT) << IM_COL32_R_SHIFT) |
+		       (ch(IM_COL32_G_SHIFT) << IM_COL32_G_SHIFT) |
+		       (ch(IM_COL32_B_SHIFT) << IM_COL32_B_SHIFT) |
+		       (ch(IM_COL32_A_SHIFT) << IM_COL32_A_SHIFT);
 	}
 
 	ImU32 FadeColor(ImU32 color, float alpha) noexcept
@@ -105,6 +103,16 @@ namespace
 		if (shadowAlpha > 0.0f)
 			AddSoftShadowRect(dl, p0, p1, radius, sc, shadowAlpha);
 		dl->AddRectFilled(p0, p1, fillCol, radius);
+		// Subtle Smash 4 inner bevel sheen along upper edge
+		if (p1.y - p0.y > 18.0f * sc)
+		{
+			const float sheenH = std::min(p1.y - p0.y - 2.0f, 18.0f * sc);
+			dl->AddRectFilledMultiColor(
+				ImVec2(p0.x + 1.0f, p0.y + 1.0f),
+				ImVec2(p1.x - 1.0f, p0.y + sheenH),
+				IM_COL32(255, 255, 255, 16), IM_COL32(255, 255, 255, 16),
+				IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0));
+		}
 		if (borderW > 0.0f && (borderCol & IM_COL32_A_MASK) != 0)
 			dl->AddRect(p0, p1, borderCol, radius, 0, borderW);
 	}
@@ -123,29 +131,58 @@ namespace
 			col, text, end);
 	}
 
-	float CalcButtonBadgeWidth(ImFont* font, float badgeFontSize, const char* label)
+	float CalcButtonBadgeWidth(ImFont* font, ImFont* iconFont, float badgeFontSize, const char* label)
 	{
 		if (!label || !*label)
 			return 0.0f;
 		const float h = std::ceil(badgeFontSize * 1.32f);
+		if (iconFont && Smash4Theme::ButtonIconCodepoint(label) != 0)
+			return std::ceil(h * 1.04f);
 		if (std::strlen(label) == 1)
 			return h;
 		const float tw = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, label).x;
 		return std::max(h, tw + badgeFontSize * 0.78f);
 	}
 
-	float DrawButtonBadge(ImDrawList* dl, ImFont* font, float size, const ImVec2& pos,
+	float DrawButtonBadge(ImDrawList* dl, ImFont* font, ImFont* iconFont, float size, const ImVec2& pos,
 	                      const char* label, ImU32 bgCol, ImU32 textCol)
 	{
 		if (!label || !*label)
 			return 0.0f;
-		const ImVec2 tsz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
 		const float h = std::ceil(size * 1.32f);
-		const float w = CalcButtonBadgeWidth(font, size, label);
+		if (iconFont)
+		{
+			const ImWchar iconCp = Smash4Theme::ButtonIconCodepoint(label);
+			if (iconCp != 0)
+			{
+				const ImFontGlyph* g = iconFont->FindGlyphNoFallback(iconCp);
+				if (g)
+				{
+					const float iconSz = std::ceil(h * 1.08f);
+					const float w = std::ceil(h * 1.04f);
+					const float scale = iconSz / std::max(1.0f, iconFont->FontSize);
+					const float gw = (g->X1 - g->X0) * scale;
+					const float gh = (g->Y1 - g->Y0) * scale;
+					const float ix = std::round(pos.x + (w - gw) * 0.5f);
+					const float iy = std::round(pos.y + (h - gh) * 0.5f);
+					ImU32 tint = IM_COL32(255, 255, 255, 255);
+					if (std::strcmp(label, "A") == 0) tint = IM_COL32(180, 255, 200, 255);
+					else if (std::strcmp(label, "B") == 0) tint = IM_COL32(255, 196, 196, 255);
+					else if (std::strcmp(label, "+") == 0) tint = IM_COL32(255, 232, 186, 255);
+					dl->AddImage(iconFont->ContainerAtlas->TexID,
+						ImVec2(ix, iy), ImVec2(ix + gw, iy + gh),
+						ImVec2(g->U0, g->V0), ImVec2(g->U1, g->V1), tint);
+					return w;
+				}
+			}
+		}
+
+		const ImVec2 tsz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, label);
+		const float w = CalcButtonBadgeWidth(font, nullptr, size, label);
 		const float rad = h * 0.5f;
 
 		dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), bgCol, rad);
-		dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(255, 255, 255, 42), rad, 0, 1.0f);
+		dl->AddRect(pos, ImVec2(pos.x + w, pos.y + h), IM_COL32(238, 238, 242, 72), rad, 0, 1.0f);
 
 		const ImVec2 tp(std::round(pos.x + (w - tsz.x) * 0.5f), std::round(pos.y + (h - tsz.y) * 0.5f));
 		dl->AddText(font, size, tp, textCol, label);
@@ -230,6 +267,12 @@ namespace
 		ImFont* med = nullptr;
 		ImFont* big = nullptr;
 		ImFont* title = nullptr;
+		ImFont* icons = nullptr;
+		float tinySz = 12.6f;
+		float smallSz = 15.1f;
+		float medSz = 18.4f;
+		float bigSz = 24.5f;
+		float titleSz = 31.7f;
 		float gx = 0.0f, gy = 0.0f, gw = 1280.0f, gh = 720.0f;
 		float winW = 1280.0f, winH = 720.0f;
 		float sc = 1.0f;
@@ -240,8 +283,8 @@ namespace
 	float DrawHintToken(const ViewportCtx& v, float x, float y, const char* btnLabel,
 	                    ImU32 btnBg, const char* desc, ImU32 descCol, float fontSz)
 	{
-		const float bSz = fontSz * 0.88f;
-		const float bw = DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(x, y), btnLabel, btnBg, kTextPrimary);
+		const float bSz = fontSz * 0.90f;
+		const float bw = DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(x, y), btnLabel, btnBg, Pal().textPrimary);
 		float cur = x + bw + 5.0f * v.sc;
 		if (desc && *desc)
 		{
@@ -269,31 +312,36 @@ namespace
 		// Subtle full-viewport dim backdrop
 		v.dl->AddRectFilled(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), IM_COL32(6, 7, 11, 138));
 
+		const auto& pal = Pal();
 		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y1), radius, v.sc,
-			kCardFill, borderCol, std::max(1.0f, v.sc));
+			pal.cardFill, borderCol, std::max(1.0f, v.sc));
+
+		// Subtle Smash 4 inner bevel rim
+		v.dl->AddRect(ImVec2(x0 + 1.0f, y0 + 1.0f), ImVec2(x1 - 1.0f, y1 - 1.0f),
+			FadeColor(pal.cardBevel, 0.30f), std::max(0.0f, radius - 1.0f), 0, 1.0f);
 
 		// Understated thin accent strip inset along top edge
 		const float accentH = std::max(2.0f, std::round(2.5f * v.sc));
 		v.dl->AddRectFilled(
 			ImVec2(x0 + radius, y0 + 1.0f),
 			ImVec2(x1 - radius, y0 + 1.0f + accentH),
-			FadeColor(accentCol, 0.85f), accentH * 0.5f);
+			FadeColor(accentCol, 0.90f), accentH * 0.5f);
 
-		const float titleSz = v.big->FontSize * 0.84f;
+		const float titleSz = v.bigSz * 0.88f;
 		const float titleY = y0 + 18.0f * v.sc;
-		v.dl->AddText(v.big, titleSz, ImVec2(std::round(x0 + pad), std::round(titleY)), kTextPrimary, title.c_str());
+		AddShadowText(v.dl, v.big, titleSz, ImVec2(x0 + pad, titleY), pal.textPrimary, title.c_str());
 
 		float headerBottom = titleY + titleSz;
 		if (!subtitle.empty())
 		{
-			const float subSz = v.tiny->FontSize * 0.94f;
+			const float subSz = v.tinySz * 0.96f;
 			const float subY = headerBottom + 4.0f * v.sc;
-			v.dl->AddText(v.tiny, subSz, ImVec2(std::round(x0 + pad), std::round(subY)), kTextSecondary, subtitle.c_str());
+			v.dl->AddText(v.tiny, subSz, ImVec2(std::round(x0 + pad), std::round(subY)), pal.textSecondary, subtitle.c_str());
 			headerBottom = subY + subSz;
 		}
 
 		const float divY = headerBottom + 12.0f * v.sc;
-		v.dl->AddLine(ImVec2(x0 + pad, divY), ImVec2(x1 - pad, divY), kDividerCol, 1.0f);
+		v.dl->AddLine(ImVec2(x0 + pad, divY), ImVec2(x1 - pad, divY), pal.divider, 1.0f);
 
 		contentX0 = x0 + pad;
 		contentY0 = divY + 14.0f * v.sc;
@@ -306,9 +354,10 @@ namespace
 		const std::string title = s4.codePromptTitle.empty() ? "With Friends" : s4.codePromptTitle;
 		const std::string subtitle = s4.codePromptHint.empty() ? "Choose how to play with friends" : s4.codePromptHint;
 
+		const auto& pal = Pal();
 		const float modalW = std::clamp(v.gw * 0.36f, 380.0f, 560.0f);
-		const float titleSz = v.big->FontSize * 0.84f;
-		const float subSz = v.tiny->FontSize * 0.94f;
+		const float titleSz = v.bigSz * 0.88f;
+		const float subSz = v.tinySz * 0.96f;
 		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 12.0f * v.sc + 14.0f * v.sc;
 		const float rowH = std::clamp(v.gh * 0.088f, 52.0f, 76.0f);
 		const float rowGap = 10.0f * v.sc;
@@ -317,7 +366,7 @@ namespace
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
-			title, subtitle, kAccentBlue, kCardBorder, cx0, cy0, innerW);
+			title, subtitle, pal.accentBlue, pal.cardBorder, cx0, cy0, innerW);
 
 		// Keep indices aligned with Smash4Online.h: 0=Direct 1v1, 1=Create Room, 2=Join Room
 		const char* titles[3] = { "Direct 1v1", "Create Room (2-4P)", "Join Room" };
@@ -326,7 +375,7 @@ namespace
 			"Host a 2-4 player rollback room",
 			"Enter a 4-letter code to join a friend's room",
 		};
-		const ImU32 accents[3] = { kAccentGreen, kAccentAmber, kAccentBlue };
+		const ImU32 accents[3] = { pal.accentUnranked, pal.accentAmber, pal.accentBlue };
 
 		int hovered = -1;
 		ImGui::SetNextWindowPos(ImVec2(cx0, cy0), ImGuiCond_Always);
@@ -354,39 +403,39 @@ namespace
 		ImGui::PopStyleVar();
 
 		const float rowRad = std::round(8.0f * v.sc);
-		const float rowTitleSz = v.med->FontSize * 0.94f;
-		const float rowDescSz = v.tiny->FontSize * 0.92f;
+		const float rowTitleSz = v.medSz * 0.94f;
+		const float rowDescSz = v.tinySz * 0.94f;
 		for (int i = 0; i < 3; ++i)
 		{
 			const bool sel = (s4.withFriendsCursor == i) || (hovered == i);
 			const float y = cy0 + static_cast<float>(i) * (rowH + rowGap);
-			const ImU32 fill = sel ? IM_COL32(36, 40, 52, 248) : IM_COL32(25, 27, 35, 232);
-			const ImU32 brd = sel ? FadeColor(accents[i], 0.72f) : IM_COL32(255, 255, 255, 20);
+			const ImU32 fill = sel ? pal.cardRowSel : pal.cardRowIdle;
+			const ImU32 brd = sel ? FadeColor(accents[i], 0.80f) : FadeColor(pal.cardBorder, 0.42f);
 			v.dl->AddRectFilled(ImVec2(cx0, y), ImVec2(cx0 + innerW, y + rowH), fill, rowRad);
-			v.dl->AddRect(ImVec2(cx0, y), ImVec2(cx0 + innerW, y + rowH), brd, rowRad, 0, sel ? 1.5f : 1.0f);
+			v.dl->AddRect(ImVec2(cx0, y), ImVec2(cx0 + innerW, y + rowH), brd, rowRad, 0, sel ? 1.6f : 1.0f);
 
 			const float barW = 3.5f * v.sc;
 			v.dl->AddRectFilled(
 				ImVec2(cx0 + 1.0f, y + 10.0f * v.sc),
 				ImVec2(cx0 + 1.0f + barW, y + rowH - 10.0f * v.sc),
-				FadeColor(accents[i], sel ? 0.95f : 0.45f), barW * 0.5f);
+				FadeColor(accents[i], sel ? 0.95f : 0.50f), barW * 0.5f);
 
 			const float textX = cx0 + 18.0f * v.sc;
 			const float textBlockH = rowTitleSz + 4.0f * v.sc + rowDescSz;
 			const float textTop = y + (rowH - textBlockH) * 0.5f;
-			v.dl->AddText(v.med, rowTitleSz, ImVec2(std::round(textX), std::round(textTop)),
-				sel ? IM_COL32(255, 255, 255, 255) : kTextPrimary, titles[i]);
+			AddShadowText(v.dl, v.big, rowTitleSz, ImVec2(textX, textTop),
+				sel ? IM_COL32(255, 255, 255, 255) : pal.textPrimary, titles[i]);
 			v.dl->AddText(v.tiny, rowDescSz, ImVec2(std::round(textX), std::round(textTop + rowTitleSz + 4.0f * v.sc)),
-				sel ? IM_COL32(196, 202, 216, 255) : kTextSecondary, descs[i]);
+				sel ? pal.textPrimary : pal.textSecondary, descs[i]);
 		}
 
 		// Subtle controller hints footer
 		const float fy = cy0 + 3.0f * rowH + 2.0f * rowGap + 14.0f * v.sc;
-		const float fSz = v.tiny->FontSize * 0.88f;
+		const float fSz = v.tinySz * 0.90f;
 		float fx = cx0;
-		fx = DrawHintToken(v, fx, fy, "D-Pad", IM_COL32(50, 54, 66, 255), "Move", kTextSecondary, fSz);
-		fx = DrawHintToken(v, fx, fy, "A", IM_COL32(42, 118, 76, 255), "Confirm", kTextSecondary, fSz);
-		DrawHintToken(v, fx, fy, "B", IM_COL32(126, 48, 52, 255), "Back", kTextSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "D-Pad", pal.cardRowSel, "Move", pal.textSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "A", pal.accentUnranked, "Confirm", pal.textSecondary, fSz);
+		DrawHintToken(v, fx, fy, "B", pal.accentRed, "Back", pal.textSecondary, fSz);
 	}
 
 	void RenderKeypadModal(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -395,6 +444,7 @@ namespace
 		const bool isRulesetCode = (s4.codePrompt == Smash4Online::CodePromptKind::RulesetCode);
 		const bool isConsonantOnly = isRoomJoin || isRulesetCode;
 
+		const auto& pal = Pal();
 		const float keySize = std::clamp(v.gw * 0.040f, 38.0f, 62.0f);
 		const float keyGap = 6.0f * v.sc;
 		const float gridW = static_cast<float>(kKeypadCols) * keySize + static_cast<float>(kKeypadCols - 1) * keyGap;
@@ -403,17 +453,17 @@ namespace
 		const bool showRecent = !isConsonantOnly && !s4.recentCodes.empty();
 		const float recentH = showRecent ? (30.0f * v.sc) : 0.0f;
 		const float errH = !s4.codePromptError.empty() ? (22.0f * v.sc) : 0.0f;
-		const float titleSz = v.big->FontSize * 0.84f;
-		const float subSz = v.tiny->FontSize * 0.94f;
+		const float titleSz = v.bigSz * 0.88f;
+		const float subSz = v.tinySz * 0.96f;
 		const float hdrH = 18.0f * v.sc + titleSz + (s4.codePromptHint.empty() ? 0.0f : (4.0f * v.sc + subSz)) + 12.0f * v.sc + 14.0f * v.sc;
 		const float footerH = 42.0f * v.sc;
 		const float modalW = gridW + 44.0f * v.sc;
 		const float modalH = hdrH + dispH + 8.0f * v.sc + errH + recentH + gridH + footerH + 14.0f * v.sc;
 
-		const ImU32 accentCol = isRoomJoin ? kAccentAmber : (isRulesetCode ? IM_COL32(168, 122, 240, 255) : kAccentGreen);
+		const ImU32 accentCol = isRoomJoin ? pal.accentAmber : (isRulesetCode ? pal.accentPurple : pal.accentUnranked);
 		const std::string fallbackTitle = isRoomJoin ? "Join Room"
 			: (isRulesetCode ? "Ruleset Code" : "Direct Connect");
-		const ImU32 borderCol = !s4.codePromptError.empty() ? FadeColor(kAccentRed, 0.72f) : kCardBorder;
+		const ImU32 borderCol = !s4.codePromptError.empty() ? FadeColor(pal.accentRed, 0.78f) : pal.cardBorder;
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
@@ -425,12 +475,12 @@ namespace
 		const float dispY0 = cy0;
 		const float dispY1 = dispY0 + dispH;
 		const float dispRad = std::round(8.0f * v.sc);
-		v.dl->AddRectFilled(ImVec2(cx0, dispY0), ImVec2(cx0 + gridW, dispY1), IM_COL32(11, 12, 16, 248), dispRad);
+		v.dl->AddRectFilled(ImVec2(cx0, dispY0), ImVec2(cx0 + gridW, dispY1), pal.cardInnerFill, dispRad);
 		v.dl->AddRect(ImVec2(cx0, dispY0), ImVec2(cx0 + gridW, dispY1),
-			!s4.codePromptError.empty() ? FadeColor(kAccentRed, 0.78f) : IM_COL32(255, 255, 255, 38),
+			!s4.codePromptError.empty() ? FadeColor(pal.accentRed, 0.80f) : FadeColor(pal.cardBorder, 0.65f),
 			dispRad, 0, 1.2f);
 
-		const float dispSz = v.title->FontSize * 0.86f;
+		const float dispSz = v.titleSz * 0.86f;
 		const bool empty = s4.keypadText.empty();
 		const bool blink = (static_cast<int>(ImGui::GetTime() * 2.0) % 2) == 0;
 		if (empty)
@@ -439,7 +489,7 @@ namespace
 			const ImVec2 psz = v.title->CalcTextSizeA(dispSz, FLT_MAX, 0.0f, placeholder);
 			v.dl->AddText(v.title, dispSz,
 				ImVec2(std::round(cx0 + (gridW - psz.x) * 0.5f), std::round(dispY0 + (dispH - psz.y) * 0.5f)),
-				kTextMuted, placeholder);
+				pal.textMuted, placeholder);
 		}
 		else
 		{
@@ -449,9 +499,9 @@ namespace
 			const float totalW = msz.x + gsz.x;
 			const float tx = std::round(cx0 + (gridW - totalW) * 0.5f);
 			const float ty = std::round(dispY0 + (dispH - msz.y) * 0.5f);
-			v.dl->AddText(v.title, dispSz, ImVec2(tx, ty), kTextPrimary, s4.keypadText.c_str());
+			AddShadowText(v.dl, v.title, dispSz, ImVec2(tx, ty), pal.textPrimary, s4.keypadText.c_str());
 			if (!s4.keypadGhostSuffix.empty())
-				v.dl->AddText(v.title, dispSz, ImVec2(tx + msz.x, ty), IM_COL32(126, 132, 148, 210), s4.keypadGhostSuffix.c_str());
+				v.dl->AddText(v.title, dispSz, ImVec2(tx + msz.x, ty), pal.textMuted, s4.keypadGhostSuffix.c_str());
 			if (blink)
 			{
 				const float curX = tx + msz.x + 1.0f;
@@ -465,9 +515,9 @@ namespace
 		float nextY = dispY1 + 8.0f * v.sc;
 		if (!s4.codePromptError.empty())
 		{
-			v.dl->AddText(v.small, v.small->FontSize * 0.88f,
+			v.dl->AddText(v.small, v.smallSz * 0.90f,
 				ImVec2(std::round(cx0 + 2.0f * v.sc), std::round(nextY)),
-				kAccentRed, s4.codePromptError.c_str());
+				pal.accentCoral, s4.codePromptError.c_str());
 			nextY += errH;
 		}
 
@@ -516,12 +566,12 @@ namespace
 			if (showRecent)
 			{
 				const char* rLbl = "Recent [L/R cycle, Z accept]:";
-				const float rSz = v.tiny->FontSize * 0.86f;
+				const float rSz = v.tinySz * 0.88f;
 				const float chipH = 22.0f * v.sc;
 				const float rLblH = v.tiny->CalcTextSizeA(rSz, FLT_MAX, 0.0f, rLbl).y;
 				v.dl->AddText(v.tiny, rSz,
 					ImVec2(std::round(cx0 + 2.0f * v.sc), std::round(recentY0 + (chipH - rLblH) * 0.5f)),
-					kTextSecondary, rLbl);
+					pal.textSecondary, rLbl);
 				float rx = cx0 + v.tiny->CalcTextSizeA(rSz, FLT_MAX, 0.0f, rLbl).x + 10.0f * v.sc;
 				const int maxShow = std::min<int>(5, static_cast<int>(s4.recentCodes.size()));
 				for (int ri = 0; ri < maxShow; ++ri)
@@ -546,7 +596,7 @@ namespace
 						rad, 0, rsel ? 1.4f : 1.0f);
 					v.dl->AddText(v.tiny, rSz,
 						ImVec2(std::round(rx + (cw - ctxtSz.x) * 0.5f), std::round(recentY0 + (chipH - ctxtSz.y) * 0.5f)),
-						kTextPrimary, s4.recentCodes[ri].c_str());
+						pal.textPrimary, s4.recentCodes[ri].c_str());
 					rx += cw + 6.0f * v.sc;
 				}
 			}
@@ -582,8 +632,8 @@ namespace
 
 		// Draw clean rounded 4x10 keycaps
 		const float kRad = std::round(7.0f * v.sc);
-		const float kSz = v.med->FontSize * 0.90f;
-		const float kSmallSz = v.tiny->FontSize * 0.92f;
+		const float kSz = v.medSz * 0.92f;
+		const float kSmallSz = v.tinySz * 0.92f;
 		for (int r = 0; r < kKeypadRows; ++r)
 		{
 			for (int c = 0; c < kKeypadCols; ++c)
@@ -596,29 +646,29 @@ namespace
 				const float kx = cx0 + static_cast<float>(c) * (keySize + keyGap);
 				const float ky = gridY0 + static_cast<float>(r) * (keySize + keyGap);
 
-				ImU32 fill = IM_COL32(31, 34, 43, 240);
-				ImU32 brd = IM_COL32(255, 255, 255, 24);
-				ImU32 txtC = kTextPrimary;
+				ImU32 fill = pal.cardRowIdle;
+				ImU32 brd = FadeColor(pal.cardBorder, 0.45f);
+				ImU32 txtC = pal.textPrimary;
 				if (!enabled)
 				{
-					fill = IM_COL32(20, 22, 28, 128);
+					fill = FadeColor(pal.cardInnerFill, 0.55f);
 					brd = IM_COL32(255, 255, 255, 10);
-					txtC = IM_COL32(82, 86, 100, 128);
+					txtC = FadeColor(pal.textMuted, 0.55f);
 				}
 				else if (raw == '+')
 				{
-					fill = sel ? IM_COL32(48, 132, 86, 250) : IM_COL32(34, 96, 64, 244);
-					brd = sel ? FadeColor(kAccentGreen, 0.95f) : FadeColor(kAccentGreen, 0.45f);
+					fill = sel ? FadeColor(pal.accentUnranked, 0.95f) : FadeColor(pal.accentUnranked, 0.65f);
+					brd = sel ? pal.textPrimary : FadeColor(pal.accentUnranked, 0.75f);
 				}
 				else if (raw == '<' || raw == '!')
 				{
-					fill = sel ? IM_COL32(138, 56, 60, 250) : IM_COL32(94, 40, 44, 240);
-					brd = sel ? FadeColor(kAccentRed, 0.92f) : FadeColor(kAccentRed, 0.42f);
+					fill = sel ? FadeColor(pal.accentRed, 0.85f) : FadeColor(pal.accentRed, 0.52f);
+					brd = sel ? pal.accentCoral : FadeColor(pal.accentRed, 0.55f);
 				}
 				else if (sel)
 				{
-					fill = IM_COL32(52, 58, 76, 250);
-					brd = FadeColor(accentCol, 0.90f);
+					fill = pal.cardRowSel;
+					brd = FadeColor(accentCol, 0.92f);
 				}
 
 				v.dl->AddRectFilled(ImVec2(kx, ky), ImVec2(kx + keySize, ky + keySize), fill, kRad);
@@ -637,59 +687,60 @@ namespace
 
 		// Footer hint strip
 		const float fy = gridY0 + gridH + 12.0f * v.sc;
-		const float fSz = v.tiny->FontSize * 0.86f;
+		const float fSz = v.tinySz * 0.88f;
 		float fx = cx0;
-		fx = DrawHintToken(v, fx, fy, "D-Pad", IM_COL32(50, 54, 66, 255), "Move", kTextSecondary, fSz);
-		fx = DrawHintToken(v, fx, fy, "A", IM_COL32(42, 118, 76, 255), "Type", kTextSecondary, fSz);
-		fx = DrawHintToken(v, fx, fy, "B", IM_COL32(126, 48, 52, 255), "Del/Back", kTextSecondary, fSz);
-		fx = DrawHintToken(v, fx, fy, "X", IM_COL32(62, 68, 84, 255), "Clear", kTextSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "D-Pad", pal.cardRowSel, "Move", pal.textSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "A", pal.accentUnranked, "Type", pal.textSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "B", pal.accentRed, "Del/Back", pal.textSecondary, fSz);
+		fx = DrawHintToken(v, fx, fy, "X", pal.cardRowSel, "Clear", pal.textSecondary, fSz);
 		if (!isConsonantOnly && !s4.keypadGhostSuffix.empty())
-			fx = DrawHintToken(v, fx, fy, "Z", IM_COL32(78, 66, 134, 255), "Accept", kTextSecondary, fSz);
-		DrawHintToken(v, fx, fy, "START", IM_COL32(42, 118, 76, 255),
-			isRoomJoin ? "Join" : (isRulesetCode ? "Apply" : "Search"), kTextPrimary, fSz);
+			fx = DrawHintToken(v, fx, fy, "Z", pal.accentPurple, "Accept", pal.textSecondary, fSz);
+		DrawHintToken(v, fx, fy, "START", pal.accentUnranked,
+			isRoomJoin ? "Join" : (isRulesetCode ? "Apply" : "Search"), pal.textPrimary, fSz);
 	}
 
 	// Minimal fallback ping confirmation card (only when native PopupManager is not handling it)
 	void RenderRankedPingPopup(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
+		const auto& pal = Pal();
 		char titleBuf[64]{};
 		std::snprintf(titleBuf, sizeof(titleBuf), "High Ping: %u ms", static_cast<unsigned>(s4.pingCheckRttMs));
 
 		const float modalW = std::clamp(v.gw * 0.34f, 340.0f, 490.0f);
-		const float titleSz = v.big->FontSize * 0.84f;
-		const float subSz = v.tiny->FontSize * 0.94f;
+		const float titleSz = v.bigSz * 0.88f;
+		const float subSz = v.tinySz * 0.96f;
 		const float hdrH = 18.0f * v.sc + titleSz + 4.0f * v.sc + subSz + 12.0f * v.sc + 14.0f * v.sc;
-		const float askSz = v.med->FontSize * 0.96f;
+		const float askSz = v.medSz * 0.96f;
 		const float btnH = 40.0f * v.sc;
 		const float modalH = hdrH + askSz + 18.0f * v.sc + btnH + 22.0f * v.sc;
 
 		float cx0 = 0.0f, cy0 = 0.0f, innerW = 0.0f;
 		RenderModalCardShell(v, v.px(0.50f), v.py(0.50f), modalW, modalH,
 			titleBuf, "Connection exceeds preferred ranked threshold",
-			kAccentRed, FadeColor(kAccentRed, 0.55f), cx0, cy0, innerW);
+			pal.accentRanked, FadeColor(pal.accentRanked, 0.60f), cx0, cy0, innerW);
 
 		char askBuf[64]{};
 		std::snprintf(askBuf, sizeof(askBuf), "Play anyway? (%ds)", std::max(0, s4.pingCheckSecondsLeft));
 		const ImVec2 asz = v.med->CalcTextSizeA(askSz, FLT_MAX, 0.0f, askBuf);
 		v.dl->AddText(v.med, askSz,
 			ImVec2(std::round(cx0 + (innerW - asz.x) * 0.5f), std::round(cy0)),
-			kAccentAmber, askBuf);
+			pal.accentGold, askBuf);
 
 		const float rowY = cy0 + askSz + 18.0f * v.sc;
 		const float rad = std::round(8.0f * v.sc);
 		if (s4.pingCheckWaitingPeer)
 		{
 			const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime() * 6.0));
-			v.dl->AddRectFilled(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), IM_COL32(28, 31, 40, 236), rad);
-			v.dl->AddRect(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), FadeColor(kAccentAmber, 0.6f * pulse), rad, 0, 1.2f);
+			v.dl->AddRectFilled(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), pal.cardRowIdle, rad);
+			v.dl->AddRect(ImVec2(cx0, rowY), ImVec2(cx0 + innerW, rowY + btnH), FadeColor(pal.accentAmber, 0.65f * pulse), rad, 0, 1.2f);
 			const char* wTxt = "Waiting for opponent...";
-			const float wSz = v.small->FontSize * 0.94f;
+			const float wSz = v.smallSz * 0.94f;
 			const ImVec2 wsz = v.small->CalcTextSizeA(wSz, FLT_MAX, 0.0f, wTxt);
 			v.dl->AddCircleFilled(ImVec2(cx0 + (innerW - wsz.x) * 0.5f - 14.0f * v.sc, rowY + btnH * 0.5f),
-				4.0f * v.sc, FadeColor(kAccentAmber, pulse));
+				4.0f * v.sc, FadeColor(pal.accentAmber, pulse));
 			v.dl->AddText(v.small, wSz,
 				ImVec2(std::round(cx0 + (innerW - wsz.x) * 0.5f), std::round(rowY + (btnH - wsz.y) * 0.5f)),
-				kTextPrimary, wTxt);
+				pal.textPrimary, wTxt);
 			return;
 		}
 
@@ -723,17 +774,16 @@ namespace
 		{
 			const bool sel = (s4.pingPopupCursor == i) || (hovered == i);
 			const float bx = cx0 + static_cast<float>(i) * (bw + gap);
-			const ImU32 fill = (i == 0)
-				? (sel ? IM_COL32(42, 128, 82, 250) : IM_COL32(30, 88, 58, 240))
-				: (sel ? IM_COL32(146, 52, 56, 250) : IM_COL32(96, 38, 42, 240));
-			const ImU32 brd = sel ? FadeColor(i == 0 ? kAccentGreen : kAccentRed, 0.95f) : IM_COL32(255, 255, 255, 34);
+			const ImU32 baseCol = (i == 0) ? pal.accentUnranked : pal.accentRed;
+			const ImU32 fill = FadeColor(baseCol, sel ? 0.92f : 0.62f);
+			const ImU32 brd = sel ? pal.textPrimary : FadeColor(baseCol, 0.60f);
 			v.dl->AddRectFilled(ImVec2(bx, rowY), ImVec2(bx + bw, rowY + btnH), fill, rad);
 			v.dl->AddRect(ImVec2(bx, rowY), ImVec2(bx + bw, rowY + btnH), brd, rad, 0, sel ? 1.8f : 1.0f);
-			const float bSz = v.small->FontSize * 0.96f;
-			const ImVec2 lsz = v.small->CalcTextSizeA(bSz, FLT_MAX, 0.0f, labels[i]);
-			v.dl->AddText(v.small, bSz,
-				ImVec2(std::round(bx + (bw - lsz.x) * 0.5f), std::round(rowY + (btnH - lsz.y) * 0.5f)),
-				kTextPrimary, labels[i]);
+			const float bSz = v.medSz * 0.92f;
+			const ImVec2 lsz = v.big->CalcTextSizeA(bSz, FLT_MAX, 0.0f, labels[i]);
+			AddShadowText(v.dl, v.big, bSz,
+				ImVec2(bx + (bw - lsz.x) * 0.5f, rowY + (btnH - lsz.y) * 0.5f),
+				pal.textPrimary, labels[i]);
 		}
 	}
 
@@ -794,8 +844,9 @@ namespace
 		const float y1 = y0 + panelH;
 		const float radius = std::round(0.55f * t);
 
+		const auto& pal = Pal();
 		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y1), radius, v.sc,
-			FadeColor(kCardFill, alpha), FadeColor(kCardBorder, alpha), std::max(1.0f, v.sc), alpha);
+			FadeColor(pal.cardFill, alpha), FadeColor(pal.cardBorder, alpha), std::max(1.0f, v.sc), alpha);
 
 		// 4-arm D-pad
 		const float cx = std::round(x0 + pad + innerW * 0.5f);
@@ -867,14 +918,14 @@ namespace
 					FadeColor(dashCol, alpha), thick * 0.5f);
 				continue;
 			}
-			DrawWrappedLines(v.dl, font, t, m, p.x, p.top, lineH, p.align, FadeColor(kTextPrimary, alpha));
+			DrawWrappedLines(v.dl, font, t, m, p.x, p.top, lineH, p.align, FadeColor(pal.textPrimary, alpha));
 		}
 
 		if (!s4.quickChatErrorNotice.empty())
 		{
 			const float top = y0 + pad + upH + gap + middleH + gap + downH + gap * 0.8f;
 			DrawWrappedLines(v.dl, font, noticeT, noticeW, cx, top, noticeLineH,
-				TextAlign::Center, FadeColor(kAccentOrange, alpha));
+				TextAlign::Center, FadeColor(pal.accentAmber, alpha));
 		}
 
 		// Centered shrinking decay bar along bottom edge
@@ -908,7 +959,8 @@ namespace
 		const float anchorX = v.px(0.020f);
 		const float anchorY = growDown ? v.py(0.032f) : v.py(0.594f);
 
-		const float fontSz = v.small->FontSize * 0.88f;
+		const auto& pal = Pal();
+		const float fontSz = v.smallSz * 0.90f;
 		const float padX = 11.0f * v.sc;
 		const float padY = 5.0f * v.sc;
 		const float gap = 4.0f * v.sc;
@@ -919,8 +971,8 @@ namespace
 		{
 			std::string prefix;
 			std::string text;
-			ImU32 senderCol = kTextPrimary;
-			ImU32 bodyCol = kTextPrimary;
+			ImU32 senderCol = 0;
+			ImU32 bodyCol = 0;
 		};
 		std::vector<FeedEntry> entries;
 		if (!s4.recentChatLines.empty())
@@ -930,19 +982,21 @@ namespace
 			{
 				const auto& msg = s4.recentChatLines[i];
 				FeedEntry fe;
+				fe.senderCol = pal.textPrimary;
+				fe.bodyCol = pal.textPrimary;
 				if (msg.kind == 2) // System
 				{
-					fe.senderCol = kAccentAmber;
-					fe.bodyCol = IM_COL32(246, 232, 184, 255);
+					fe.senderCol = pal.accentGold;
+					fe.bodyCol = IM_COL32(252, 236, 188, 255);
 				}
 				else if (msg.kind == 1) // Own
 				{
-					fe.senderCol = kAccentBlue;
+					fe.senderCol = pal.accentBlue;
 					fe.prefix = msg.sender.empty() ? "You: " : (msg.sender + ": ");
 				}
 				else // Peer
 				{
-					fe.senderCol = (msg.color > 0) ? PortColorU32(msg.color - 1, 255) : kTextPrimary;
+					fe.senderCol = (msg.color > 0) ? PortColorU32(msg.color - 1, 255) : pal.textPrimary;
 					fe.prefix = msg.sender.empty() ? "" : (msg.sender + ": ");
 				}
 				fe.text = msg.text;
@@ -952,8 +1006,8 @@ namespace
 		else
 		{
 			FeedEntry fe;
-			fe.senderCol = kAccentGreen;
-			fe.bodyCol = IM_COL32(204, 246, 222, 255);
+			fe.senderCol = pal.accentUnranked;
+			fe.bodyCol = IM_COL32(210, 248, 222, 255);
 			fe.text = s4.quickChatBanner;
 			entries.push_back(std::move(fe));
 		}
@@ -993,41 +1047,49 @@ namespace
 		if (!s4.inPracticeQueue)
 			return;
 
+		const auto& pal = Pal();
 		const std::string modeLbl = s4.modeLabel.empty() ? "ONLINE" : s4.modeLabel;
 		const std::string statusLbl = s4.statusLine.empty() ? "Searching for opponent" : s4.statusLine;
+		const bool isUnranked = modeLbl.find("UNRANKED") != std::string::npos || modeLbl.find("Unranked") != std::string::npos;
+		const bool isRanked = !isUnranked && (modeLbl.find("RANKED") != std::string::npos || modeLbl.find("Ranked") != std::string::npos);
+		const ImU32 modeAccent = isRanked ? pal.accentRanked : (isUnranked ? pal.accentUnranked : pal.accentGold);
+		// Pure Wii U red has lower perceived luminance on dark charcoal than emerald; lift text slightly while keeping the pill border pure For Glory red.
+		const ImU32 modeTextCol = isRanked ? MixColor(pal.accentRanked, IM_COL32(255, 196, 196, 255), 0.34f) : modeAccent;
 		const char* cancelBtn = s4.localPadIsGc ? "START" : "+";
-		const float sz = v.small->FontSize * 0.86f;
-		const float bSz = sz * 0.88f;
+		const float sz = v.smallSz * 0.90f;
+		const float modeSz = v.smallSz * 0.92f;
+		const float bSz = sz * 0.92f;
 		const float sepW = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, "  |  ").x;
-		const float wMode = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
+		const float wMode = v.big->CalcTextSizeA(modeSz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
 		const float wStatus = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x;
 		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, "Hold ").x;
-		const float wBtn = CalcButtonBadgeWidth(v.tiny, bSz, cancelBtn);
+		const float wBtn = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, cancelBtn);
 		const float wTail = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x;
-		const float padX = 14.0f * v.sc;
+		const float padX = 16.0f * v.sc;
 		const float pillW = wMode + sepW + wStatus + sepW + wHold + wBtn + wTail + padX * 2.0f;
 		const float badgeH = std::ceil(bSz * 1.32f);
-		const float pillH = badgeH + 12.0f * v.sc;
+		const float pillH = badgeH + 14.0f * v.sc;
 		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
 		const float py0 = std::round(v.py(0.032f));
 
 		AddTranslucentCard(v.dl, ImVec2(px0, py0), ImVec2(px0 + pillW, py0 + pillH), pillH * 0.5f, v.sc,
-			kCardFillSoft, FadeColor(kAccentAmber, 0.45f), 1.0f, 0.70f);
+			pal.cardFillSoft, FadeColor(modeAccent, 0.72f), 1.3f, 0.75f);
 
 		float tx = px0 + padX;
 		const float ty = py0 + (pillH - sz) * 0.5f;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kAccentAmber, modeLbl.c_str());
+		const float mty = py0 + (pillH - modeSz) * 0.5f;
+		AddShadowText(v.dl, v.big, modeSz, ImVec2(tx, mty), modeTextCol, modeLbl.c_str(), nullptr, 220);
 		tx += wMode;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), "  |  ");
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
 		tx += sepW;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kTextPrimary, statusLbl.c_str());
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textPrimary, statusLbl.c_str());
 		tx += wStatus;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), "  |  ");
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, "  |  ");
 		tx += sepW;
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), kTextSecondary, "Hold ");
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, "Hold ");
 		tx += wHold;
-		tx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f), cancelBtn, IM_COL32(138, 52, 54, 255), kTextPrimary);
-		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), kTextSecondary, " to cancel");
+		tx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f), cancelBtn, pal.accentRed, pal.textPrimary);
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), pal.textSecondary, " to cancel");
 	}
 
 	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -1035,24 +1097,25 @@ namespace
 		if (s4.state != Smash4Online::State::InMatchRollback || !s4.inMatchNet)
 			return;
 
+		const auto& pal = Pal();
 		const std::string oppName = !s4.opponentName.empty() ? s4.opponentName : "Opponent";
 		const std::string pingText = (s4.opponentPingMs >= 0) ? (std::to_string(s4.opponentPingMs) + " ms") : "-- ms";
-		const ImU32 pingCol = (s4.opponentPingMs < 0) ? kTextSecondary
-			: (s4.opponentPingMs < 45 ? kAccentGreen
-			: (s4.opponentPingMs < 90 ? kAccentAmber : kAccentRed));
+		const ImU32 pingCol = (s4.opponentPingMs < 0) ? pal.textSecondary
+			: (s4.opponentPingMs < 45 ? pal.accentUnranked
+			: (s4.opponentPingMs < 90 ? pal.accentGold : pal.accentRanked));
 		const uint32_t gameNum = std::max<uint32_t>(1u, s4.setGameNumber);
 		const std::string rbText = "RB " + std::to_string(s4.rollbackDepth) + "f";
 		const std::string setText = "G" + std::to_string(gameNum) + " (" +
 			std::to_string(s4.setWinsP1) + "-" + std::to_string(s4.setWinsP2) + ")";
 		const std::string sep = "  |  ";
 
-		const float sz = v.small->FontSize * 0.84f;
+		const float sz = v.smallSz * 0.88f;
 		const float wOpp = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, oppName.c_str()).x;
 		const float wSep = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, sep.c_str()).x;
 		const float dotArea = 12.0f * v.sc;
 		const float wPing = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, pingText.c_str()).x;
 		const float wRb = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, rbText.c_str()).x;
-		const float wSet = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, setText.c_str()).x;
+		const float wSet = v.big->CalcTextSizeA(sz, FLT_MAX, 0.0f, setText.c_str()).x;
 		const float padX = 12.0f * v.sc;
 		const float pillW = wOpp + wSep + dotArea + wPing + wSep + wRb + wSep + wSet + padX * 2.0f;
 		const float pillH = sz + 11.0f * v.sc;
@@ -1062,25 +1125,25 @@ namespace
 		const float rad = pillH * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(x0, y0), ImVec2(x1, y0 + pillH), rad, v.sc,
-			kCardFillSoft, IM_COL32(255, 255, 255, 28), 1.0f, 0.65f);
+			pal.cardFillSoft, FadeColor(pal.cardBorder, 0.55f), 1.0f, 0.65f);
 
 		float tx = x0 + padX;
 		const float ty = y0 + (pillH - sz) * 0.5f;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kTextPrimary, oppName.c_str());
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textPrimary, oppName.c_str());
 		tx += wOpp;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), sep.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
 		tx += wSep;
 		v.dl->AddCircleFilled(ImVec2(tx + 3.5f * v.sc, y0 + pillH * 0.5f), 3.4f * v.sc, pingCol);
 		tx += dotArea;
 		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pingCol, pingText.c_str());
 		tx += wPing;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), sep.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
 		tx += wSep;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), IM_COL32(210, 218, 232, 255), rbText.c_str());
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), pal.textSecondary, rbText.c_str());
 		tx += wRb;
-		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), sep.c_str());
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), pal.textMuted, sep.c_str());
 		tx += wSep;
-		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kAccentAmber, setText.c_str());
+		AddShadowText(v.dl, v.big, sz, ImVec2(tx, ty), pal.accentGold, setText.c_str());
 	}
 
 	void RenderNetworkNotices(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -1092,15 +1155,16 @@ namespace
 
 		v.dl->AddRectFilled(ImVec2(v.gx, v.gy), ImVec2(v.gx + v.gw, v.gy + v.gh), IM_COL32(6, 7, 11, 130));
 
+		const auto& pal = Pal();
 		const float bw = std::clamp(v.gw * 0.38f, 360.0f, 540.0f);
 		const float bh = 104.0f * v.sc;
 		const float bx0 = std::round(v.px(0.50f) - bw * 0.5f);
 		const float by0 = std::round(v.py(0.50f) - bh * 0.5f);
 		const float rad = std::round(12.0f * v.sc);
-		const ImU32 accent = isDesync ? kAccentOrange : kAccentRed;
+		const ImU32 accent = isDesync ? pal.accentAmber : pal.accentRed;
 
 		AddTranslucentCard(v.dl, ImVec2(bx0, by0), ImVec2(bx0 + bw, by0 + bh), rad, v.sc,
-			kCardFill, FadeColor(accent, 0.55f), std::max(1.0f, v.sc));
+			pal.cardFill, FadeColor(accent, 0.65f), std::max(1.0f, v.sc));
 		const float accentH = std::max(2.0f, std::round(2.5f * v.sc));
 		v.dl->AddRectFilled(
 			ImVec2(bx0 + rad, by0 + 1.0f),
@@ -1108,10 +1172,10 @@ namespace
 			FadeColor(accent, 0.90f), accentH * 0.5f);
 
 		const char* bTitle = isDesync ? "DESYNC DETECTED" : "OPPONENT DISCONNECTED";
-		const float btSz = v.big->FontSize * 0.88f;
+		const float btSz = v.bigSz * 0.92f;
 		const ImVec2 btsz = v.big->CalcTextSizeA(btSz, FLT_MAX, 0.0f, bTitle);
-		v.dl->AddText(v.big, btSz,
-			ImVec2(std::round(bx0 + (bw - btsz.x) * 0.5f), std::round(by0 + 24.0f * v.sc)),
+		AddShadowText(v.dl, v.big, btSz,
+			ImVec2(bx0 + (bw - btsz.x) * 0.5f, by0 + 24.0f * v.sc),
 			accent, bTitle);
 
 		char subBuf[96]{};
@@ -1127,11 +1191,11 @@ namespace
 			const float secsLeft = std::max(0.0f, static_cast<float>(s4.disconnectCountdownFrames) / 60.0f);
 			std::snprintf(subBuf, sizeof(subBuf), "Returning to CSS in %.1fs...", secsLeft);
 		}
-		const float subSz = v.small->FontSize * 0.94f;
+		const float subSz = v.smallSz * 0.94f;
 		const ImVec2 ssz = v.small->CalcTextSizeA(subSz, FLT_MAX, 0.0f, subBuf);
 		v.dl->AddText(v.small, subSz,
 			ImVec2(std::round(bx0 + (bw - ssz.x) * 0.5f), std::round(by0 + 62.0f * v.sc)),
-			kTextSecondary, subBuf);
+			pal.textSecondary, subBuf);
 	}
 
 	void RenderPauseQuitHint(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -1139,18 +1203,19 @@ namespace
 		if (s4.pauseQuitHintFrames <= 0)
 			return;
 
-		const float hSz = v.small->FontSize * 0.86f;
-		const float bSz = hSz * 0.88f;
+		const auto& pal = Pal();
+		const float hSz = v.smallSz * 0.88f;
+		const float bSz = hSz * 0.92f;
 		const float badgeH = std::ceil(bSz * 1.32f);
 		const char* lead = "Hold ";
 		const char* lastBtn = s4.localPadIsGc ? "START" : "+";
 		const char* tail = "to quit";
 		const ImVec2 lsz = v.small->CalcTextSizeA(hSz, FLT_MAX, 0.0f, lead);
 		const ImVec2 tsz = v.tiny->CalcTextSizeA(hSz, FLT_MAX, 0.0f, tail);
-		const float wL = CalcButtonBadgeWidth(v.tiny, bSz, "L");
-		const float wR = CalcButtonBadgeWidth(v.tiny, bSz, "R");
-		const float wA = CalcButtonBadgeWidth(v.tiny, bSz, "A");
-		const float wLast = CalcButtonBadgeWidth(v.tiny, bSz, lastBtn);
+		const float wL = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "L");
+		const float wR = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "R");
+		const float wA = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, "A");
+		const float wLast = CalcButtonBadgeWidth(v.tiny, v.icons, bSz, lastBtn);
 		const float bGap = 5.0f * v.sc;
 		const float innerW = lsz.x + wL + bGap + wR + bGap + wA + bGap + wLast + bGap + tsz.x;
 		const float pw = innerW + 28.0f * v.sc;
@@ -1159,17 +1224,17 @@ namespace
 		const float py0 = std::round(v.py(0.895f) - ph);
 
 		AddTranslucentCard(v.dl, ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), ph * 0.5f, v.sc,
-			kCardFillSoft, kCardBorder, 1.0f, 0.70f);
+			pal.cardFillSoft, pal.cardBorder, 1.0f, 0.70f);
 
 		float cx = px0 + (pw - innerW) * 0.5f;
 		const float cy = py0 + (ph - badgeH) * 0.5f;
-		v.dl->AddText(v.small, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - lsz.y) * 0.5f)), kTextPrimary, lead);
+		v.dl->AddText(v.small, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - lsz.y) * 0.5f)), pal.textPrimary, lead);
 		cx += lsz.x;
-		cx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(cx, cy), "L", IM_COL32(58, 64, 78, 255), kTextPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(cx, cy), "R", IM_COL32(58, 64, 78, 255), kTextPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(cx, cy), "A", IM_COL32(42, 118, 76, 255), kTextPrimary) + bGap;
-		cx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(cx, cy), lastBtn, IM_COL32(138, 52, 54, 255), kTextPrimary) + bGap;
-		v.dl->AddText(v.tiny, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - tsz.y) * 0.5f)), kTextSecondary, tail);
+		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "L", pal.cardRowSel, pal.textPrimary) + bGap;
+		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "R", pal.cardRowSel, pal.textPrimary) + bGap;
+		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), "A", pal.accentUnranked, pal.textPrimary) + bGap;
+		cx += DrawButtonBadge(v.dl, v.tiny, v.icons, bSz, ImVec2(cx, cy), lastBtn, pal.accentRed, pal.textPrimary) + bGap;
+		v.dl->AddText(v.tiny, hSz, ImVec2(std::round(cx), std::round(py0 + (ph - tsz.y) * 0.5f)), pal.textSecondary, tail);
 	}
 
 	void RenderRoomRulesToast(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
@@ -1177,7 +1242,8 @@ namespace
 		if (s4.roomRulesToast.empty())
 			return;
 
-		const float toastSz = v.small->FontSize * 0.90f;
+		const auto& pal = Pal();
+		const float toastSz = v.smallSz * 0.92f;
 		const ImVec2 tsz = v.small->CalcTextSizeA(toastSz, FLT_MAX, 0.0f, s4.roomRulesToast.c_str());
 		const float padX = 16.0f * v.sc;
 		const float tw = std::min(v.gw * 0.56f, tsz.x + padX * 2.0f + 4.0f * v.sc);
@@ -1187,13 +1253,13 @@ namespace
 		const float rad = th * 0.5f;
 
 		AddTranslucentCard(v.dl, ImVec2(tx0, ty0), ImVec2(tx0 + tw, ty0 + th), rad, v.sc,
-			kCardFillSoft, FadeColor(kAccentAmber, 0.45f), 1.0f, 0.70f);
-		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), 3.0f * v.sc, kAccentAmber);
+			pal.cardFillSoft, FadeColor(pal.accentGold, 0.55f), 1.0f, 0.70f);
+		v.dl->AddCircleFilled(ImVec2(tx0 + padX * 0.72f, ty0 + th * 0.5f), 3.0f * v.sc, pal.accentGold);
 
 		v.dl->PushClipRect(ImVec2(tx0 + padX + 2.0f * v.sc, ty0), ImVec2(tx0 + tw - padX * 0.6f, ty0 + th), true);
 		AddShadowText(v.dl, v.small, toastSz,
 			ImVec2(tx0 + padX + 2.0f * v.sc, ty0 + (th - tsz.y) * 0.5f),
-			kTextPrimary, s4.roomRulesToast.c_str());
+			pal.textPrimary, s4.roomRulesToast.c_str());
 		v.dl->PopClipRect();
 	}
 
@@ -1215,21 +1281,23 @@ namespace
 		const float kw = kx1 - kx0;
 		const float rad = (ky1 - ky0) * 0.5f;
 
+		const auto& pal = Pal();
 		const char* kLbl = "Hold A to kick";
-		const float kSz = v.tiny->FontSize * 0.78f;
+		const float kSz = v.tinySz * 0.82f;
 		const ImVec2 ksz = v.tiny->CalcTextSizeA(kSz, FLT_MAX, 0.0f, kLbl);
 		AddShadowText(v.dl, v.tiny, kSz,
 			ImVec2(kx0 + (kw - ksz.x) * 0.5f, ky0 - ksz.y - 3.0f * v.sc),
-			IM_COL32(255, 210, 210, 255), kLbl);
+			pal.accentCoral, kLbl);
 
-		v.dl->AddRectFilled(ImVec2(kx0, ky0), ImVec2(kx1, ky1), IM_COL32(17, 18, 23, 224), rad);
-		v.dl->AddRectFilled(ImVec2(kx0, ky0), ImVec2(kx0 + kw * prog, ky1), kAccentRed, rad);
-		v.dl->AddRect(ImVec2(kx0, ky0), ImVec2(kx1, ky1), IM_COL32(255, 255, 255, 36), rad, 0, 1.0f);
+		v.dl->AddRectFilled(ImVec2(kx0, ky0), ImVec2(kx1, ky1), pal.cardInnerFill, rad);
+		v.dl->AddRectFilled(ImVec2(kx0, ky0), ImVec2(kx0 + kw * prog, ky1), pal.accentRed, rad);
+		v.dl->AddRect(ImVec2(kx0, ky0), ImVec2(kx1, ky1), FadeColor(pal.cardBorder, 0.60f), rad, 0, 1.0f);
 	}
 } // namespace
 
 void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize, float fontSize)
 {
+	Smash4Theme::RequestLoad();
 	ImFont* baseFont = ImGui_GetFont(fontSize);
 	if (!baseFont)
 		return;
@@ -1249,11 +1317,19 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	v.gy = (v.winH - v.gh) * 0.5f;
 	v.sc = std::clamp(v.gh / 720.0f, 0.55f, 3.0f);
 
-	v.tiny  = ImGui_GetFont(std::clamp(v.gh * 0.0175f, 11.0f, 22.0f));
-	v.small = ImGui_GetFont(std::clamp(v.gh * 0.0210f, 12.0f, 26.0f));
-	v.med   = ImGui_GetFont(std::clamp(v.gh * 0.0255f, 14.0f, 32.0f));
-	v.big   = ImGui_GetFont(std::clamp(v.gh * 0.0340f, 18.0f, 44.0f));
-	v.title = ImGui_GetFont(std::clamp(v.gh * 0.0440f, 22.0f, 56.0f));
+	v.tinySz  = std::clamp(v.gh * 0.0175f, 11.0f, 22.0f);
+	v.smallSz = std::clamp(v.gh * 0.0210f, 12.0f, 26.0f);
+	v.medSz   = std::clamp(v.gh * 0.0255f, 14.0f, 32.0f);
+	v.bigSz   = std::clamp(v.gh * 0.0340f, 18.0f, 44.0f);
+	v.titleSz = std::clamp(v.gh * 0.0440f, 22.0f, 56.0f);
+
+	const auto s4f = Smash4Theme::GetFonts();
+	v.tiny  = s4f.small   ? s4f.small   : ImGui_GetFont(v.tinySz);
+	v.small = s4f.body    ? s4f.body    : ImGui_GetFont(v.smallSz);
+	v.med   = s4f.body    ? s4f.body    : ImGui_GetFont(v.medSz);
+	v.big   = s4f.display ? s4f.display : ImGui_GetFont(v.bigSz);
+	v.title = s4f.display ? s4f.display : ImGui_GetFont(v.titleSz);
+	v.icons = s4f.icons;
 	if (!v.tiny)  v.tiny  = baseFont;
 	if (!v.small) v.small = baseFont;
 	if (!v.med)   v.med   = baseFont;

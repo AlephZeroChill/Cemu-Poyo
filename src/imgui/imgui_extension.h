@@ -15,3 +15,9 @@ void ImGui_PrecacheFonts();
 void ImGui_ClearFonts();
 ImFont* ImGui_GetFont(float size);
 void ImGui_UpdateWindowInformation(bool mainWindow);
+
+using ImGuiCustomAtlasRegisterFn = void(*)(ImFontAtlas* atlas, void* fallbackTtfData, int fallbackTtfSize);
+using ImGuiCustomAtlasStampFn = void(*)(ImFontAtlas* atlas, unsigned char* rgbaPixels, int atlasW, int atlasH);
+using ImGuiCustomAtlasClearFn = void(*)();
+void ImGui_SetCustomAtlasHook(ImGuiCustomAtlasRegisterFn regFn, ImGuiCustomAtlasStampFn stampFn, ImGuiCustomAtlasClearFn clearFn);
+void ImGui_MarkCustomAtlasDirty();
