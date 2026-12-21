@@ -559,7 +559,10 @@ bool Allocate(const Function& f, const TargetRegs& target, Allocation& out, std:
                 if (cv) clobbers[1].push_back({p, cv});
             }
         }
-        blockEnd[b] = p;
+        // Odd position strictly after this block's terminator (`p`) and strictly before the next block's
+        // `blockStart` (`p + 2`), so values live-out of `b` (or consumed by successor phis) remain in
+        // `out.liveAcross[terminator]` and cannot be clobbered by terminator temporaries (e.g. fused cmp).
+        blockEnd[b] = p + 1;
     }
 
     // Intervals: [definition, last use], widened to cover every block the value is live in or out of.

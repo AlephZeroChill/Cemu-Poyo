@@ -105,6 +105,7 @@ struct PPCInterpreter_t
 	// extra variables for recompiler
 	void* rspTemp;
 	void* poyoState;
+	bool poyoAllowQuantumYield;
 };
 
 // parameter access (legacy C style)

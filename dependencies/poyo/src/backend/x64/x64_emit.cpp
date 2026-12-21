@@ -877,6 +877,11 @@ void Emitter::JumpTo(BlockId target, BlockId next) {
 }
 
 void Emitter::HostExit(uint32_t reason, uint32_t pc) {
+    if (reason == static_cast<uint32_t>(ir::ExitReason::Quantum)) {
+        g.mov(eax, pc);
+        JmpCode(Helper(kStubQuantumExit));
+        return;
+    }
     g.mov(qword[rbx + SlotDisp(abi::kSlotExitReason)], reason);
     g.mov(dword[rbx + Disp(offsetof(State, pc))], pc);
     g.mov(eax, abi::kStatusHostExit);
