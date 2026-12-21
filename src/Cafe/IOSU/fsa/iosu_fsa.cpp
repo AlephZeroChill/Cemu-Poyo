@@ -41,6 +41,9 @@ namespace iosu
 
 		std::array<FSAClient, 624> sFSAClientArray;
 		std::mutex s_fsaRollbackMutex;
+		uint64_t s_fsaMutationGen = 1;
+		uint64_t s_fsaCachedSnapGen = 0;
+		std::shared_ptr<struct RollbackSnapshot> s_fsaCachedSnap;
 
 		IOS_ERROR FSAAllocateClient(sint32& indexOut)
 		{
@@ -857,6 +860,7 @@ namespace iosu
 				IPCCommandBody* cmd = MEMPTR<IPCCommandBody>(msg).GetPtr();
 				uint32 clientHandle = (uint32)cmd->devHandle;
 				std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
+				++s_fsaMutationGen;
 				if (cmd->cmdId == IPCCommandId::IOS_OPEN)
 				{
 					sint32 clientIndex = 0;
@@ -917,6 +921,7 @@ namespace iosu
 				std::string workingDirectory;
 			};
 
+			uint64_t gen{0};
 			uint32 fileCounter{1};
 			uint32 dirCounter{1};
 			std::vector<SavedHandle> openFiles;
@@ -927,7 +932,10 @@ namespace iosu
 		std::shared_ptr<RollbackSnapshot> Rollback_CaptureState()
 		{
 			std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
+			if (s_fsaCachedSnap && s_fsaCachedSnapGen == s_fsaMutationGen)
+				return s_fsaCachedSnap;
 			auto snap = std::make_shared<RollbackSnapshot>();
+			snap->gen = s_fsaMutationGen;
 			snap->fileCounter = sFileHandleTable.m_currentCounter;
 			snap->dirCounter = sDirHandleTable.m_currentCounter;
 			for (size_t i = 0; i < sFileHandleTable.m_handleTable.size(); ++i)
@@ -951,6 +959,8 @@ namespace iosu
 				if (sFSAClientArray[i].isAllocated)
 					snap->clients.push_back(RollbackSnapshot::SavedClient{static_cast<uint16>(i), sFSAClientArray[i].workingDirectory});
 			}
+			s_fsaCachedSnap = snap;
+			s_fsaCachedSnapGen = s_fsaMutationGen;
 			return snap;
 		}
 
@@ -959,6 +969,8 @@ namespace iosu
 			if (!snap)
 				return;
 			std::lock_guard<std::mutex> rbLock(s_fsaRollbackMutex);
+			if (snap->gen != 0 && snap->gen == s_fsaMutationGen)
+				return;
 			auto restoreTable = [](_FSAHandleTable& table, uint32 savedCounter, const std::vector<RollbackSnapshot::SavedHandle>& savedHandles, bool isFile) {
 				table.m_currentCounter = savedCounter;
 				std::array<const RollbackSnapshot::SavedHandle*, 0x3C0> desired{};
@@ -1035,6 +1047,9 @@ namespace iosu
 					sFSAClientArray[i].ReleaseAndCleanup();
 				}
 			}
+			s_fsaMutationGen = snap->gen;
+			s_fsaCachedSnap = snap;
+			s_fsaCachedSnapGen = snap->gen;
 		}
 
 		void Initialize()

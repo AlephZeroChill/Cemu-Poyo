@@ -92,11 +92,12 @@ namespace Rollback
 		void EnsureWritableRange(void* ptr, size_t size);
 
 		// Finalizes changes since the previous snapshot into the current open delta log, updates
-		// shadows + incremental RAM hash, cools/reprotects idle pages, opens the next delta log,
-		// and promotes newly-faulted pages into the shadow set.
+		// shadows + (optionally) incremental RAM hash, cools/reprotects idle pages, opens the next
+		// delta log, and promotes newly-faulted pages into the shadow set.
 		// Optional `alongside` callback (must NOT touch tracked guest RAM!) runs concurrently on
 		// a worker thread during the parallel hot-page SIMD scan.
-		uint64_t Snapshot(CowSnapshotProfile* profOut = nullptr, const std::function<void()>& alongside = {}, bool isResim = false);
+		uint64_t Snapshot(CowSnapshotProfile* profOut = nullptr, const std::function<void()>& alongside = {},
+		                  bool isResim = false, bool computeHash = true);
 
 		// Restores guest RAM, shadows, and incremental RAM hash back to `targetSnapId` (keeping
 		// `targetSnapId` open so it can be restored again).
