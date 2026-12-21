@@ -4,7 +4,18 @@
 #include "Cafe/HW/Espresso/Debugger/Debugger.h"
 #include "Cafe/Rollback/Rollback.h"
 
+#if BOOST_OS_WINDOWS
+namespace
+{
+	DWORD GetPpcInstanceTlsSlot() noexcept
+	{
+		static const DWORD s_slot = ::TlsAlloc();
+		return s_slot;
+	}
+}
+#else
 thread_local PPCInterpreter_t* ppcInterpreterCurrentInstance;
+#endif
 
 // main thread instruction counter and timing
 uint64 ppcMainThreadDECCycleValue = 0; // value that was set to dec register
@@ -31,12 +42,20 @@ PPCInterpreter_t* PPCInterpreter_createInstance(unsigned int Entrypoint)
 
 TLS_WORKAROUND_NOINLINE PPCInterpreter_t* PPCInterpreter_getCurrentInstance()
 {
+#if BOOST_OS_WINDOWS
+	return static_cast<PPCInterpreter_t*>(::TlsGetValue(GetPpcInstanceTlsSlot()));
+#else
 	return ppcInterpreterCurrentInstance;
+#endif
 }
 
 TLS_WORKAROUND_NOINLINE void PPCInterpreter_setCurrentInstance(PPCInterpreter_t* hCPU)
 {
+#if BOOST_OS_WINDOWS
+	::TlsSetValue(GetPpcInstanceTlsSlot(), hCPU);
+#else
 	ppcInterpreterCurrentInstance = hCPU;
+#endif
 }
 
 uint64 PPCInterpreter_getMainCoreCycleCounter()

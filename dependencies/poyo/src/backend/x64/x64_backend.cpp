@@ -258,6 +258,7 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     // Keeping the call to PoyoRtHookFallback below stubs.end guarantees its host return address survives arena reclaim.
     uint32_t leafFallbackOff = 0;
     uint32_t leafFallbackCallBegin = 0, leafFallbackCallEnd = 0;
+    uint32_t quantumCallBegin = 0, quantumCallEnd = 0;
     if (symbols.hookFallback) {
         leafFallbackOff = s.Pos();
         const Reg32 arg2d = kWin64 ? r8d : edx;
@@ -531,12 +532,30 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
         g.mov(eax, abi::kStatusHostExit);
         g.jmp(exitL);
 
-        // Quantum exit: State::remainingCycles <= 0 at region entry (eax = entryPc).
+        // Quantum exit: State::remainingCycles <= 0 at region entry or loop back-edge (eax = next guest pc).
+        // When symbols.quantum is installed, try an in-place yield preserving the host return stack; 0 falls through
+        // to the regular ExitReason::Quantum host exit, nonzero resumes via hookGoL at that code offset.
         helpers[kStubQuantumExit] = s.Pos();
-        g.mov(dword[rbx + Disp(offsetof(State, pc))], eax);
-        g.mov(qword[rbx + SlotDisp(abi::kSlotExitReason)], static_cast<uint32_t>(ir::ExitReason::Quantum));
-        g.mov(eax, abi::kStatusHostExit);
-        g.jmp(exitL);
+        if (symbols.quantum) {
+            g.mov(qword[rbx + SlotDisp(abi::kSlotFrameSp)], rsp);
+            if (kShadowBytes) g.sub(rsp, kShadowBytes);
+            quantumCallBegin = s.Pos();
+            g.lea(arg0, ptr[rbx - abi::kCtxBiasX64]);
+            g.mov(arg1d, eax);
+            s.CallAbs(reinterpret_cast<const void*>(symbols.quantum));
+            if (kShadowBytes) g.add(rsp, kShadowBytes);
+            quantumCallEnd = s.Pos();
+            g.test(eax, eax);
+            g.jnz(hookGoL);
+            g.mov(qword[rbx + SlotDisp(abi::kSlotExitReason)], static_cast<uint32_t>(ir::ExitReason::Quantum));
+            g.mov(eax, abi::kStatusHostExit);
+            g.jmp(exitL);
+        } else {
+            g.mov(dword[rbx + Disp(offsetof(State, pc))], eax);
+            g.mov(qword[rbx + SlotDisp(abi::kSlotExitReason)], static_cast<uint32_t>(ir::ExitReason::Quantum));
+            g.mov(eax, abi::kStatusHostExit);
+            g.jmp(exitL);
+        }
 
         // GQR write (ecx = n): PoyoRtGqrWrite(state, n) with the allocatable caller-saved registers saved, as the
         // store body above.
@@ -595,6 +614,8 @@ bool X64Backend::EmitStubs(ExecMemory& exec, const RuntimeSymbols& symbols, Stub
     out.hookCallEnd = hookCallEnd;
     out.leafFallbackCallBegin = leafFallbackCallBegin;
     out.leafFallbackCallEnd = leafFallbackCallEnd;
+    out.quantumCallBegin = quantumCallBegin;
+    out.quantumCallEnd = quantumCallEnd;
     out.storeCallBegin = storeCallBegin;
     out.storeCallEnd = storeCallEnd;
     out.gqrCallBegin = gqrCallBegin;

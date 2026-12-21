@@ -299,6 +299,35 @@ TEST(interp_reservation) {
     CHECK_EQ(c.s.reserve, 0u);
     c.Exec(XForm(Opcode::Stwcx, 6, 4, 5, true));
     CHECK_EQ(c.Cr(0), kCrSo);
+    // Intervening write by another core causes CAS failure, clears reservation, and leaves memory intact.
+    c.s.xerSoOv = 0;
+    c.Exec(XForm(Opcode::Lwarx, 3, 4, 5));
+    CHECK_EQ(c.s.gpr[3], 99u);
+    CHECK_EQ(c.s.reserve, 1u);
+    c.Write32(0x80050000u, 123u);
+    c.s.gpr[6] = 777u;
+    c.Exec(XForm(Opcode::Stwcx, 6, 4, 5, true));
+    CHECK_EQ(c.Cr(0), 0u);
+    CHECK_EQ(c.s.reserve, 0u);
+    CHECK_EQ(c.Read32(0x80050000u), 123u);
+    // Code-page (kPolicyCode) stwcx. still performs atomic CAS and invalidates on change.
+    InvalidateLog invLog;
+    c.bus().invalidate = LogInvalidate;
+    c.bus().user = &invLog;
+    c.bus().Policy()[(0x80050000u & poyo::layout::kWindowMask) >> poyo::layout::kPolicyShift] = poyo::layout::kPolicyCode;
+    c.Exec(XForm(Opcode::Lwarx, 3, 4, 5));
+    c.Write32(0x80050000u, 456u);  // concurrent change must still fail CAS on kPolicyCode page
+    c.s.gpr[6] = 888u;
+    c.Exec(XForm(Opcode::Stwcx, 6, 4, 5, true));
+    CHECK_EQ(c.Cr(0), 0u);
+    CHECK_EQ(c.Read32(0x80050000u), 456u);
+    CHECK_EQ(invLog.calls.size(), 0u);
+    c.Exec(XForm(Opcode::Lwarx, 3, 4, 5));
+    c.s.gpr[6] = 888u;
+    c.Exec(XForm(Opcode::Stwcx, 6, 4, 5, true));
+    CHECK_EQ(c.Cr(0), kCrEq);
+    CHECK_EQ(c.Read32(0x80050000u), 888u);
+    CHECK_EQ(invLog.calls.size(), 1u);
 }
 
 TEST(interp_cache_lines) {

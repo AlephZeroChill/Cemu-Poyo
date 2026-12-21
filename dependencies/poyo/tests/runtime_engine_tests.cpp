@@ -1489,3 +1489,67 @@ TEST(Runtime_BugPassRegressions) {
         CHECK_EQ(s.gpr[3], 0x4006u);
     }
 }
+
+TEST(Runtime_InPlaceQuantumHandlerPreservesCallStack) {
+    poyo::EngineOptions opt;
+    opt.jit = true;
+    opt.enableQuantum = true;
+    std::string err;
+    auto engine = poyo::Engine::Create(opt, &err);
+    REQUIRE(engine != nullptr);
+
+    constexpr uint32_t kCaller = 0x80005000u;
+    constexpr uint32_t kCallee = 0x80005100u;
+    {
+        Asm a(kCaller);
+        a.Prologue();
+        a.blTo(kCallee);
+        a.addi(r3, r3, 100);
+        a.Epilogue();
+        a.Finish();
+        std::vector<uint32_t> raw(a.words().size());
+        for (size_t i = 0; i < a.words().size(); ++i) raw[i] = poyo::Bswap32(a.words()[i]);
+        engine->Write(kCaller, raw.data(), raw.size() * 4);
+    }
+    {
+        // Exceed inlineMaxInstructions (16) so kCaller emits a real host `call` to kCallee
+        // and kCallee's loop emits back-edge quantum checks with a live host return frame.
+        Asm a(kCallee);
+        a.li(r3, 0);
+        a.li(r4, 40);
+        a.li(r5, 0);
+        for (int i = 0; i < 20; ++i) a.addi(r5, r5, 1);
+        const int loop = a.Label();
+        a.Bind(loop);
+        a.addi(r3, r3, 1);
+        a.addi(r4, r4, -1);
+        a.cmpwi(0, r4, 0);
+        a.bne(loop);
+        a.blr();
+        a.Finish();
+        std::vector<uint32_t> raw(a.words().size());
+        for (size_t i = 0; i < a.words().size(); ++i) raw[i] = poyo::Bswap32(a.words()[i]);
+        engine->Write(kCallee, raw.data(), raw.size() * 4);
+    }
+
+    uint32_t quantumHits = 0;
+    auto qHandler = [](poyo::State& st, void* user) noexcept -> bool {
+        auto* hits = static_cast<uint32_t*>(user);
+        ++(*hits);
+        st.remainingCycles = 15;
+        return true;
+    };
+    engine->SetQuantumHandler(qHandler, &quantumHits);
+
+    State s = NewState();
+    s.gpr[1] = 0x800F0000u;
+    s.remainingCycles = 15;
+    const poyo::RunResult res = engine->Call(s, kCaller);
+    CHECK(res.kind == ExitKind::Returned);
+    CHECK_EQ(s.gpr[3], 140u);
+    CHECK(quantumHits >= 3u);
+    // Caller's post-bl return address must not have been compiled as a separate region
+    // because the host return stack stayed intact across all in-place quantum yields.
+    const poyo::CompileStats st = engine->GetCompileStats();
+    CHECK(st.compiled <= 3u);
+}

@@ -421,3 +421,35 @@ TEST(ir_regalloc_checker_state_homes) {
         CHECK(!CheckAllocation(f, t, bad, &err));
     }
 }
+
+TEST(ir_regalloc_live_out_across_branch_terminator) {
+    // Regression test for blockEnd[b] == pos[terminator]: a loop-invariant register loaded in block 0,
+    // read at loop header `h`, and live across `body`'s back-edge branch terminator must be present in
+    // `liveAcross[branch]` so terminator temporaries (e.g. x64 fused CmpU(ConstI32(0), x)) cannot clobber it.
+    Builder b(0x100);
+    const ValueId limit = b.Get(GprReg(9));
+    const BlockId h = b.NewBlock(0x104);
+    b.Jump(h);
+    b.SetInsertBlock(h);
+    const ValueId cur = b.Add(b.Get(GprReg(23)), b.ConstI32(4));
+    b.Set(GprReg(23), cur);
+    const BlockId body = b.NewBlock(0x10C);
+    const BlockId done = b.NewBlock(0x120);
+    b.Branch(b.CrBit(b.CmpU(cur, limit), 2), done, body);
+    b.SetInsertBlock(body);
+    const ValueId x = b.And(cur, b.ConstI32(7));
+    b.Branch(b.CrBit(b.CmpU(b.ConstI32(0), x), 0), done, h);
+    b.Seal(h);
+    b.Seal(body);
+    b.Seal(done);
+    b.SetInsertBlock(done);
+    b.Exit(0x124);
+    const Function f = b.Finish();
+    const TargetRegs t = X64Regs();
+    Allocation a;
+    REQUIRE(AllocCheckRun(f, t, 41, "live-out-branch", &a));
+    if (a.loc[limit].kind == LocKind::Int) {
+        const ValueId bodyTerm = f.blocks[body].insts.back();
+        CHECK((a.liveAcross[bodyTerm].intRegs & (uint64_t{1} << a.loc[limit].reg)) != 0);
+    }
+}
