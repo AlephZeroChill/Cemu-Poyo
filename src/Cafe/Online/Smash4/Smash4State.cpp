@@ -20,7 +20,18 @@ namespace Smash4Online::Detail
 	bool g_pendingBaseCapture = false;
 	bool g_pendingLaunch = false;
 	std::atomic<bool> g_pendingForceLaunchGuest{ false };
+	std::atomic<bool> g_pendingEnterPractice{ false };
+	std::atomic<bool> g_awaitingPracticeLaunch{ false };
+	std::atomic<bool> g_inPracticeQueue{ false };
+	std::atomic<bool> g_practiceFighterActivated{ false };
+	std::atomic<bool> g_pendingExitPracticeToCss{ false };
 	std::atomic<bool> g_awaitingEnterState3{ false };
+	bool g_hasReplaceSceneIfNamed = false;
+	bool g_hasScenePush = false;
+	bool g_hasStateQueueClear = false;
+	bool g_hasStateQueuePush = false;
+	bool g_hasPracticeUpdateMatchState = false;
+	bool g_hasPracticeActivateHelpers = false;
 	std::atomic<bool> g_bootToOnlinePending{ false };
 	std::atomic<bool> g_bootToOnlineWantWifiView{ false };
 	std::atomic<int32_t> g_activeMenuViewId{ -1 };

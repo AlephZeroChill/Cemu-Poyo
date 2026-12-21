@@ -66,6 +66,11 @@ namespace Smash4Online::Addresses
 		{ 0x029ABC68u, { 0x81430144u, 0x554C103Au, 0x7D636214u, 0x7D835214u }, "MenuViewBase::addButtonEntry", false },
 		{ 0x0309A060u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C9F2378u }, "LayoutCtrl::getRootHandle", false },
 		{ 0x03268A44u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x93C10008u }, "LumenMC::dtor", false },
+		// Online Training / Waiting Room (PracticeScene) while queuing for Unranked/Ranked
+		{ 0x02FDC244u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x90010014u }, "PracticeSceneCtrl::updateMatchState", false },
+		{ 0x033B9DD4u, { 0x7C0802A6u, 0x9421FFE8u, 0x93C10010u, 0x93A1000Cu }, "SceneManager::replaceSceneIfNamed", false },
+		{ 0x030CB384u, { 0x39800000u, 0x91830008u, 0x99830010u, 0x9183000Cu }, "StateQueue::clear", false },
+		{ 0x030CB3D0u, { 0x7C0802A6u, 0x9421FFF0u, 0x93E1000Cu, 0x7C7F1B78u }, "StateQueue::push", false },
 		{ 0x029ACE04u, { 0x9421FFF0u, 0x7C0802A6u, 0xBFC10008u, 0x90010014u }, "MenuButtonSequenceScene::openView", false },
 		{ 0x02028920u, { 0x7C0802A6u, 0x9421FF58u, 0x93E100A4u, 0x93A1009Cu }, "BootSequenceScene::enterState", false },
 		{ 0x02C881D4u, { 0x9421FF40u, 0xBF2100A4u, 0x7C0802A6u, 0x7C7F1B78u }, "MenuSequenceScene::executeTransition", false },
@@ -186,8 +191,23 @@ namespace Smash4Online::Addresses
 
 	// Verified USA v304 guest RAM addresses & function VAs
 	constexpr uint32_t kVaSceneManagerReplaceScene = 0x033B9F18u;
+	constexpr uint32_t kVaSceneManagerReplaceIfNamed = 0x033B9DD4u;
+	constexpr uint32_t kVaSceneManagerPushScene = 0x033BA034u;
 	constexpr uint32_t kVaSceneManagerPopScene = 0x033BA150u;
 	constexpr uint32_t kVaSceneRequestSetName = 0x033FD92Cu;
+	constexpr uint32_t kVaStateQueueClear = 0x030CB384u;
+	constexpr uint32_t kVaStateQueuePush = 0x030CB3D0u;
+	constexpr uint32_t kVaPracticeSceneUpdateMatchState = 0x02FDC244u;
+	constexpr uint32_t kVaPracticeSceneName = 0x10020F70u;
+	constexpr uint32_t kVaSystemIngameCallSceneName = 0x10020F80u;
+	constexpr uint32_t kVaStageInit1 = 0x03014638u;
+	constexpr uint32_t kVaStageInit2 = 0x03014E28u;
+	constexpr uint32_t kVaStageSetPractice = 0x03014D3Cu;
+	constexpr uint32_t kVaStageInit3 = 0x03020B80u;
+	constexpr uint32_t kVaMatchFrameCounter = 0x10470D14u;
+	constexpr uint32_t kVaFighterForceWaitFromEntry = 0x02E47F70u;
+	constexpr uint32_t kVaFighterEnableControls = 0x02E48080u;
+	constexpr uint32_t kVaFighterSetActive = 0x02E49F94u;
 	constexpr uint32_t kVaMenuTearDown = 0x02C88190u;
 	constexpr uint32_t kVaMenuHeaderFooterDestroy = 0x029969FCu;
 	constexpr uint32_t kVaMenuWallpaperDestroy = 0x029A5400u;

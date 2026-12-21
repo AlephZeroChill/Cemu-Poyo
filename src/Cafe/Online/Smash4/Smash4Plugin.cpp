@@ -708,6 +708,7 @@ namespace Smash4Online
 					s4.onOnlineCss && s4.inRoomMode &&
 					s4.roomKickHoldSlot >= 0 && s4.roomKickHoldProgress > 0.01f;
 				return showInMatchPill ||
+				       s4.inPracticeQueue ||
 				       s4.desyncDetectedInGame ||
 				       (s4.pauseQuitHintFrames > 0) ||
 				       showCodePrompt ||

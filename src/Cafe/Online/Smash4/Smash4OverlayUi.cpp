@@ -988,6 +988,48 @@ namespace
 	}
 
 	// ---- 3. Network / Ping Telemetry Overlays ----
+	void RenderPracticeQueuePill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
+	{
+		if (!s4.inPracticeQueue)
+			return;
+
+		const std::string modeLbl = s4.modeLabel.empty() ? "ONLINE" : s4.modeLabel;
+		const std::string statusLbl = s4.statusLine.empty() ? "Searching for opponent" : s4.statusLine;
+		const char* cancelBtn = s4.localPadIsGc ? "START" : "+";
+		const float sz = v.small->FontSize * 0.86f;
+		const float bSz = sz * 0.88f;
+		const float sepW = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, "  |  ").x;
+		const float wMode = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, modeLbl.c_str()).x;
+		const float wStatus = v.small->CalcTextSizeA(sz, FLT_MAX, 0.0f, statusLbl.c_str()).x;
+		const float wHold = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, "Hold ").x;
+		const float wBtn = CalcButtonBadgeWidth(v.tiny, bSz, cancelBtn);
+		const float wTail = v.tiny->CalcTextSizeA(sz, FLT_MAX, 0.0f, " to cancel").x;
+		const float padX = 14.0f * v.sc;
+		const float pillW = wMode + sepW + wStatus + sepW + wHold + wBtn + wTail + padX * 2.0f;
+		const float badgeH = std::ceil(bSz * 1.32f);
+		const float pillH = badgeH + 12.0f * v.sc;
+		const float px0 = std::round(v.px(0.50f) - pillW * 0.5f);
+		const float py0 = std::round(v.py(0.032f));
+
+		AddTranslucentCard(v.dl, ImVec2(px0, py0), ImVec2(px0 + pillW, py0 + pillH), pillH * 0.5f, v.sc,
+			kCardFillSoft, FadeColor(kAccentAmber, 0.45f), 1.0f, 0.70f);
+
+		float tx = px0 + padX;
+		const float ty = py0 + (pillH - sz) * 0.5f;
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kAccentAmber, modeLbl.c_str());
+		tx += wMode;
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), "  |  ");
+		tx += sepW;
+		AddShadowText(v.dl, v.small, sz, ImVec2(tx, ty), kTextPrimary, statusLbl.c_str());
+		tx += wStatus;
+		v.dl->AddText(v.small, sz, ImVec2(std::round(tx), std::round(ty)), IM_COL32(110, 116, 132, 220), "  |  ");
+		tx += sepW;
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), kTextSecondary, "Hold ");
+		tx += wHold;
+		tx += DrawButtonBadge(v.dl, v.tiny, bSz, ImVec2(tx, py0 + (pillH - badgeH) * 0.5f), cancelBtn, IM_COL32(138, 52, 54, 255), kTextPrimary);
+		v.dl->AddText(v.tiny, sz, ImVec2(std::round(tx), std::round(ty)), kTextSecondary, " to cancel");
+	}
+
 	void RenderInMatchNetPill(const ViewportCtx& v, const Smash4Online::OverlayHudState& s4)
 	{
 		if (s4.state != Smash4Online::State::InMatchRollback || !s4.inMatchNet)
@@ -1225,6 +1267,7 @@ void Render(const Smash4Online::OverlayHudState& s4, const Vector2f& windowSize,
 	RenderRoomKickBar(v, s4);
 
 	// 2. Network / ping telemetry overlays
+	RenderPracticeQueuePill(v, s4);
 	RenderInMatchNetPill(v, s4);
 	RenderNetworkNotices(v, s4);
 	RenderPauseQuitHint(v, s4);
