@@ -65,6 +65,7 @@ struct alignas(64) State {
     uint64_t scratch[160];  // 0x310..0x80F (layout: src/runtime/jit_abi.h)
     uint32_t spr[1024];     // 0x810
     uint32_t sr[16];        // 0x1810: segment registers (mfsr / mtsr)
+    uint32_t reserveValue;  // 0x1850: host-endian word observed by lwarx (compared atomically by stwcx.)
 };
 
 // Architectural special-purpose register numbers used by mfspr/mtspr.
@@ -102,6 +103,7 @@ static_assert(offsetof(State, skippedCycles) == 0x30C);
 static_assert(offsetof(State, scratch) == 0x310);
 static_assert(offsetof(State, spr) == 0x810);
 static_assert(offsetof(State, sr) == 0x1810);
+static_assert(offsetof(State, reserveValue) == 0x1850);
 
 // The packed 32-bit CR (mfcr) from State::cr[8]'s internal crv encoding, and back (mtcrf).
 constexpr uint32_t GetCrField(int64_t v) noexcept {

@@ -22,6 +22,10 @@ enum class HelperId : uint16_t {
     // mfspr / mftb of TBL (268) or TBU (269), exactly as the interpreter's mfspr: one time-base read written whole
     // into State::spr[268] / spr[269], then the requested half returned. (imm = 268 or 269) -> I32
     MfTb,
+    // Host-atomic PowerPC reservation load/store-conditional (lwarx / stwcx.) so concurrent cores share spinlocks
+    // and atomic counters without lost updates.
+    Lwarx,  // (a: I32 ea) -> I32 loaded word (host endian)
+    Stwcx,  // (a: I32 ea, b: I32 val) -> I32 (1 if stored, 0 if failed)
     Count
 };
 

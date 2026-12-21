@@ -227,23 +227,43 @@ void ExecMemory(State& s, const Bus& bus, uint32_t w, Opcode op) noexcept {
 
         // --- reservation (Interpreter::lwarx / stwcxd)
         case Opcode::Lwarx: {
-            const uint32_t ea = EaX(s, w);
-            r[rd] = BusRead32(bus, ea);
+            const uint32_t aligned = EaX(s, w) & ~3u;
+            const uint32_t off = aligned & layout::kWindowMask;
+            const uint32_t beVal = __atomic_load_n(reinterpret_cast<const uint32_t*>(bus.base + off), __ATOMIC_ACQUIRE);
+            const uint32_t hostVal = Bswap32(beVal);
+            r[rd] = hostVal;
             s.reserve = 1;
-            s.reserveAddress = ea;
+            s.reserveAddress = aligned;
+            s.reserveValue = hostVal;
             break;
         }
         case Opcode::Stwcx: {
-            // Succeeds when the reservation is held for this address: store, drop the reservation, CR0 = EQ | SO.
-            // A failure leaves the reservation as it is (Dolphin's behaviour) and CR0 = SO.
-            const uint32_t ea = EaX(s, w);
-            if (s.reserve && ea == s.reserveAddress) {
-                BusWrite32(bus, ea, r[rd]);
+            // Succeeds when the reservation is held for this address and the memory word still matches lwarx.
+            // A mismatched-address failure leaves the reservation intact (Dolphin's behaviour) and sets CR0 = SO.
+            const uint32_t aligned = EaX(s, w) & ~3u;
+            bool stored = false;
+            if (s.reserve && aligned == s.reserveAddress) {
                 s.reserve = 0;
-                SetCrField(s, 0, isa::kCrEq | (XerSo(s) ? isa::kCrSo : 0u));
-            } else {
-                SetCrField(s, 0, XerSo(s) ? isa::kCrSo : 0u);
+                const uint32_t off = aligned & layout::kWindowMask;
+                const uint32_t desiredBe = Bswap32(r[rd]);
+                const uint8_t pol = __atomic_load_n(&bus.Policy()[off >> layout::kPolicyShift], __ATOMIC_RELAXED);
+                if (POYO_UNLIKELY((pol & layout::kPolicySlow) != 0)) {
+                    if (bus.slowStore) bus.slowStore(bus.user, aligned, reinterpret_cast<const uint8_t*>(&desiredBe), 4);
+                    stored = true;
+                } else {
+                    uint32_t expectedBe = Bswap32(s.reserveValue);
+                    auto* ptr = reinterpret_cast<uint32_t*>(bus.base + off);
+                    if (__atomic_compare_exchange_n(ptr, &expectedBe, desiredBe, /*weak=*/false, __ATOMIC_ACQ_REL,
+                                                    __ATOMIC_ACQUIRE)) {
+                        bus.Dirty()[off >> layout::kDirtyShift] = 1;
+                        if (POYO_UNLIKELY((pol & layout::kPolicyCode) != 0) && expectedBe != desiredBe) {
+                            if (bus.invalidate) bus.invalidate(bus.user, aligned, 4);
+                        }
+                        stored = true;
+                    }
+                }
             }
+            SetCrField(s, 0, (stored ? isa::kCrEq : 0u) | (XerSo(s) ? isa::kCrSo : 0u));
             break;
         }
 

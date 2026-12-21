@@ -58,6 +58,7 @@ inline bool SameState(const poyo::State& a, const poyo::State& b, std::string* d
     if (a.msr != b.msr) return fail("msr", a.msr, b.msr);
     if (a.reserve != b.reserve) return fail("reserve", a.reserve, b.reserve);
     if (a.reserveAddress != b.reserveAddress) return fail("reserveAddress", a.reserveAddress, b.reserveAddress);
+    if (a.reserve && a.reserveValue != b.reserveValue) return fail("reserveValue", a.reserveValue, b.reserveValue);
     if (a.srr0 != b.srr0) return fail("srr0", a.srr0, b.srr0);
     if (a.srr1 != b.srr1) return fail("srr1", a.srr1, b.srr1);
     for (int i = 0; i < 1024; ++i) {
