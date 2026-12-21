@@ -63,9 +63,16 @@ namespace Rollback
 		bool InitFromEnv();
 		bool IsConfigured() const { return m_configured.load(std::memory_order_acquire); }
 		bool IsConnected() const { return m_connected.load(std::memory_order_acquire); }
+		bool HasPeerDisconnected() const { return m_peerDisconnected.load(std::memory_order_acquire); }
+		uint64_t GetLiveStallMs() const;
+		NetHudMetrics BuildNetHudMetrics() const;
 		bool IsRoomMode() const { return m_roomMode; }
 		bool SubframeEnabled() const { return m_subframeEnabled; }
 		bool IsGCMode() const { return m_gcMode; }
+		uint8_t GcSlotMask() const { return m_gcSlotMask; }
+		bool IsSlotGC(int slot) const { return slot >= 0 && slot < kMaxNetPlayers && ((m_gcSlotMask & (1u << slot)) != 0); }
+		uint32_t GcLocalPort() const { return m_gcLocalPort; }
+		uint8_t ActiveSlotMask() const;
 		int LocalPlayer() const { return m_localPlayer; }
 		int NumPlayers() const { return m_numPlayers; }
 		int InputDelay() const { return m_inputDelay; }
@@ -89,6 +96,20 @@ namespace Rollback
 		                                               int delay, bool gcMode, uint64_t startBootFrame = 0);
 		std::optional<std::string> ConfigureDirectJoin(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
 		                                               int slot, int delay, bool gcMode, uint64_t startBootFrame = 0);
+		struct HandoverPeer
+		{
+			int slot = 0;
+			bool isLocal = false;
+			std::string host;
+			uint16_t port = 0;
+			std::string host6;
+			uint16_t port6 = 0;
+			std::string name;
+			std::string code;
+		};
+		std::optional<std::string> ConfigureMatchHandover(int localSlot, uint16_t localPort,
+		                                                  const std::vector<HandoverPeer>& peers,
+		                                                  int delay, bool gcMode, uint8_t gcSlotMask = 0);
 		std::optional<std::string> RequestDirectStart();
 		bool ShouldAutoStartAtBoundary(uint64_t bootSwapCount) const;
 		void StopSession();
@@ -151,7 +172,15 @@ namespace Rollback
 			int slot = -1;
 			std::string host;
 			uint16_t port = 0;
-			uint32_t ipv4Net = 0; // cached network-order IPv4
+			std::string host6;
+			uint16_t port6 = 0;
+			uint8_t primaryAddr[128]{};
+			uint32_t primaryLen = 0;
+			bool hasPrimary = false;
+			uint8_t altAddr[128]{};
+			uint32_t altLen = 0;
+			bool hasAlt = false;
+			bool useAlt = false;
 			int gekkoHandle = -1;
 			bool connected = false;
 			bool helloReceived = false;
@@ -168,13 +197,15 @@ namespace Rollback
 
 		bool EnsureSocketBound();
 		void RunMmEndpointProbe(const std::string& mmHost, uint16_t mmPort, const std::string& token);
-		int MatchPeerSlotByAddr(uint32_t ipv4Net, uint16_t portHost) const;
+		int MatchPeerSlotByAddr(const void* sockaddrPtr) const;
 		int FindPeerSlotByGekkoHandle(int handle) const;
 		void SendRawPacketToSlot(int slot, const void* data, size_t len);
 		void SendRawPacketBroadcast(const void* data, size_t len);
 
 		WireInput PackInput(const PadInput& p) const;
 		PadInput UnpackInput(const WireInput& w) const;
+		WireInput PackInputForSlot(const PadInput& p, int slot) const;
+		PadInput UnpackInputForSlot(const WireInput& w, int slot) const;
 		static GameCube::PadStatus WireToGCPad(const WireInput& w);
 		static WireInput GCPadToWire(const GameCube::PadStatus& gc);
 		static bool MeaningfulChange(const WireInput& prev, const WireInput& next, bool gcMode);
@@ -198,15 +229,20 @@ namespace Rollback
 
 		std::atomic<bool> m_configured{ false };
 		std::atomic<bool> m_connected{ false };
+		std::atomic<bool> m_peerDisconnected{ false };
+		std::atomic<uint64_t> m_stallStartNs{ 0 };
+		std::atomic<uint64_t> m_lastSimFrame{ 0 };
 		std::atomic<bool> m_directStartRequested{ true };
 		std::atomic<bool> m_stopRequested{ false };
 		bool m_roomMode = false;
 		bool m_subframeEnabled = true;
 		bool m_gcMode = false;
+		uint8_t m_gcSlotMask = 0; // bit s = slot s uses native GameCube PadStatus wire encoding
 		uint32_t m_gcLocalPort = 0;
 		uint64_t m_lastHwSuggestNs = 0;
 		int32_t m_hwCrossFrame = -1;
 		intptr_t m_sock = -1;
+		bool m_socketIsV6 = false;
 		bool m_wsaStarted = false;
 		int m_localPlayer = 0;
 		int m_numPlayers = 2;

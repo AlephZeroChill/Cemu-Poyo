@@ -17,6 +17,7 @@
 
 #include "Cafe/IOSU/kernel/iosu_kernel.h"
 #include "Cafe/IOSU/nn/iosu_nn_service.h"
+#include "Cafe/Rollback/Smash4Online.h"
 
 using namespace iosu::kernel;
 
@@ -92,13 +93,27 @@ void FillAccountData(const Account& account, const bool online_enabled, int inde
 	std::copy(account.GetMiiData().begin(), account.GetMiiData().end(), (uint8*)&data.miiData);
 	std::copy(account.GetMiiName().begin(), account.GetMiiName().end(), data.miiNickname);
 		
-	// if online mode is disabled, make all accounts offline
+	// if online mode is disabled, make all accounts offline — unless BrawlOnline in-game UI
+	// bypass is active for Smash 4, in which case expose a synthetic BrawlOnline network account
+	// so native Online menus unlock without requiring Nintendo otp.bin / Seeprom.bin / NNID.
 	if(!online_enabled)
 	{
-		data.isNetworkAccount = false;
-		data.principalId = 0;
-		data.simpleAddressId = 0;
-		memset(data.accountId, 0x00, sizeof(data.accountId));
+		if (Smash4Online::IsGameplayRollbackEnabled())
+		{
+			data.isNetworkAccount = true;
+			data.principalId = Smash4Online::GetSyntheticPrincipalId();
+			data.simpleAddressId = 0x31000001u; // USA
+			memset(data.accountId, 0x00, sizeof(data.accountId));
+			const std::string accId = Smash4Online::GetSyntheticAccountId();
+			std::memcpy(data.accountId, accId.data(), std::min(accId.size(), sizeof(data.accountId) - 1));
+		}
+		else
+		{
+			data.isNetworkAccount = false;
+			data.principalId = 0;
+			data.simpleAddressId = 0;
+			memset(data.accountId, 0x00, sizeof(data.accountId));
+		}
 	}
 }
 
@@ -550,6 +565,18 @@ namespace iosu
 				return ACTResult_AccountDoesNotExist;
 			if (!account->IsNetworkAccount())
 				return ACTResult_NotANetworkAccount;
+			if (!ActiveSettings::IsOnlineEnabled() && Smash4Online::IsGameplayRollbackEnabled())
+			{
+				if (tokenLen != sizeof(NexToken))
+					return ACTResult_OutOfRange;
+				NexToken fakeTok{};
+				std::strncpy(fakeTok.token, "brawlonline", sizeof(fakeTok.token) - 1);
+				std::strncpy(fakeTok.nexPassword, "brawlonline", sizeof(fakeTok.nexPassword) - 1);
+				std::strncpy(fakeTok.host, "127.0.0.1", sizeof(fakeTok.host) - 1);
+				fakeTok.port = 0;
+				memcpy(tokenOut, &fakeTok, sizeof(NexToken));
+				return ACTResult_Ok;
+			}
 			cemu_assert_debug(ActiveSettings::IsOnlineEnabled());
 			if (tokenLen != sizeof(NexToken))
 				return ACTResult_OutOfRange;
@@ -581,6 +608,18 @@ namespace iosu
 				return ACTResult_AccountDoesNotExist;
 			if (!account->IsNetworkAccount())
 				return ACTResult_NotANetworkAccount;
+			if (!ActiveSettings::IsOnlineEnabled() && Smash4Online::IsGameplayRollbackEnabled())
+			{
+				if (tokenLen != sizeof(NexToken))
+					return ACTResult_OutOfRange;
+				NexToken fakeTok{};
+				std::strncpy(fakeTok.token, "brawlonline", sizeof(fakeTok.token) - 1);
+				std::strncpy(fakeTok.nexPassword, "brawlonline", sizeof(fakeTok.nexPassword) - 1);
+				std::strncpy(fakeTok.host, "127.0.0.1", sizeof(fakeTok.host) - 1);
+				fakeTok.port = 0;
+				memcpy(tokenOut, &fakeTok, sizeof(NexToken));
+				return ACTResult_Ok;
+			}
 			cemu_assert_debug(ActiveSettings::IsOnlineEnabled());
 			if (tokenLen < IndependentTokenMaxLength)
 				return ACTResult_OutOfRange;

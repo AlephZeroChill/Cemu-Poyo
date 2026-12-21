@@ -128,6 +128,12 @@ add_library(CemuCafe
   Rollback/RollbackHarness.h
   Rollback/RollbackNet.cpp
   Rollback/RollbackNet.h
+  Rollback/Smash4Online.cpp
+  Rollback/Smash4Online.h
+  Rollback/Smash4OverlayUi.cpp
+  Rollback/Smash4OverlayUi.h
+  Rollback/Smash4Persistence.cpp
+  Rollback/Smash4Persistence.h
   HW/Latte/Core/LattePerformanceMonitor.cpp
   HW/Latte/Core/LattePerformanceMonitor.h
   HW/Latte/Core/LattePM4.h
@@ -664,6 +670,16 @@ else()
 	set(glslang_target "glslang::glslang")
 endif()
 
+add_library(CemuBrawlOnlineCore STATIC
+  Rollback/BrawlOnlineCoreAdapter.cpp
+  Rollback/BrawlOnlineCoreAdapter.h
+)
+target_include_directories(CemuBrawlOnlineCore PRIVATE "../")
+if(CEMU_HAS_BRAWL_ONLINE_CORE)
+  target_compile_definitions(CemuBrawlOnlineCore PRIVATE CEMU_HAS_BRAWL_ONLINE_CORE=1)
+  target_link_libraries(CemuBrawlOnlineCore PRIVATE brawl_online_core_standalone)
+endif()
+
 target_link_libraries(CemuCafe PRIVATE
 	CemuCommon
   CemuGui
@@ -676,6 +692,7 @@ target_link_libraries(CemuCafe PRIVATE
   poyo_runtime
   GekkoNet
   brawlonline::enet
+  CemuBrawlOnlineCore
   zstd::zstd
   ${glslang_target}
   PUBLIC
