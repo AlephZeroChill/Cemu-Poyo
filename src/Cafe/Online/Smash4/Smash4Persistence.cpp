@@ -1,4 +1,4 @@
-#include "Cafe/Rollback/Smash4Persistence.h"
+#include "Cafe/Online/Smash4/Smash4Persistence.h"
 
 #include <picojson.h>
 

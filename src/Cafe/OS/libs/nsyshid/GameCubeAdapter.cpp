@@ -2,7 +2,7 @@
 
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "config/CemuConfig.h"
 #include "input/InputManager.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
@@ -272,7 +272,7 @@ namespace nsyshid
 		if (const char* e = std::getenv("CEMU_GC_P1_SCRIPT"); e && e[0])
 			return true;
 		// Guarantee identical nsyshid WUP-028 & BaseSnapshot topology across peers during Smash 4 Online / Netplay!
-		if (Smash4Online::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
+		if (OnlinePlugin::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
 			return true;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		// Auto-attach emulated WUP-028 if a physical USB GameCube adapter is currently connected.
@@ -408,7 +408,7 @@ namespace nsyshid
 		if (anyRollbackGC)
 		{
 			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
-				Smash4Online::FilterGCAdapterPorts(outPorts);
+				OnlinePlugin::FilterGCAdapterPorts(outPorts);
 			return;
 		}
 
@@ -444,7 +444,7 @@ namespace nsyshid
 			if (SampleLocalHostPad(p, pad, mapFallback))
 				outPorts[p] = pad;
 		}
-		Smash4Online::FilterGCAdapterPorts(outPorts);
+		OnlinePlugin::FilterGCAdapterPorts(outPorts);
 	}
 
 	void GameCubeAdapterDevice::ForwardPortRumble(uint32 port, bool rumble)

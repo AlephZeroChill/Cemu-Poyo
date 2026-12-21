@@ -12,7 +12,7 @@
 #include "Cafe/IOSU/nn/iosu_nn_service.h"
 #include "Common/socket.h"
 #include "Common/CafeString.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 
 std::mutex g_friend_notification_mutex;
 std::vector< std::pair<std::string, int> > g_friend_notifications;
@@ -595,7 +595,7 @@ namespace iosu
 					return FPResult_InvalidIPCParam;
 				if (!ActiveSettings::IsOnlineEnabled())
 				{
-					if (Smash4Online::IsGameplayRollbackEnabled())
+					if (OnlinePlugin::IsGameplayRollbackEnabled())
 						fpdClient->hasLoggedIn = true;
 					// not online, fail immediately (or succeed cleanly in BrawlOnline bypass mode)
 					return FPResult_Ok; // Splatoon expects this to always return success otherwise it will softlock. This should be FPResult_Aborted?
@@ -619,7 +619,7 @@ namespace iosu
 				if(numVecIn != 0 || numVecOut != 1)
 					return FPResult_InvalidIPCParam;
 				bool isOnline = g_fpd.nexFriendSession ? g_fpd.nexFriendSession->isOnline() : false;
-				if (!isOnline && Smash4Online::IsGameplayRollbackEnabled())
+				if (!isOnline && OnlinePlugin::IsGameplayRollbackEnabled())
 					isOnline = true;
 				return WriteValueOutput<uint32be>(vecOut, isOnline?1:0);
 			}

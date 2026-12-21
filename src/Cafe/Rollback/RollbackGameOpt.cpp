@@ -1,5 +1,5 @@
 #include "Cafe/Rollback/RollbackGameOpt.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/RPL/rpl.h"
@@ -335,7 +335,7 @@ namespace RollbackGameOpt
 	void ApplyBootPatches()
 	{
 		ApplySmash4LoopTopPatch();
-		Smash4Online::OnTitleLoaded();
+		OnlinePlugin::OnTitleLoaded();
 		g_bootToCssApplied.store(false, std::memory_order_relaxed);
 		g_competitiveRulesApplied.store(false, std::memory_order_relaxed);
 

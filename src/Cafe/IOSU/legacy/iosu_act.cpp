@@ -17,7 +17,7 @@
 
 #include "Cafe/IOSU/kernel/iosu_kernel.h"
 #include "Cafe/IOSU/nn/iosu_nn_service.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 
 using namespace iosu::kernel;
 
@@ -98,13 +98,13 @@ void FillAccountData(const Account& account, const bool online_enabled, int inde
 	// so native Online menus unlock without requiring Nintendo otp.bin / Seeprom.bin / NNID.
 	if(!online_enabled)
 	{
-		if (Smash4Online::IsGameplayRollbackEnabled())
+		if (OnlinePlugin::IsGameplayRollbackEnabled())
 		{
 			data.isNetworkAccount = true;
-			data.principalId = Smash4Online::GetSyntheticPrincipalId();
+			data.principalId = OnlinePlugin::GetSyntheticPrincipalId();
 			data.simpleAddressId = 0x31000001u; // USA
 			memset(data.accountId, 0x00, sizeof(data.accountId));
-			const std::string accId = Smash4Online::GetSyntheticAccountId();
+			const std::string accId = OnlinePlugin::GetSyntheticAccountId();
 			std::memcpy(data.accountId, accId.data(), std::min(accId.size(), sizeof(data.accountId) - 1));
 		}
 		else
@@ -565,7 +565,7 @@ namespace iosu
 				return ACTResult_AccountDoesNotExist;
 			if (!account->IsNetworkAccount())
 				return ACTResult_NotANetworkAccount;
-			if (!ActiveSettings::IsOnlineEnabled() && Smash4Online::IsGameplayRollbackEnabled())
+			if (!ActiveSettings::IsOnlineEnabled() && OnlinePlugin::IsGameplayRollbackEnabled())
 			{
 				if (tokenLen != sizeof(NexToken))
 					return ACTResult_OutOfRange;
@@ -608,7 +608,7 @@ namespace iosu
 				return ACTResult_AccountDoesNotExist;
 			if (!account->IsNetworkAccount())
 				return ACTResult_NotANetworkAccount;
-			if (!ActiveSettings::IsOnlineEnabled() && Smash4Online::IsGameplayRollbackEnabled())
+			if (!ActiveSettings::IsOnlineEnabled() && OnlinePlugin::IsGameplayRollbackEnabled())
 			{
 				if (tokenLen != sizeof(NexToken))
 					return ACTResult_OutOfRange;

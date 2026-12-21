@@ -4,7 +4,7 @@
 #include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
@@ -506,7 +506,7 @@ namespace Rollback
 				out.rawGC = GameCube::PadStatus::Neutral();
 				return out;
 			}
-			const auto activeSrc = Smash4Online::GetActiveLocalPadSource();
+			const auto activeSrc = OnlinePlugin::GetActiveLocalPadSource();
 			auto sampleVpad0 = [&]() -> bool {
 				if (const auto controller = InputManager::instance().get_vpad_controller(0))
 				{
@@ -548,7 +548,7 @@ namespace Rollback
 				}
 				return false;
 			};
-			if (activeSrc == Smash4Online::LocalPadSource::Kpad)
+			if (activeSrc == OnlinePlugin::LocalPadSource::Kpad)
 			{
 				if (!sampleWpad0())
 					sampleVpad0();
@@ -1120,7 +1120,7 @@ namespace Rollback
 
 	void ShutdownAll()
 	{
-		Smash4Online::Shutdown();
+		OnlinePlugin::Shutdown();
 		g_baseRam.Clear();
 		g_net.Shutdown();
 		RollbackHarness::Shutdown();
@@ -1267,10 +1267,10 @@ namespace Rollback
 			ClearReplayRecording();
 			uint64_t ramHash0 = 0;
 			uint64_t thrHash0 = 0;
-			if (Smash4Online::IsGameplayRollbackEnabled())
+			if (OnlinePlugin::IsGameplayRollbackEnabled())
 			{
-				Smash4Online::ReseedMatchPrngNow();
-				ramHash0 = static_cast<uint64_t>(Smash4Online::ComputeGameplayChecksum(0));
+				OnlinePlugin::ReseedMatchPrngNow();
+				ramHash0 = static_cast<uint64_t>(OnlinePlugin::ComputeGameplayChecksum(0));
 				thrHash0 = 0ULL;
 			}
 			else
@@ -1295,8 +1295,8 @@ namespace Rollback
 				if (g_replayPlaybackActive)
 					g_replayPlaybackMismatches = 0;
 			}
-			if (isReplay && Smash4Online::IsGameplayRollbackEnabled())
-				Smash4Online::ReseedMatchPrngNow();
+			if (isReplay && OnlinePlugin::IsGameplayRollbackEnabled())
+				OnlinePlugin::ReseedMatchPrngNow();
 			FrameSnapshot s0 = TakeSnapshotSlot();
 			CaptureSnapshot(s0, coreIndex, false);
 			g_history.push_back(std::move(s0));
@@ -1401,7 +1401,7 @@ namespace Rollback
 			auto& c = g_replayRing[g_replayCommittedNext % g_replayRing.size()];
 			if (c.valid && c.frame == static_cast<uint32_t>(g_replayCommittedNext))
 			{
-				Smash4Online::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
+				OnlinePlugin::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
 				c.valid = false;
 			}
 			++g_replayCommittedNext;
@@ -1655,11 +1655,11 @@ namespace Rollback
 		}
 
 		// Honor Smash4Online Gameplay-Only Rollback transitions cleanly off all guest fiber stacks
-		Smash4Online::OnFrameBoundary(coreIndex);
+		OnlinePlugin::OnFrameBoundary(coreIndex);
 
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
-			if (g_net.IsConfigured() && !Smash4Online::IsGameplayRollbackEnabled())
+			if (g_net.IsConfigured() && !OnlinePlugin::IsGameplayRollbackEnabled())
 			{
 				if (!g_net.ShouldAutoStartAtBoundary(g_bootSwapCount))
 					return;
@@ -1802,9 +1802,9 @@ namespace Rollback
 					}
 				}
 			}
-			if (hasCheck && Smash4Online::IsGameplayRollbackEnabled())
+			if (hasCheck && OnlinePlugin::IsGameplayRollbackEnabled())
 			{
-				const uint32_t actualChk = Smash4Online::ComputeGameplayChecksum(static_cast<int32_t>(checkFrame));
+				const uint32_t actualChk = OnlinePlugin::ComputeGameplayChecksum(static_cast<int32_t>(checkFrame));
 				if (actualChk != expectedChk)
 				{
 					std::lock_guard lk(g_replayPlayMtx);
@@ -1830,7 +1830,7 @@ namespace Rollback
 			{
 				cemuLog_log(LogType::Force, "[Smash4Replay] Playback COMPLETE (frames={}, mismatches={}) — returning to CSS",
 					playTotal, playMismatches);
-				Smash4Online::RequestReturnToCss();
+				OnlinePlugin::RequestReturnToCss();
 			}
 			FrameSnapshot snap = TakeSnapshotSlot();
 			CaptureSnapshot(snap, coreIndex, true);
@@ -1854,13 +1854,13 @@ namespace Rollback
 				}
 				const uint64_t rh = g_cow.GetRamXorHash();
 				g_lastMatchRamHashAtomic.store(rh, std::memory_order_release);
-				const bool recordReplayFrame = (frame >= 0 && Smash4Online::IsGameplayRollbackEnabled() &&
+				const bool recordReplayFrame = (frame >= 0 && OnlinePlugin::IsGameplayRollbackEnabled() &&
 				                                g_hasActiveNetOp && g_activeNetOp.frame == frame);
 				uint32_t computedChk = 0;
 				if (checksumOut || recordReplayFrame)
 				{
-					if (Smash4Online::IsGameplayRollbackEnabled())
-						computedChk = Smash4Online::ComputeGameplayChecksum(frame);
+					if (OnlinePlugin::IsGameplayRollbackEnabled())
+						computedChk = OnlinePlugin::ComputeGameplayChecksum(frame);
 					else if (checksumOut)
 					{
 						const uint64_t th = coreinit::Rollback_HashThreads();
@@ -1876,7 +1876,7 @@ namespace Rollback
 					e.valid = true;
 					e.frame = static_cast<uint32_t>(uFrame);
 					e.activeSlotMask = g_activeNetOp.activeSlotMask;
-					e.gcSlotMask = Smash4Online::GetGcSlotMask();
+					e.gcSlotMask = OnlinePlugin::GetGcSlotMask();
 					for (int s = 0; s < 4; ++s)
 					{
 						e.inputs[s] = g_activeNetOp.inputs[s];
@@ -1893,7 +1893,7 @@ namespace Rollback
 						auto& c = g_replayRing[g_replayCommittedNext % g_replayRing.size()];
 						if (c.valid && c.frame == static_cast<uint32_t>(g_replayCommittedNext))
 						{
-							Smash4Online::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
+							OnlinePlugin::OnConfirmedReplayFrame(c.frame, c.activeSlotMask, c.gcSlotMask, c.inputs, c.gcInputs, c.checksum);
 							c.valid = false;
 						}
 						++g_replayCommittedNext;

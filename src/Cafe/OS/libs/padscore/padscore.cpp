@@ -3,7 +3,7 @@
 #include "Cafe/OS/libs/padscore/padscore.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
-#include "Cafe/Rollback/Smash4Online.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -115,12 +115,9 @@ static bool IsVirtualRollbackProChannel(uint32 channel, int& outRollbackSlot)
 		return false;
 	if (Rollback::IsNetConnected() && (Rollback::GetNetActiveSlotMask() & slotBit) != 0)
 		return true;
-	const auto s4st = Smash4Online::GetState();
-	if (Smash4Online::IsGameplayRollbackEligible() &&
-	    (s4st == Smash4Online::State::LaunchingMatch || s4st == Smash4Online::State::InMatchRollback) &&
-	    (Smash4Online::GetActiveHumanSlotMask() & slotBit) != 0)
+	if (OnlinePlugin::IsMatchActiveForSlot(slotBit))
 		return true;
-	if (!Smash4Online::IsGameplayRollbackEnabled())
+	if (!OnlinePlugin::IsGameplayRollbackEnabled())
 		return (channel == 0 && Rollback::IsNetEnabled());
 	return false;
 }
@@ -645,7 +642,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		float rx = rbPad.rx;
 		float ry = rbPad.ry;
 		if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
-			Smash4Online::FilterKpadInput(channel, kWAPDevURCC, hold, trig, release, lx, ly, rx, ry);
+			OnlinePlugin::FilterKpadInput(channel, kWAPDevURCC, hold, trig, release, lx, ly, rx, ry);
 		samplingBufs->ex_status.uc.hold = hold;
 		samplingBufs->ex_status.uc.trig = trig;
 		samplingBufs->ex_status.uc.release = release;
@@ -698,7 +695,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		uint32 r = samplingBufs->ex_status.cl.release;
 		float lx = samplingBufs->ex_status.cl.lstick.x, ly = samplingBufs->ex_status.cl.lstick.y;
 		float rx = samplingBufs->ex_status.cl.rstick.x, ry = samplingBufs->ex_status.cl.rstick.y;
-		if (Smash4Online::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
 		{
 			samplingBufs->ex_status.cl.hold = h;
 			samplingBufs->ex_status.cl.trig = t;
@@ -716,7 +713,7 @@ sint32 _KPADRead(uint32 channel, KPADStatus_t* samplingBufs, uint32 length, bety
 		uint32 r = samplingBufs->ex_status.uc.release;
 		float lx = samplingBufs->ex_status.uc.lstick.x, ly = samplingBufs->ex_status.uc.lstick.y;
 		float rx = samplingBufs->ex_status.uc.rstick.x, ry = samplingBufs->ex_status.uc.rstick.y;
-		if (Smash4Online::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
+		if (OnlinePlugin::FilterKpadInput(static_cast<int>(channel), samplingBufs->devType, h, t, r, lx, ly, rx, ry))
 		{
 			samplingBufs->ex_status.uc.hold = h;
 			samplingBufs->ex_status.uc.trig = t;
