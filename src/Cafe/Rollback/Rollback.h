@@ -24,6 +24,18 @@ namespace Rollback
 
 	// True when networked rollback (CEMU_NET_PEER) is configured.
 	bool IsNetEnabled();
+	// Live rollback session & controller slot accessors (used by vpad/padscore/nsyshid/nn_hpad/Smash4Online).
+	bool IsNetConnected();
+	bool IsSessionRunning();
+	int GetLocalPlayerSlot();
+	int GetNetNumPlayers();
+	uint8_t GetNetActiveSlotMask();
+	bool IsGCMode();
+	uint8_t GetGCModeSlotMask();
+	uint32_t GetLocalGCPhysicalPort();
+	int GetEffectiveInputDelay();
+	void SetUserInputDelay(int delay);
+	bool ShouldDeliverHostRumbleForSlot(int guestRollbackSlot);
 
 	// Initialize deterministic virtual clock from boot (frame 0) when networked rollback is active.
 	void InitDeterministicBootClock();
@@ -93,6 +105,47 @@ namespace Rollback
 	void FillHarnessRollbackTimings(picojson::object& out);
 	void ShutdownAll();
 
+	// ---- Gameplay-Only Rollback (Layer A: BaseSnapshot + per-match engage/disengage) ----
+	// All four lifecycle calls execute on g_idleLoopFiber[0] inside HandleBoundary().
+	bool CaptureBaseSnapshot(int32_t coreIndex);
+	bool HasBaseSnapshot();
+	bool RestoreBaseSnapshot(int32_t& coreIndex);
+	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession);
+	void DisengageGameplayMatchRollback();
+	uint64_t GetCurrentMatchRamHash();
+	uint64_t GetCachedMatchRamHash();
+	struct NetHudMetrics
+	{
+		bool connected = false;
+		bool peerDisconnected = false;
+		int localSlot = 0;
+		std::string remoteName;
+		std::string remoteCode;
+		int avgPingMs = -1;
+		uint64_t maxRollbackDepth = 0;
+		uint64_t rollbacksTriggered = 0;
+		int inputDelay = 0;
+		uint64_t desyncs = 0;
+		uint64_t simFrame = 0;
+		uint64_t stallMs = 0;
+	};
+	NetHudMetrics GetNetHudMetrics();
+	bool HasPeerDisconnected();
+	struct GameplayNetPeer
+	{
+		int slot = 0;
+		bool isLocal = false;
+		std::string host;
+		uint16_t port = 0;
+		std::string host6;
+		uint16_t port6 = 0;
+		std::string name;
+		std::string code;
+	};
+	std::optional<std::string> ConfigureGameplayNetHandover(int localSlot, uint16_t localPort,
+	                                                        const std::vector<GameplayNetPeer>& peers,
+	                                                        int delay, bool gcMode, uint8_t gcSlotMask = 0);
+
 	// Returns true and writes deterministic input for (simFrame, channel) when rollback input override is active.
 	// Buttons use VPAD bitmask (0x8000=A, 0x4000=B, 0x2000=X, 0x1000=Y, etc.); stick in [-1, 1].
 	struct PadInput
@@ -109,6 +162,20 @@ namespace Rollback
 	};
 	bool TryGetRollbackInput(int32_t channel, PadInput& out);
 	bool TryGetRollbackGCInput(int32_t port, GameCube::PadStatus& out);
+
+	struct ReplayPlaybackFrame
+	{
+		uint32_t frame = 0;
+		uint8_t portsMask = 0;
+		uint32_t checksum = 0;
+		std::array<PadInput, 4> inputs{};
+		std::array<GameCube::PadStatus, 4> gcInputs{};
+	};
+	void SetReplayPlayback(bool active, uint8_t portsMask, uint8_t gcSlotMask, std::vector<ReplayPlaybackFrame> frames);
+	bool IsReplayPlaybackActive() noexcept;
+	void GetReplayPlaybackStats(bool& active, uint32_t& totalFrames, uint32_t& mismatches);
+	void FlushReplayRecording();
+	void ClearReplayRecording();
 
 	// ---- Subsystem snapshot hooks (implemented by each subsystem, invoked by Rollback) ----
 	struct ThreadSubsystemSnapshot

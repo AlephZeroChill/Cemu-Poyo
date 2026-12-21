@@ -2,6 +2,7 @@
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
 #include "Cafe/Rollback/Rollback.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/HW/MMU/MMU.h"
@@ -668,6 +669,7 @@ namespace RollbackHarness
 					errOut = "renderer not initialized";
 					return false;
 				}
+				const bool includeOverlay = GetBoolArg(args, "include_overlay", false);
 				const uint64_t timeoutMs = static_cast<uint64_t>(std::max(1000.0, GetNumArg(args, "timeout_ms", 10000.0)));
 				struct ShotSync
 				{
@@ -692,7 +694,7 @@ namespace RollbackHarness
 					}
 					sync->cv.notify_all();
 					return std::nullopt;
-				});
+				}, includeOverlay);
 				std::unique_lock lk(sync->mtx);
 				if (!sync->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] { return sync->done; }))
 				{
@@ -796,6 +798,12 @@ namespace RollbackHarness
 			{
 				Rollback::FillHarnessRollbackTimings(res);
 				return true;
+			}
+
+			if (const auto pluginRes = OnlinePlugin::HandleHarnessCommand(cmd, args, res, errOut);
+			    pluginRes != OnlinePlugin::HarnessResult::Unhandled)
+			{
+				return pluginRes == OnlinePlugin::HarnessResult::Ok;
 			}
 
 			if (cmd == "log_mark")

@@ -1,5 +1,6 @@
 #include "Cafe/OS/common/OSCommon.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
+#include "Cafe/Online/OnlinePlugin.h"
 
 namespace coreinit
 {
@@ -91,6 +92,9 @@ namespace coreinit
 
 	void OSTicksToCalendarTime(uint64 ticks, OSCalendarTime_t* calenderStruct)
 	{
+		uint64_t detTicks = 0;
+		if (OnlinePlugin::GetDeterministicCalendarTicks(detTicks))
+			ticks = detTicks;
 		uint64 tSubSecondTicks = ticks % ESPRESSO_TIMER_CLOCK;
 		uint64 tSeconds = ticks / ESPRESSO_TIMER_CLOCK;
 

@@ -3,6 +3,7 @@
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/Account/Account.h"
 #include "Cafe/Rollback/BrawlOnlineBridge.h"
+#include "Cafe/Online/OnlinePlugin.h"
 #include "config/CemuConfig.h"
 #include "config/ActiveSettings.h"
 #include "WindowSystem.h"
@@ -568,8 +569,9 @@ void LatteOverlay_render(bool pad_view)
 {
 	const auto& config = GetConfig();
 	const auto brawlHud = !pad_view ? BrawlOnline::GetHudSnapshot() : BrawlOnline::HudSnapshot{};
-	const bool showBrawlHud = brawlHud.active;
-	if (!showBrawlHud && config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
+	const bool showBrawlHud = brawlHud.active && !OnlinePlugin::IsOverlayActive(pad_view);
+	const bool showOnlineOverlay = OnlinePlugin::WantsOverlayRender(pad_view);
+	if (!showBrawlHud && !showOnlineOverlay && config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
 		return;
 
 	sint32 w = 0, h = 0;
@@ -587,6 +589,8 @@ void LatteOverlay_render(bool pad_view)
 
 	if (showBrawlHud)
 		LatteOverlay_RenderBrawlOnlineHud(brawlHud, 14.0f * fontDPIScale);
+	if (showOnlineOverlay)
+		OnlinePlugin::RenderOverlay(window_size.x, window_size.y, 15.0f * fontDPIScale);
 
 	if (config.overlay.position == ScreenPosition::kDisabled && config.notification.position == ScreenPosition::kDisabled)
 		return;

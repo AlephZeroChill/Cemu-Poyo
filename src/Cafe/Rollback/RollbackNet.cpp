@@ -1,5 +1,7 @@
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Rollback/RollbackGameOpt.h"
+#include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
 #include "Cafe/CafeSystem.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
 #include "Cemu/Logging/CemuLogging.h"
@@ -69,27 +71,129 @@ namespace Rollback
 		// Active instance pointer for GekkoNetAdapter C callbacks
 		RollbackNet* g_activeNet = nullptr;
 
-		inline bool ParseIPv4(const std::string& host, uint32_t& outNetOrder)
+		inline bool ParseEndpointToSockaddr(const std::string& rawHost, uint16_t port, bool sockIsV6,
+		                                    uint8_t outAddr[128], uint32_t& outLen)
 		{
-			in_addr addr{};
-			if (::inet_pton(AF_INET, host.c_str(), &addr) == 1)
+			if (rawHost.empty() || port == 0)
+				return false;
+			std::string host = rawHost;
+			if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+				host = host.substr(1, host.size() - 2);
+			std::memset(outAddr, 0, 128);
+
+			in6_addr v6{};
+			if (::inet_pton(AF_INET6, host.c_str(), &v6) == 1)
 			{
-				outNetOrder = addr.s_addr;
+				if (!sockIsV6)
+					return false;
+				auto* sin6 = reinterpret_cast<sockaddr_in6*>(outAddr);
+				sin6->sin6_family = AF_INET6;
+				sin6->sin6_port = htons(port);
+				sin6->sin6_addr = v6;
+				outLen = sizeof(sockaddr_in6);
 				return true;
 			}
-			// Fallback DNS resolution for hostnames (e.g. "localhost")
+
+			in_addr v4{};
+			if (::inet_pton(AF_INET, host.c_str(), &v4) == 1)
+			{
+				if (sockIsV6)
+				{
+					auto* sin6 = reinterpret_cast<sockaddr_in6*>(outAddr);
+					sin6->sin6_family = AF_INET6;
+					sin6->sin6_port = htons(port);
+					sin6->sin6_addr.s6_addr[10] = 0xFF;
+					sin6->sin6_addr.s6_addr[11] = 0xFF;
+					std::memcpy(sin6->sin6_addr.s6_addr + 12, &v4.s_addr, 4);
+					outLen = sizeof(sockaddr_in6);
+				}
+				else
+				{
+					auto* sin = reinterpret_cast<sockaddr_in*>(outAddr);
+					sin->sin_family = AF_INET;
+					sin->sin_port = htons(port);
+					sin->sin_addr = v4;
+					outLen = sizeof(sockaddr_in);
+				}
+				return true;
+			}
+
 			addrinfo hints{};
-			hints.ai_family = AF_INET;
+			hints.ai_family = sockIsV6 ? AF_UNSPEC : AF_INET;
 			hints.ai_socktype = SOCK_DGRAM;
 			addrinfo* res = nullptr;
 			if (::getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res)
 			{
-				const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
-				outNetOrder = sin->sin_addr.s_addr;
+				bool ok = false;
+				for (addrinfo* cur = res; cur && !ok; cur = cur->ai_next)
+				{
+					if (cur->ai_family == AF_INET6 && sockIsV6)
+					{
+						auto* sin6 = reinterpret_cast<sockaddr_in6*>(outAddr);
+						*sin6 = *reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+						sin6->sin6_port = htons(port);
+						outLen = sizeof(sockaddr_in6);
+						ok = true;
+					}
+					else if (cur->ai_family == AF_INET)
+					{
+						const auto* src4 = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+						if (sockIsV6)
+						{
+							auto* sin6 = reinterpret_cast<sockaddr_in6*>(outAddr);
+							sin6->sin6_family = AF_INET6;
+							sin6->sin6_port = htons(port);
+							sin6->sin6_addr.s6_addr[10] = 0xFF;
+							sin6->sin6_addr.s6_addr[11] = 0xFF;
+							std::memcpy(sin6->sin6_addr.s6_addr + 12, &src4->sin_addr.s_addr, 4);
+							outLen = sizeof(sockaddr_in6);
+						}
+						else
+						{
+							auto* sin = reinterpret_cast<sockaddr_in*>(outAddr);
+							*sin = *src4;
+							sin->sin_port = htons(port);
+							outLen = sizeof(sockaddr_in);
+						}
+						ok = true;
+					}
+				}
 				::freeaddrinfo(res);
+				return ok;
+			}
+			return false;
+		}
+
+		inline bool ExtractCanonicalAddr(const void* saPtr, uint8_t outV6[16], uint16_t& outPort)
+		{
+			const auto* sa = reinterpret_cast<const sockaddr*>(saPtr);
+			std::memset(outV6, 0, 16);
+			if (sa->sa_family == AF_INET6)
+			{
+				const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(saPtr);
+				std::memcpy(outV6, sin6->sin6_addr.s6_addr, 16);
+				outPort = ntohs(sin6->sin6_port);
+				return true;
+			}
+			if (sa->sa_family == AF_INET)
+			{
+				const auto* sin = reinterpret_cast<const sockaddr_in*>(saPtr);
+				outV6[10] = 0xFF;
+				outV6[11] = 0xFF;
+				std::memcpy(outV6 + 12, &sin->sin_addr.s_addr, 4);
+				outPort = ntohs(sin->sin_port);
 				return true;
 			}
 			return false;
+		}
+
+		inline bool CanonicalAddrsEqual(const void* aPtr, const void* bPtr)
+		{
+			uint8_t a6[16]{}, b6[16]{};
+			uint16_t ap = 0, bp = 0;
+			if (!ExtractCanonicalAddr(aPtr, a6, ap) || !ExtractCanonicalAddr(bPtr, b6, bp))
+				return false;
+			return ap == bp && std::memcmp(a6, b6, 16) == 0;
 		}
 
 		std::string DetectLanIp()
@@ -134,9 +238,9 @@ namespace Rollback
 			return 0;
 		}
 
-		inline int StickBucketGC(int16_t raw) noexcept
+		inline int StickBucketGC(int16_t centered) noexcept
 		{
-			const int d = static_cast<int>(raw) - static_cast<int>(GameCube::kMainStickCenter);
+			const int d = static_cast<int>(centered);
 			if (d <= -80) return -3;
 			if (d <= -65) return -2;
 			if (d <= -28) return -1;
@@ -201,14 +305,27 @@ namespace Rollback
 		}
 	}
 
+	uint8_t RollbackNet::ActiveSlotMask() const
+	{
+		uint8_t mask = 0;
+		std::lock_guard lk(m_metaMtx);
+		for (int i = 0; i < kMaxNetPlayers; ++i)
+		{
+			if (m_peers[i].active)
+				mask |= static_cast<uint8_t>(1u << i);
+		}
+		return mask;
+	}
+
 	RollbackNet::WireInput RollbackNet::GCPadToWire(const GameCube::PadStatus& gc)
 	{
+		// Zero-center GC sticks so all-zero WireInput{} is exact neutral for BOTH VPAD/Pro and GC.
 		WireInput w{};
 		w.buttons = static_cast<uint32_t>(gc.buttons & GameCube::BTN_MASK);
-		w.lx = static_cast<int16_t>(gc.stickX);
-		w.ly = static_cast<int16_t>(gc.stickY);
-		w.rx = static_cast<int16_t>(gc.cStickX);
-		w.ry = static_cast<int16_t>(gc.cStickY);
+		w.lx = static_cast<int16_t>(static_cast<int>(gc.stickX) - 128);
+		w.ly = static_cast<int16_t>(static_cast<int>(gc.stickY) - 128);
+		w.rx = static_cast<int16_t>(static_cast<int>(gc.cStickX) - 128);
+		w.ry = static_cast<int16_t>(static_cast<int>(gc.cStickY) - 128);
 		w.tl = gc.triggerL;
 		w.tr = gc.triggerR;
 		return w;
@@ -218,18 +335,18 @@ namespace Rollback
 	{
 		GameCube::PadStatus gc = GameCube::PadStatus::Neutral();
 		gc.buttons = static_cast<uint16_t>(w.buttons & GameCube::BTN_MASK);
-		gc.stickX = static_cast<uint8_t>(std::clamp<int>(w.lx, 0, 255));
-		gc.stickY = static_cast<uint8_t>(std::clamp<int>(w.ly, 0, 255));
-		gc.cStickX = static_cast<uint8_t>(std::clamp<int>(w.rx, 0, 255));
-		gc.cStickY = static_cast<uint8_t>(std::clamp<int>(w.ry, 0, 255));
+		gc.stickX = static_cast<uint8_t>(std::clamp<int>(128 + w.lx, 0, 255));
+		gc.stickY = static_cast<uint8_t>(std::clamp<int>(128 + w.ly, 0, 255));
+		gc.cStickX = static_cast<uint8_t>(std::clamp<int>(128 + w.rx, 0, 255));
+		gc.cStickY = static_cast<uint8_t>(std::clamp<int>(128 + w.ry, 0, 255));
 		gc.triggerL = w.tl;
 		gc.triggerR = w.tr;
 		return gc;
 	}
 
-	RollbackNet::WireInput RollbackNet::PackInput(const PadInput& p) const
+	RollbackNet::WireInput RollbackNet::PackInputForSlot(const PadInput& p, int slot) const
 	{
-		if (m_gcMode)
+		if (IsSlotGC(slot))
 		{
 			if (p.hasRawGC)
 				return GCPadToWire(p.rawGC);
@@ -255,9 +372,9 @@ namespace Rollback
 		        static_cast<uint8_t>(std::clamp<int>(static_cast<int>(std::lround(p.triggerR * 255.0f)), 0, 255))};
 	}
 
-	PadInput RollbackNet::UnpackInput(const WireInput& w) const
+	PadInput RollbackNet::UnpackInputForSlot(const WireInput& w, int slot) const
 	{
-		if (m_gcMode)
+		if (IsSlotGC(slot))
 		{
 			PadInput out{};
 			out.hasRawGC = true;
@@ -283,6 +400,16 @@ namespace Rollback
 		out.triggerL = static_cast<float>(w.tl) / 255.0f;
 		out.triggerR = static_cast<float>(w.tr) / 255.0f;
 		return out;
+	}
+
+	RollbackNet::WireInput RollbackNet::PackInput(const PadInput& p) const
+	{
+		return PackInputForSlot(p, m_localPlayer);
+	}
+
+	PadInput RollbackNet::UnpackInput(const WireInput& w) const
+	{
+		return UnpackInputForSlot(w, m_localPlayer);
 	}
 
 	bool RollbackNet::MeaningfulChange(const WireInput& prev, const WireInput& next, bool gcMode)
@@ -352,7 +479,7 @@ namespace Rollback
 	                                     const GameCube::PadStatus& status, GameCube::Clock::time_point /*t*/)
 	{
 		RollbackNet* self = g_activeNet;
-		if (!self || !self->m_connected.load(std::memory_order_acquire) || !self->m_gcMode || !self->m_subframeEnabled)
+		if (!self || !self->m_connected.load(std::memory_order_acquire) || !self->IsSlotGC(self->m_localPlayer) || !self->m_subframeEnabled)
 			return;
 		if (port != self->m_gcLocalPort)
 			return;
@@ -445,32 +572,62 @@ namespace Rollback
 			m_wsaStarted = true;
 		}
 #endif
-		const SOCKET s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+		SOCKET s = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+		bool isV6 = false;
+		if (s != INVALID_SOCKET)
+		{
+			int reuse = 1;
+			::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+			int v6only = 0;
+			::setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+			sockaddr_in6 localAddr6{};
+			localAddr6.sin6_family = AF_INET6;
+			localAddr6.sin6_addr = in6addr_any;
+			localAddr6.sin6_port = htons(static_cast<uint16_t>(m_localPort));
+			if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr6), sizeof(localAddr6)) == 0)
+			{
+				isV6 = true;
+			}
+			else
+			{
+				::closesocket(s);
+				s = INVALID_SOCKET;
+			}
+		}
 		if (s == INVALID_SOCKET)
 		{
-			std::lock_guard lk(m_metaMtx);
-			m_lastError = "socket() failed";
-			return false;
-		}
-		int reuse = 1;
-		::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-		sockaddr_in localAddr{};
-		localAddr.sin_family = AF_INET;
-		localAddr.sin_addr.s_addr = INADDR_ANY;
-		localAddr.sin_port = htons(static_cast<uint16_t>(m_localPort));
-		if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr), sizeof(localAddr)) == SOCKET_ERROR)
-		{
-			cemuLog_log(LogType::Force, "[RollbackNet] bind(port={}) failed", m_localPort);
-			::closesocket(s);
-			std::lock_guard lk(m_metaMtx);
-			m_lastError = fmt::format("UDP bind failed on port {}", m_localPort);
-			return false;
+			s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+			if (s == INVALID_SOCKET)
+			{
+				std::lock_guard lk(m_metaMtx);
+				m_lastError = "socket() failed";
+				return false;
+			}
+			int reuse = 1;
+			::setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+			sockaddr_in localAddr{};
+			localAddr.sin_family = AF_INET;
+			localAddr.sin_addr.s_addr = INADDR_ANY;
+			localAddr.sin_port = htons(static_cast<uint16_t>(m_localPort));
+			if (::bind(s, reinterpret_cast<sockaddr*>(&localAddr), sizeof(localAddr)) == SOCKET_ERROR)
+			{
+				cemuLog_log(LogType::Force, "[RollbackNet] bind(port={}) failed", m_localPort);
+				::closesocket(s);
+				std::lock_guard lk(m_metaMtx);
+				m_lastError = fmt::format("UDP bind failed on port {}", m_localPort);
+				return false;
+			}
 		}
 		// Record actual assigned ephemeral port if m_localPort was 0
-		sockaddr_in boundAddr{};
+		sockaddr_storage boundAddr{};
 		socklen_t blen = sizeof(boundAddr);
 		if (::getsockname(s, reinterpret_cast<sockaddr*>(&boundAddr), &blen) == 0)
-			m_localPort = ntohs(boundAddr.sin_port);
+		{
+			if (boundAddr.ss_family == AF_INET6)
+				m_localPort = ntohs(reinterpret_cast<const sockaddr_in6*>(&boundAddr)->sin6_port);
+			else if (boundAddr.ss_family == AF_INET)
+				m_localPort = ntohs(reinterpret_cast<const sockaddr_in*>(&boundAddr)->sin_port);
+		}
 #if defined(_WIN32)
 		u_long nonblock = 1;
 		::ioctlsocket(s, FIONBIO, &nonblock);
@@ -479,7 +636,40 @@ namespace Rollback
 		::fcntl(s, F_SETFL, flags | O_NONBLOCK);
 #endif
 		m_sock = static_cast<intptr_t>(s);
+		m_socketIsV6 = isV6;
 		m_localLanHost = DetectLanIp();
+		// Re-resolve configured peer addresses to match the bound socket family.
+		{
+			std::lock_guard lk(m_metaMtx);
+			for (auto& ps : m_peers)
+			{
+				if (!ps.active || ps.isLocal)
+					continue;
+				ps.hasPrimary = ParseEndpointToSockaddr(ps.host, ps.port, m_socketIsV6, ps.primaryAddr, ps.primaryLen);
+				ps.hasAlt = false;
+				ps.useAlt = false;
+				if (!ps.host6.empty() && ps.port6 != 0)
+				{
+					uint8_t tmp[128]{};
+					uint32_t tmpLen = 0;
+					if (ParseEndpointToSockaddr(ps.host6, ps.port6, m_socketIsV6, tmp, tmpLen))
+					{
+						if (!ps.hasPrimary)
+						{
+							std::memcpy(ps.primaryAddr, tmp, 128);
+							ps.primaryLen = tmpLen;
+							ps.hasPrimary = true;
+						}
+						else if (!CanonicalAddrsEqual(ps.primaryAddr, tmp))
+						{
+							std::memcpy(ps.altAddr, tmp, 128);
+							ps.altLen = tmpLen;
+							ps.hasAlt = true;
+						}
+					}
+				}
+			}
+		}
 		return true;
 #else
 		return false;
@@ -641,6 +831,7 @@ namespace Rollback
 			m_localPort = roomCfg.localPort;
 			m_inputDelay = roomCfg.delay;
 			m_gcMode = (roomCfg.controller == "gc");
+			m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
 			m_gcLocalPort = static_cast<uint32_t>(roomCfg.localPad);
 			m_rtc = roomCfg.rtc;
 			m_startBootFrame = roomCfg.startBootFrame;
@@ -676,6 +867,7 @@ namespace Rollback
 				m_localPort = std::clamp(static_cast<int>(getNum("port", 7000 + m_localPlayer)), 0, 65535);
 				m_inputDelay = std::clamp(static_cast<int>(getNum("delay", m_inputDelay)), 0, 9);
 				m_gcMode = (getStr("controller", "gc") == "gc");
+				m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
 				m_rtc = static_cast<uint64_t>(getNum("rtc", 1767225600.0));
 				m_startBootFrame = static_cast<uint64_t>(std::max(1.0, getNum("start_boot_frame", 1.0)));
 				if (o.count("frames"))
@@ -705,7 +897,7 @@ namespace Rollback
 						ps.slot = s;
 						ps.host = h;
 						ps.port = static_cast<uint16_t>(p);
-						ParseIPv4(h, ps.ipv4Net);
+						ps.hasPrimary = ParseEndpointToSockaddr(h, ps.port, m_socketIsV6, ps.primaryAddr, ps.primaryLen);
 						m_peers[s] = std::move(ps);
 						maxSlot = std::max(maxSlot, s);
 					}
@@ -749,7 +941,10 @@ namespace Rollback
 		if (m_sessionFrames == 0)
 			m_sessionFrames = 300;
 		if (const char* envGc = std::getenv("CEMU_NET_GC"); envGc && envGc[0])
+		{
 			m_gcMode = (envGc[0] != '0');
+			m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
+		}
 
 		{
 			std::lock_guard lk(m_metaMtx);
@@ -764,7 +959,8 @@ namespace Rollback
 			m_peers[remoteSlot].slot = remoteSlot;
 			m_peers[remoteSlot].host = m_peerHost;
 			m_peers[remoteSlot].port = static_cast<uint16_t>(m_peerPort);
-			ParseIPv4(m_peerHost, m_peers[remoteSlot].ipv4Net);
+			m_peers[remoteSlot].hasPrimary = ParseEndpointToSockaddr(m_peerHost, static_cast<uint16_t>(m_peerPort), m_socketIsV6,
+				m_peers[remoteSlot].primaryAddr, m_peers[remoteSlot].primaryLen);
 			m_phase = "armed";
 		}
 
@@ -823,8 +1019,12 @@ namespace Rollback
 					const bool sameLan = (!m_localPublicHost.empty() && !m.host.empty() && m.host == m_localPublicHost && !m.lanHost.empty() && m.lanPort > 0);
 					ps.host = sameLan ? m.lanHost : m.host;
 					ps.port = sameLan ? m.lanPort : m.port;
-					if (!ps.host.empty() && ps.port > 0 && ParseIPv4(ps.host, ps.ipv4Net))
-						readyRemotes++;
+					if (!ps.host.empty() && ps.port > 0)
+					{
+						ps.hasPrimary = ParseEndpointToSockaddr(ps.host, ps.port, m_socketIsV6, ps.primaryAddr, ps.primaryLen);
+						if (ps.hasPrimary)
+							readyRemotes++;
+					}
 				}
 				m_peers[m.slot] = std::move(ps);
 				maxSlot = std::max(maxSlot, m.slot);
@@ -845,6 +1045,7 @@ namespace Rollback
 	void RollbackNet::SetControllerMode(const std::string& controller)
 	{
 		m_gcMode = (controller == "gc");
+		m_gcSlotMask = m_gcMode ? 0x0Fu : 0u;
 	}
 
 	std::optional<std::string> RollbackNet::ConfigureDirectHost(uint16_t localPort, const std::string& peerHost, uint16_t peerPort,
@@ -860,7 +1061,8 @@ namespace Rollback
 		m_peerHost = peerHost;
 		m_peerPort = peerPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcMode = gcMode;
+		m_gcSlotMask = gcMode ? 0x0Fu : 0u;
+		m_gcMode = (m_gcSlotMask != 0);
 		m_startBootFrame = startBootFrame;
 		m_sessionFrames = 0;
 		{
@@ -875,7 +1077,8 @@ namespace Rollback
 			m_peers[1].slot = 1;
 			m_peers[1].host = peerHost;
 			m_peers[1].port = peerPort;
-			if (!ParseIPv4(peerHost, m_peers[1].ipv4Net))
+			m_peers[1].hasPrimary = ParseEndpointToSockaddr(peerHost, peerPort, true, m_peers[1].primaryAddr, m_peers[1].primaryLen);
+			if (!m_peers[1].hasPrimary && !ParseEndpointToSockaddr(peerHost, peerPort, false, m_peers[1].primaryAddr, m_peers[1].primaryLen))
 				return fmt::format("failed to resolve peer host '{}'", peerHost);
 			m_lastError.clear();
 			m_phase = "hosting";
@@ -902,7 +1105,8 @@ namespace Rollback
 		m_peerHost = peerHost;
 		m_peerPort = peerPort;
 		m_inputDelay = std::clamp(delay, 0, 9);
-		m_gcMode = gcMode;
+		m_gcSlotMask = gcMode ? 0x0Fu : 0u;
+		m_gcMode = (m_gcSlotMask != 0);
 		m_startBootFrame = startBootFrame;
 		m_sessionFrames = 0;
 		{
@@ -917,7 +1121,8 @@ namespace Rollback
 			m_peers[0].slot = 0;
 			m_peers[0].host = peerHost;
 			m_peers[0].port = peerPort;
-			if (!ParseIPv4(peerHost, m_peers[0].ipv4Net))
+			m_peers[0].hasPrimary = ParseEndpointToSockaddr(peerHost, peerPort, true, m_peers[0].primaryAddr, m_peers[0].primaryLen);
+			if (!m_peers[0].hasPrimary && !ParseEndpointToSockaddr(peerHost, peerPort, false, m_peers[0].primaryAddr, m_peers[0].primaryLen))
 				return fmt::format("failed to resolve host '{}'", peerHost);
 			m_lastError.clear();
 			m_phase = "joining";
@@ -925,6 +1130,66 @@ namespace Rollback
 		if (!EnsureSocketBound())
 			return LastError();
 		m_directStartRequested.store(true, std::memory_order_release);
+		m_configured.store(true, std::memory_order_release);
+		return std::nullopt;
+	}
+
+	std::optional<std::string> RollbackNet::ConfigureMatchHandover(int localSlot, uint16_t localPort,
+	                                                               const std::vector<HandoverPeer>& peers,
+	                                                               int delay, bool gcMode, uint8_t gcSlotMask)
+	{
+		if (m_connected.load(std::memory_order_acquire))
+			StopSession();
+		if (peers.size() < 2 || peers.size() > static_cast<size_t>(kMaxNetPlayers))
+			return "match handover requires 2..4 players";
+		if (localSlot < 0 || localSlot >= kMaxNetPlayers)
+			return "invalid local slot";
+		m_roomMode = false;
+		m_localPlayer = localSlot;
+		m_localPort = localPort;
+		m_inputDelay = std::clamp(delay, 0, 9);
+		m_gcSlotMask = (gcSlotMask != 0) ? gcSlotMask : (gcMode ? 0x0Fu : 0u);
+		m_gcMode = (m_gcSlotMask != 0);
+		m_startBootFrame = 0;
+		m_sessionFrames = 0;
+		m_peerDisconnected.store(false, std::memory_order_release);
+		m_stallStartNs.store(0, std::memory_order_release);
+		m_lastSimFrame.store(0, std::memory_order_release);
+		m_stats = NetStats{};
+		{
+			std::lock_guard lk(m_metaMtx);
+			m_peers = {};
+			int maxSlot = localSlot;
+			for (const auto& p : peers)
+			{
+				if (p.slot < 0 || p.slot >= kMaxNetPlayers)
+					continue;
+				maxSlot = std::max(maxSlot, p.slot);
+				auto& ps = m_peers[p.slot];
+				ps.active = true;
+				ps.isLocal = p.isLocal;
+				ps.slot = p.slot;
+				ps.name = p.name;
+				ps.code = p.code;
+				if (!p.isLocal)
+				{
+					ps.host = p.host;
+					ps.port = p.port;
+					ps.host6 = p.host6;
+					ps.port6 = p.port6;
+					const bool hasV4 = !p.host.empty() && p.port != 0;
+					const bool hasV6 = !p.host6.empty() && p.port6 != 0;
+					if (!hasV4 && !hasV6)
+						return fmt::format("peer slot {} has no endpoint", p.slot);
+				}
+			}
+			m_numPlayers = maxSlot + 1;
+			m_lastError.clear();
+			m_phase = "handover_ready";
+		}
+		if (!EnsureSocketBound())
+			return LastError();
+		m_directStartRequested.store(false, std::memory_order_release);
 		m_configured.store(true, std::memory_order_release);
 		return std::nullopt;
 	}
@@ -957,24 +1222,79 @@ namespace Rollback
 	{
 		m_stopRequested.store(true, std::memory_order_release);
 		m_connected.store(false, std::memory_order_release);
-		std::lock_guard lk(m_metaMtx);
-		m_phase = "stopped";
+		m_configured.store(false, std::memory_order_release);
+		m_peerDisconnected.store(false, std::memory_order_release);
+		m_stallStartNs.store(0, std::memory_order_release);
+		m_lastSimFrame.store(0, std::memory_order_release);
+		StopIoThread();
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		{
+			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+			prov->set_report_hook(nullptr);
+		}
+#endif
+		{
+			std::lock_guard lk(m_metaMtx);
+			if (m_gekko)
+			{
+				gekko_destroy(&m_gekko);
+				m_gekko = nullptr;
+			}
+			if (g_activeNet == this)
+				g_activeNet = nullptr;
+			m_sessionStarted = false;
+			m_localHandle = -1;
+			m_phase = "stopped";
+			for (auto& p : m_peers)
+			{
+				p.connected = false;
+				p.gekkoHandle = -1;
+			}
+		}
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+		if (m_sock != -1)
+		{
+			::closesocket(static_cast<SOCKET>(m_sock));
+			m_sock = -1;
+		}
+#endif
+		{
+			std::lock_guard _lk(m_ioMtx);
+			m_subframeActive = false;
+			m_delayQueue.clear();
+			m_readyPackets.clear();
+			m_gekkoInbox.clear();
+		}
+		m_stats = NetStats{};
+		m_ioPacketsSent.store(0, std::memory_order_relaxed);
+		m_ioPacketsReceived.store(0, std::memory_order_relaxed);
+		m_ioSuggestionsSent.store(0, std::memory_order_relaxed);
+		PushTelemetryToBridge();
 	}
 
-	int RollbackNet::MatchPeerSlotByAddr(uint32_t ipv4Net, uint16_t portHost) const
+	int RollbackNet::MatchPeerSlotByAddr(const void* sockaddrPtr) const
 	{
 		std::lock_guard lk(m_metaMtx);
 		int singleRemote = -1;
 		int remoteCount = 0;
 		for (int i = 0; i < kMaxNetPlayers; ++i)
 		{
-			const auto& p = m_peers[i];
+			auto& p = const_cast<PeerSlot&>(m_peers[i]);
 			if (!p.active || p.isLocal)
 				continue;
 			remoteCount++;
 			singleRemote = i;
-			if (p.ipv4Net == ipv4Net && p.port == portHost)
+			if (p.hasPrimary && CanonicalAddrsEqual(p.primaryAddr, sockaddrPtr))
+			{
+				p.useAlt = false;
 				return i;
+			}
+			if (p.hasAlt && CanonicalAddrsEqual(p.altAddr, sockaddrPtr))
+			{
+				p.useAlt = true;
+				return i;
+			}
 		}
 		return (remoteCount == 1) ? singleRemote : -1;
 	}
@@ -995,23 +1315,44 @@ namespace Rollback
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 		if (m_sock == -1 || slot < 0 || slot >= kMaxNetPlayers)
 			return;
-		uint32_t ipv4Net = 0;
-		uint16_t port = 0;
+		uint8_t addrA[128]{}, addrB[128]{};
+		uint32_t lenA = 0, lenB = 0;
+		bool sendA = false, sendB = false;
 		{
 			std::lock_guard lk(m_metaMtx);
 			const auto& p = m_peers[slot];
-			if (!p.active || p.isLocal || p.port == 0 || p.ipv4Net == 0)
+			if (!p.active || p.isLocal)
 				return;
-			ipv4Net = p.ipv4Net;
-			port = p.port;
+			if (!p.helloReceived && p.hasAlt && p.hasPrimary)
+			{
+				std::memcpy(addrA, p.primaryAddr, 128); lenA = p.primaryLen; sendA = true;
+				std::memcpy(addrB, p.altAddr, 128); lenB = p.altLen; sendB = true;
+			}
+			else if (p.useAlt && p.hasAlt)
+			{
+				std::memcpy(addrA, p.altAddr, 128); lenA = p.altLen; sendA = true;
+			}
+			else if (p.hasPrimary)
+			{
+				std::memcpy(addrA, p.primaryAddr, 128); lenA = p.primaryLen; sendA = true;
+			}
+			else if (p.hasAlt)
+			{
+				std::memcpy(addrA, p.altAddr, 128); lenA = p.altLen; sendA = true;
+			}
 		}
-		sockaddr_in dst{};
-		dst.sin_family = AF_INET;
-		dst.sin_port = htons(port);
-		dst.sin_addr.s_addr = ipv4Net;
-		::sendto(static_cast<SOCKET>(m_sock), reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
-			reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-		m_ioPacketsSent.fetch_add(1, std::memory_order_relaxed);
+		if (sendA)
+		{
+			::sendto(static_cast<SOCKET>(m_sock), reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+				reinterpret_cast<const sockaddr*>(addrA), static_cast<socklen_t>(lenA));
+			m_ioPacketsSent.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (sendB)
+		{
+			::sendto(static_cast<SOCKET>(m_sock), reinterpret_cast<const char*>(data), static_cast<int>(len), 0,
+				reinterpret_cast<const sockaddr*>(addrB), static_cast<socklen_t>(lenB));
+			m_ioPacketsSent.fetch_add(1, std::memory_order_relaxed);
+		}
 #endif
 	}
 
@@ -1066,10 +1407,11 @@ namespace Rollback
 			const uint64_t now = NowNs();
 			if (m_sock != -1)
 			{
-				sockaddr_in src{};
+				sockaddr_storage src{};
 				socklen_t slen = sizeof(src);
 				while (true)
 				{
+					slen = sizeof(src);
 					const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 						reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 						reinterpret_cast<sockaddr*>(&src), &slen));
@@ -1077,7 +1419,7 @@ namespace Rollback
 						break;
 					m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
 					PendingPacket pp;
-					pp.fromSlot = MatchPeerSlotByAddr(src.sin_addr.s_addr, ntohs(src.sin_port));
+					pp.fromSlot = MatchPeerSlotByAddr(&src);
 					pp.bytes.assign(buf, buf + n);
 					std::lock_guard _lk(m_ioMtx);
 					if (m_simLatencyNs > 0)
@@ -1124,7 +1466,7 @@ namespace Rollback
 						if (TryReadLocalScriptInput(m_subframeScriptIdx, phase, pi))
 						{
 							const WireInput cur = PackInput(pi);
-							if (MeaningfulChange(m_lastKnownByPeer, cur, m_gcMode))
+							if (MeaningfulChange(m_lastKnownByPeer, cur, IsSlotGC(m_localPlayer)))
 							{
 								SendSubframeSuggestion(m_subframeTargetGekkoFrame, cur);
 								m_lastKnownByPeer = cur;
@@ -1153,10 +1495,11 @@ namespace Rollback
 		{
 			const uint64_t now = NowNs();
 			uint8_t buf[2048];
-			sockaddr_in src{};
+			sockaddr_storage src{};
 			socklen_t slen = sizeof(src);
 			while (true)
 			{
+				slen = sizeof(src);
 				const int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 					reinterpret_cast<sockaddr*>(&src), &slen));
@@ -1164,7 +1507,7 @@ namespace Rollback
 					break;
 				m_ioPacketsReceived.fetch_add(1, std::memory_order_relaxed);
 				PendingPacket pp;
-				pp.fromSlot = MatchPeerSlotByAddr(src.sin_addr.s_addr, ntohs(src.sin_port));
+				pp.fromSlot = MatchPeerSlotByAddr(&src);
 				pp.bytes.assign(buf, buf + n);
 				if (m_simLatencyNs > 0)
 				{
@@ -1222,6 +1565,10 @@ namespace Rollback
 			{
 				// Late hello datagram; ignore once GekkoNet is running
 			}
+			else if (bytes.size() >= 4 && (std::memcmp(bytes.data(), "S4SS", 4) == 0 || std::memcmp(bytes.data(), "S4MS", 4) == 0 || std::memcmp(bytes.data(), "S4SK", 4) == 0))
+			{
+				// Ignore stray Smash 4 pre-match / stage-strike datagrams on the reused UDP port
+			}
 			else
 			{
 				m_gekkoInbox.push_back(std::move(pp));
@@ -1253,6 +1600,7 @@ namespace Rollback
 			{
 			case GekkoSessionStarted:
 				m_sessionStarted = true;
+				m_peerDisconnected.store(false, std::memory_order_release);
 				cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet session STARTED ({} players)!", m_localPlayer, m_numPlayers);
 				break;
 			case GekkoPlayerConnected:
@@ -1275,6 +1623,7 @@ namespace Rollback
 					std::lock_guard lk(m_metaMtx);
 					m_peers[slot].connected = false;
 				}
+				m_peerDisconnected.store(true, std::memory_order_release);
 				cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoNet remote actor {} (slot {}) disconnected",
 					m_localPlayer, ev->data.disconnected.handle, slot);
 				break;
@@ -1285,6 +1634,13 @@ namespace Rollback
 					"[RollbackNet] P{} GEKKONET DESYNC DETECTED frame={} local=0x{:08x} remote=0x{:08x}",
 					m_localPlayer, ev->data.desynced.frame,
 					ev->data.desynced.local_checksum, ev->data.desynced.remote_checksum);
+				if (OnlinePlugin::IsGameplayRollbackEnabled())
+				{
+					cemuLog_log(LogType::Force, "[RollbackNet] P{} DESYNC TRACE frame={}: [atFrame: {}] [now: {}]",
+						m_localPlayer, ev->data.desynced.frame,
+						OnlinePlugin::LookupGameplayChecksumTrace(ev->data.desynced.frame),
+						OnlinePlugin::DescribeGameplayState());
+				}
 				break;
 			default:
 				break;
@@ -1296,10 +1652,30 @@ namespace Rollback
 	{
 		if (!m_configured.load(std::memory_order_acquire))
 			return false;
+		// Ensure no stale IO thread or Gekko session survives across consecutive matches
+		StopIoThread();
+		if (m_gekko)
+		{
+			gekko_destroy(&m_gekko);
+			m_gekko = nullptr;
+		}
 		if (!EnsureSocketBound())
 			return false;
 
 		m_stopRequested.store(false, std::memory_order_release);
+		m_peerDisconnected.store(false, std::memory_order_release);
+		m_stallStartNs.store(0, std::memory_order_release);
+		m_lastSimFrame.store(0, std::memory_order_release);
+		m_stats = NetStats{};
+		m_ioPacketsSent.store(0, std::memory_order_relaxed);
+		m_ioPacketsReceived.store(0, std::memory_order_relaxed);
+		m_ioSuggestionsSent.store(0, std::memory_order_relaxed);
+		{
+			std::lock_guard _lk(m_ioMtx);
+			m_delayQueue.clear();
+			m_readyPackets.clear();
+			m_gekkoInbox.clear();
+		}
 		{
 			std::lock_guard lk(m_metaMtx);
 			m_phase = "connecting";
@@ -1393,7 +1769,7 @@ namespace Rollback
 			}
 #if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
 			uint8_t buf[2048];
-			sockaddr_in src{};
+			sockaddr_storage src{};
 			socklen_t slen = sizeof(src);
 			int n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 				reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
@@ -1446,13 +1822,18 @@ namespace Rollback
 						}
 					}
 				}
+				else if (n >= 4 && (std::memcmp(buf, "S4SS", 4) == 0 || std::memcmp(buf, "S4MS", 4) == 0))
+				{
+					// Ignore stray Smash 4 stage-strike / pre-match datagrams during Gekko handshake
+				}
 				else
 				{
 					PendingPacket pp;
-					pp.fromSlot = MatchPeerSlotByAddr(src.sin_addr.s_addr, ntohs(src.sin_port));
+					pp.fromSlot = MatchPeerSlotByAddr(&src);
 					pp.bytes.assign(buf, buf + n);
 					m_gekkoInbox.push_back(std::move(pp));
 				}
+				slen = sizeof(src);
 				n = static_cast<int>(::recvfrom(static_cast<SOCKET>(m_sock),
 					reinterpret_cast<char*>(buf), static_cast<int>(sizeof(buf)), 0,
 					reinterpret_cast<sockaddr*>(&src), &slen));
@@ -1520,9 +1901,12 @@ namespace Rollback
 		cfg.state_size = sizeof(uint64_t);
 		cfg.limited_saving = false;
 		const bool skipDsp = Rollback::IsSkipDspOnResimEnabled();
+		const bool smash4Gp = OnlinePlugin::IsGameplayRollbackEnabled();
 		const char* forceChk = std::getenv("CEMU_ROLLBACK_FORCE_FULL_CHECKSUM");
-		cfg.desync_detection = !skipDsp || (forceChk && forceChk[0] && forceChk[0] != '0');
+		cfg.desync_detection = smash4Gp || !skipDsp || (forceChk && forceChk[0] && forceChk[0] != '0');
 		cfg.check_distance = 15;
+		cemuLog_log(LogType::Force, "[RollbackNet] P{} GekkoConfig: players={} delay={} maxRb={} skipDsp={} desyncDetection={}",
+			m_localPlayer, m_numPlayers, m_inputDelay, m_maxRollback, skipDsp ? 1 : 0, cfg.desync_detection ? 1 : 0);
 		gekko_start(m_gekko, &cfg);
 
 		static GekkoNetAdapter adapter{AdapterSend, AdapterReceive, AdapterFree};
@@ -1574,11 +1958,22 @@ namespace Rollback
 			std::lock_guard lk(m_metaMtx);
 			m_phase = "running";
 		}
+		if (IsSlotGC(m_localPlayer))
+		{
+			const char* envGcPort = std::getenv("CEMU_NET_GC_PORT");
+			if (!envGcPort || !envGcPort[0])
+			{
+				if (OnlinePlugin::GetActiveLocalPadSource() == OnlinePlugin::LocalPadSource::GameCube)
+					m_gcLocalPort = std::clamp<uint32_t>(OnlinePlugin::GetActiveLocalGcPort(), 0u, 3u);
+				else
+					m_gcLocalPort = nsyshid::GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort();
+			}
+		}
 		m_connected.store(true, std::memory_order_release);
 		m_nextFrameWallNs = NowNs();
 		StartIoThread();
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (m_gcMode && m_subframeEnabled)
+		if (IsSlotGC(m_localPlayer) && m_subframeEnabled)
 		{
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{
@@ -1672,6 +2067,7 @@ namespace Rollback
 
 		int count = 0;
 		GekkoGameEvent** events = nullptr;
+		uint64_t stallEnteredNs = 0;
 		while (!m_stopRequested.load(std::memory_order_acquire))
 		{
 			events = gekko_update_session(m_gekko, &count);
@@ -1683,7 +2079,28 @@ namespace Rollback
 					hasAdvance = true;
 			}
 			if (hasAdvance)
+			{
+				m_stallStartNs.store(0, std::memory_order_release);
 				break;
+			}
+			if (m_peerDisconnected.load(std::memory_order_acquire))
+			{
+				m_stallStartNs.store(0, std::memory_order_release);
+				return false;
+			}
+			const uint64_t nowNs = NowNs();
+			if (stallEnteredNs == 0)
+			{
+				stallEnteredNs = nowNs;
+				m_stallStartNs.store(nowNs, std::memory_order_release);
+			}
+			else if (nowNs - stallEnteredNs >= 5'000'000'000ULL)
+			{
+				cemuLog_log(LogType::Force, "[RollbackNet] P{} peer stall exceeded 5000ms — marking peer disconnected", m_localPlayer);
+				m_peerDisconnected.store(true, std::memory_order_release);
+				m_stallStartNs.store(0, std::memory_order_release);
+				return false;
+			}
 			for (int i = 0; i < count; ++i)
 			{
 				if (events[i]->type == GekkoSaveEvent)
@@ -1698,6 +2115,7 @@ namespace Rollback
 			gekko_network_poll(m_gekko);
 			ProcessGekkoSessionEvents();
 		}
+		m_stallStartNs.store(0, std::memory_order_release);
 		if (m_stopRequested.load(std::memory_order_acquire))
 			return false;
 
@@ -1740,13 +2158,15 @@ namespace Rollback
 						const int slot = actorSlotMap[idx];
 						WireInput w{};
 						std::memcpy(&w, e.data.adv.inputs + idx * sizeof(WireInput), sizeof(WireInput));
-						op.inputs[slot] = UnpackInput(w);
-						if (m_gcMode)
+						op.inputs[slot] = UnpackInputForSlot(w, slot);
+						if (IsSlotGC(slot))
 							op.gcInputs[slot] = WireToGCPad(w);
 					}
 				}
 				if (op.rollingBack)
 					rollbackCountInBatch++;
+				if (op.frame >= 0)
+					m_lastSimFrame.store(static_cast<uint64_t>(op.frame), std::memory_order_release);
 				outOps.push_back(op);
 				break;
 			}
@@ -1807,7 +2227,7 @@ namespace Rollback
 				{
 					const WireInput cur = PackInput(sampleLocal(phase));
 					std::lock_guard _lk(m_ioMtx);
-					if (MeaningfulChange(m_lastKnownByPeer, cur, m_gcMode))
+					if (MeaningfulChange(m_lastKnownByPeer, cur, IsSlotGC(m_localPlayer)))
 					{
 						SendSubframeSuggestion(nextGekkoInputFrame, cur);
 						m_lastKnownByPeer = cur;
@@ -1872,6 +2292,7 @@ namespace Rollback
 		o["local_port"] = picojson::value(static_cast<double>(m_localPort));
 		o["subframe"] = picojson::value(m_subframeEnabled);
 		o["gc_mode"] = picojson::value(m_gcMode);
+		o["gc_slot_mask"] = picojson::value(static_cast<double>(m_gcSlotMask));
 		o["packets_sent"] = picojson::value(static_cast<double>(m_ioPacketsSent.load(std::memory_order_relaxed)));
 		o["packets_received"] = picojson::value(static_cast<double>(m_ioPacketsReceived.load(std::memory_order_relaxed)));
 
@@ -1891,11 +2312,62 @@ namespace Rollback
 		return o;
 	}
 
+	uint64_t RollbackNet::GetLiveStallMs() const
+	{
+		const uint64_t start = m_stallStartNs.load(std::memory_order_acquire);
+		if (start == 0)
+			return 0;
+		const uint64_t now = NowNs();
+		return (now > start) ? ((now - start) / 1'000'000ULL) : 0;
+	}
+
+	NetHudMetrics RollbackNet::BuildNetHudMetrics() const
+	{
+		std::lock_guard lk(m_metaMtx);
+		NetHudMetrics m{};
+		m.connected = m_connected.load(std::memory_order_acquire);
+		m.peerDisconnected = m_peerDisconnected.load(std::memory_order_acquire);
+		m.localSlot = m_localPlayer;
+		m.maxRollbackDepth = m_stats.maxRollbackDepth;
+		m.rollbacksTriggered = m_stats.rollbacksTriggered;
+		m.inputDelay = m_inputDelay;
+		m.desyncs = m_stats.desyncsDetected;
+		m.simFrame = m_lastSimFrame.load(std::memory_order_acquire);
+		m.stallMs = GetLiveStallMs();
+
+		double pingSum = 0.0;
+		int pingCount = 0;
+		for (int i = 0; i < kMaxNetPlayers; ++i)
+		{
+			const auto& p = m_peers[i];
+			if (!p.active || p.isLocal)
+				continue;
+			if (m.remoteName.empty())
+			{
+				m.remoteName = p.name.empty() ? fmt::format("P{}", i + 1) : p.name;
+				m.remoteCode = p.code;
+			}
+			if (m_gekko && p.gekkoHandle >= 0)
+			{
+				GekkoNetworkStats ns{};
+				gekko_network_stats(m_gekko, p.gekkoHandle, &ns);
+				if (ns.avg_ping >= 0.0f)
+				{
+					pingSum += ns.avg_ping;
+					++pingCount;
+				}
+			}
+		}
+		if (pingCount > 0)
+			m.avgPingMs = static_cast<int>(pingSum / pingCount + 0.5);
+		return m;
+	}
+
 	BrawlOnline::HudSnapshot RollbackNet::BuildHudSnapshot() const
 	{
 		std::lock_guard lk(m_metaMtx);
 		BrawlOnline::HudSnapshot h{};
-		h.active = m_configured.load(std::memory_order_acquire);
+		h.active = m_configured.load(std::memory_order_acquire) && m_phase != "stopped";
 		h.connected = m_connected.load(std::memory_order_acquire);
 		h.roomState = m_roomMode ? "in" : "direct";
 		h.error = m_lastError;
