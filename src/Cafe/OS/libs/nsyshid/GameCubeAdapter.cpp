@@ -2,6 +2,7 @@
 
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/Smash4Online.h"
 #include "config/CemuConfig.h"
 #include "input/InputManager.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
@@ -256,6 +257,8 @@ namespace nsyshid
 
 	bool GameCubeAdapterDevice::IsEmulationEnabled()
 	{
+		if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
+			return false;
 		if (GetConfig().emulated_usb_devices.emulate_gamecube_adapter)
 			return true;
 		if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] && e[0] != '0')
@@ -268,11 +271,11 @@ namespace nsyshid
 			return true;
 		if (const char* e = std::getenv("CEMU_GC_P1_SCRIPT"); e && e[0])
 			return true;
+		// Guarantee identical nsyshid WUP-028 & BaseSnapshot topology across peers during Smash 4 Online / Netplay!
+		if (Smash4Online::IsGameplayRollbackEnabled() || Rollback::IsNetEnabled())
+			return true;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		// Auto-attach emulated WUP-028 if a physical USB GameCube adapter is currently connected
-		// and user didn't explicitly disable it with CEMU_GC_ADAPTER=0.
-		if (const char* e = std::getenv("CEMU_GC_ADAPTER"); e && e[0] == '0')
-			return false;
+		// Auto-attach emulated WUP-028 if a physical USB GameCube adapter is currently connected.
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
@@ -281,6 +284,41 @@ namespace nsyshid
 		}
 #endif
 		return false;
+	}
+
+	void GameCubeAdapterDevice::RecenterRawPad(GameCube::PadStatus& raw, const GameCube::PadStatus& orig) noexcept
+	{
+		auto recenterStick = [](uint8_t val, uint8_t org) -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(128 + static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		auto recenterTrig = [](uint8_t val, uint8_t org) -> uint8_t {
+			return static_cast<uint8_t>(std::clamp(static_cast<int>(val) - static_cast<int>(org), 0, 255));
+		};
+		raw.stickX = recenterStick(raw.stickX, orig.stickX);
+		raw.stickY = recenterStick(raw.stickY, orig.stickY);
+		raw.cStickX = recenterStick(raw.cStickX, orig.cStickX);
+		raw.cStickY = recenterStick(raw.cStickY, orig.cStickY);
+		raw.triggerL = recenterTrig(raw.triggerL, orig.triggerL);
+		raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
+	}
+
+	uint32 GameCubeAdapterDevice::DetectFirstConnectedPhysicalPort()
+	{
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		{
+			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+			if (prov->is_connected(0))
+			{
+				for (uint32 p = 0; p < GameCube::kNumPorts; ++p)
+				{
+					if (prov->device_connected(0, p))
+						return p;
+				}
+			}
+		}
+#endif
+		return 0u;
 	}
 
 	bool GameCubeAdapterDevice::SampleLocalHostPad(uint32 port, GameCube::PadStatus& outPad, bool allowMappedFallback)
@@ -299,18 +337,7 @@ namespace nsyshid
 					return false;
 				// Recenter raw analog values relative to sanitized origin so 128/0 is always exact rest.
 				const GameCube::PadStatus orig = prov->origin(0, port).value_or(GameCube::PadStatus::Neutral());
-				auto recenterStick = [](uint8_t val, uint8_t org) -> uint8_t {
-					return static_cast<uint8_t>(std::clamp(128 + static_cast<int>(val) - static_cast<int>(org), 0, 255));
-				};
-				auto recenterTrig = [](uint8_t val, uint8_t org) -> uint8_t {
-					return static_cast<uint8_t>(std::clamp(static_cast<int>(val) - static_cast<int>(org), 0, 255));
-				};
-				raw.stickX = recenterStick(raw.stickX, orig.stickX);
-				raw.stickY = recenterStick(raw.stickY, orig.stickY);
-				raw.cStickX = recenterStick(raw.cStickX, orig.cStickX);
-				raw.cStickY = recenterStick(raw.cStickY, orig.cStickY);
-				raw.triggerL = recenterTrig(raw.triggerL, orig.triggerL);
-				raw.triggerR = recenterTrig(raw.triggerR, orig.triggerR);
+				RecenterRawPad(raw, orig);
 				outPad = raw;
 				return true;
 			}
@@ -379,7 +406,11 @@ namespace nsyshid
 			}
 		}
 		if (anyRollbackGC)
+		{
+			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+				Smash4Online::FilterGCAdapterPorts(outPorts);
 			return;
+		}
 
 		// 2. Headless script inputs (CEMU_GC_SCRIPT / CEMU_GC_P{0..3}_SCRIPT)
 		const auto& script = GetScriptTable();
@@ -399,9 +430,10 @@ namespace nsyshid
 			return;
 		}
 
-		// 3. When Rollback::IsEnabled() during boot (before S0), never sample non-deterministic host USB
+		// 3. During rollback netplay or active simulation lockstep, never sample non-deterministic host USB
 		//    if no script/rollback GC input is active (ports remain neutral/disconnected identically on peers).
-		if (Rollback::IsEnabled())
+		//    Outside active lockstep (e.g. free-running Online menus/CSS/SSS), allow live GC controllers!
+		if (Rollback::IsNetConnected() || Rollback::IsSessionRunning())
 			return;
 
 		// 4. Live play: prefer physical USB WUP-028 adapter ports; optionally map Cemu controllers on empty ports.
@@ -412,6 +444,7 @@ namespace nsyshid
 			if (SampleLocalHostPad(p, pad, mapFallback))
 				outPorts[p] = pad;
 		}
+		Smash4Online::FilterGCAdapterPorts(outPorts);
 	}
 
 	void GameCubeAdapterDevice::ForwardPortRumble(uint32 port, bool rumble)
@@ -421,15 +454,73 @@ namespace nsyshid
 		// Never buzz physical hardware motors during rollback re-simulation or automated/scripted runs.
 		if (ShouldSuppressHostRumble())
 			return;
+		if (Rollback::IsNetConnected() && !Rollback::ShouldDeliverHostRumbleForSlot(static_cast<int>(port)))
+			return;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
 		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 		{
 			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
 			if (prov->is_connected(0))
 			{
-				const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[port];
-				prov->set_rumble_state(0, port, portEnabled && rumble);
+				const uint32 hostPort = Rollback::IsNetConnected() ? Rollback::GetLocalGCPhysicalPort() : port;
+				if (hostPort < GameCube::kNumPorts)
+				{
+					const bool portEnabled = GetConfig().emulated_usb_devices.gamecube_adapter_rumble[hostPort];
+					prov->set_rumble_state(0, hostPort, portEnabled && rumble);
+				}
 			}
+		}
+#endif
+	}
+
+	void GameCubeAdapterDevice::SyncHostRumbleFromState()
+	{
+		if (ShouldSuppressHostRumble())
+			return;
+		auto dev = GetActiveGameCubeAdapter();
+		if (!dev)
+			return;
+		std::array<uint8_t, GameCube::kNumPorts> st{};
+		{
+			std::scoped_lock lk(dev->m_mutex);
+			st = dev->m_rumbleState;
+		}
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		{
+			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+			if (prov->is_connected(0))
+			{
+				const auto& cfg = GetConfig().emulated_usb_devices;
+				if (Rollback::IsNetConnected())
+				{
+					const int localSlot = Rollback::GetLocalPlayerSlot();
+					const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+					const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (st[localSlot] == 1);
+					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+					{
+						const bool on = (i == hostPort) && cfg.gamecube_adapter_rumble[i] && want;
+						prov->set_rumble_state(0, i, on);
+					}
+				}
+				else
+				{
+					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+						prov->set_rumble_state(0, i, cfg.gamecube_adapter_rumble[i] && (st[i] == 1));
+				}
+			}
+		}
+#endif
+	}
+
+	void GameCubeAdapterDevice::StopAllHostRumble()
+	{
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+		if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
+		{
+			auto prov = std::static_pointer_cast<GameCubeControllerProvider>(provBase);
+			if (prov->is_connected(0))
+				prov->reset_rumble(0);
 		}
 #endif
 	}
@@ -483,10 +574,24 @@ namespace nsyshid
 				if (prov->is_connected(0))
 				{
 					const auto& cfg = GetConfig().emulated_usb_devices;
-					for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+					if (Rollback::IsNetConnected())
 					{
-						const bool portEnabled = cfg.gamecube_adapter_rumble[i];
-						prov->set_rumble_state(0, i, portEnabled && (data[1 + i] == 1));
+						const int localSlot = Rollback::GetLocalPlayerSlot();
+						const uint32 hostPort = Rollback::GetLocalGCPhysicalPort();
+						const bool want = (localSlot >= 0 && localSlot < static_cast<int>(GameCube::kNumPorts)) && (data[1 + localSlot] == 1);
+						for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+						{
+							const bool on = (i == hostPort) && cfg.gamecube_adapter_rumble[i] && want;
+							prov->set_rumble_state(0, i, on);
+						}
+					}
+					else
+					{
+						for (uint32 i = 0; i < GameCube::kNumPorts; ++i)
+						{
+							const bool portEnabled = cfg.gamecube_adapter_rumble[i];
+							prov->set_rumble_state(0, i, portEnabled && (data[1 + i] == 1));
+						}
 					}
 				}
 			}

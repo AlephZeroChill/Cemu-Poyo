@@ -9,6 +9,7 @@
 #include "WindowSystem.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/Smash4Online.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -367,13 +368,21 @@ namespace vpad
 			else if (rbInput.ly >= 0.5f) hold |= 0x10000000u;
 			const uint32_t prev = s_rollbackPrevHold[channel];
 			s_rollbackPrevHold[channel] = hold;
+			uint32_t trig = hold & ~prev;
+			uint32_t release = ~hold & prev;
+			float lx = rbInput.lx;
+			float ly = rbInput.ly;
+			float rx = rbInput.rx;
+			float ry = rbInput.ry;
+			if (!Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
+				Smash4Online::FilterVpadInput(channel, hold, trig, release, lx, ly, rx, ry);
 			status->hold = hold;
-			status->trig = hold & ~prev;
-			status->release = ~hold & prev;
-			status->leftStick.x = rbInput.lx;
-			status->leftStick.y = rbInput.ly;
-			status->rightStick.x = rbInput.rx;
-			status->rightStick.y = rbInput.ry;
+			status->trig = trig;
+			status->release = release;
+			status->leftStick.x = lx;
+			status->leftStick.y = ly;
+			status->rightStick.x = rx;
+			status->rightStick.y = ry;
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
 			return 1;
@@ -381,6 +390,23 @@ namespace vpad
 
 		if (ApplyScriptedVpad(channel, status))
 		{
+			uint32_t h = status->hold;
+			uint32_t t = status->trig;
+			uint32_t r = status->release;
+			float lx = status->leftStick.x;
+			float ly = status->leftStick.y;
+			float rx = status->rightStick.x;
+			float ry = status->rightStick.y;
+			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			{
+				status->hold = h;
+				status->trig = t;
+				status->release = r;
+				status->leftStick.x = lx;
+				status->leftStick.y = ly;
+				status->rightStick.x = rx;
+				status->rightStick.y = ry;
+			}
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
 			return 1;
@@ -397,6 +423,18 @@ namespace vpad
 				if (length > 0)
 					status->vpadErr = -1;
 				return 0;
+			}
+			uint32_t h = 0u, t = 0u, r = 0u;
+			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			{
+				status->hold = h;
+				status->trig = t;
+				status->release = r;
+				status->leftStick.x = lx;
+				status->leftStick.y = ly;
+				status->rightStick.x = rx;
+				status->rightStick.y = ry;
 			}
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
@@ -434,12 +472,43 @@ namespace vpad
 				}
 			}
 			controller->VPADRead(*status, vpad::g_vpad.controller_data[channel].btn_repeat);
+			{
+				uint32_t h = status->hold;
+				uint32_t t = status->trig;
+				uint32_t r = status->release;
+				float lx = status->leftStick.x;
+				float ly = status->leftStick.y;
+				float rx = status->rightStick.x;
+				float ry = status->rightStick.y;
+				if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+				{
+					status->hold = h;
+					status->trig = t;
+					status->release = r;
+					status->leftStick.x = lx;
+					status->leftStick.y = ly;
+					status->rightStick.x = rx;
+					status->rightStick.y = ry;
+				}
+			}
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
 			return 1;
 		}
 		else
 		{
+			uint32_t h = 0u, t = 0u, r = 0u;
+			float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f;
+			if (Smash4Online::FilterVpadInput(channel, h, t, r, lx, ly, rx, ry))
+			{
+				status->hold = h;
+				status->trig = t;
+				status->release = r;
+				status->leftStick.x = lx;
+				status->leftStick.y = ly;
+				status->rightStick.x = rx;
+				status->rightStick.y = ry;
+			}
 			if (error)
 				*error = VPAD_READ_ERR_NONE;
 
@@ -1013,6 +1082,12 @@ void vpadExport_VPADControlMotor(PPCInterpreter_t* hCPU)
 		length = 120;
 	}
 
+	if (!Rollback::ShouldDeliverHostRumbleForSlot(static_cast<int>(channel)))
+	{
+		osLib_returnFromFunction(hCPU, 0);
+		return;
+	}
+
 	if (const auto controller = InputManager::instance().get_vpad_controller(channel))
 	{
 		// if length is zero -> stop vibration
@@ -1022,12 +1097,23 @@ void vpadExport_VPADControlMotor(PPCInterpreter_t* hCPU)
 		}
 		else
 		{
-			// check for max queue length
-			if (!controller->push_rumble(pattern, length))
+			// check for max queue length; never return -1 during active rollback (determinism hazard!)
+			if (!controller->push_rumble(pattern, length) && !Rollback::IsActive())
 			{
 				osLib_returnFromFunction(hCPU, -1); // TODO P: not sure about the exact return value
 				return;
 			}
+		}
+	}
+	else if (Rollback::IsNetConnected())
+	{
+		// Route local P1 VPAD rumble to host Pro controller when playing without a virtual VPAD.
+		if (const auto localWpad = InputManager::instance().get_wpad_controller(0))
+		{
+			if (length == 0)
+				localWpad->stop_rumble();
+			else
+				localWpad->start_rumble();
 		}
 	}
 
@@ -1039,9 +1125,15 @@ void vpadExport_VPADStopMotor(PPCInterpreter_t* hCPU)
 	ppcDefineParamU32(channel, 0);
 	cemuLog_log(LogType::InputAPI, "VPADStopMotor({})", channel);
 
-	if (const auto controller = InputManager::instance().get_vpad_controller(channel))
+	if (Rollback::ShouldDeliverHostRumbleForSlot(static_cast<int>(channel)))
 	{
-		controller->clear_rumble();
+		if (const auto controller = InputManager::instance().get_vpad_controller(channel))
+			controller->clear_rumble();
+		else if (Rollback::IsNetConnected())
+		{
+			if (const auto localWpad = InputManager::instance().get_wpad_controller(0))
+				localWpad->stop_rumble();
+		}
 	}
 
 	osLib_returnFromFunction(hCPU, 0);
