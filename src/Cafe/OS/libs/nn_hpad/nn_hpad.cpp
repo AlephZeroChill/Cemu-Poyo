@@ -280,7 +280,7 @@ namespace nn::hpad
 		if (chan >= static_cast<uint32>(kMaxChannels))
 			return -6;
 #if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
-		if (chan < GameCube::kNumPorts && !Rollback::IsEnabled())
+		if (chan < GameCube::kNumPorts && !Rollback::IsNetConnected() && !Rollback::IsSessionRunning())
 		{
 			if (auto provBase = InputManager::instance().get_api_provider(InputAPI::GameCube))
 			{

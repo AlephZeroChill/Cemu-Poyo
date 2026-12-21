@@ -205,6 +205,50 @@ namespace PoyoBridge
 			return true;
 		}
 
+		struct GenericGuestHookSlot
+		{
+			uint32_t pc = 0;
+			GuestHookFn fn = nullptr;
+			void* user = nullptr;
+			bool leaf = true;
+		};
+		GenericGuestHookSlot g_guestHooks[128]{};
+		uint32_t g_guestHookCount = 0;
+
+		poyo::HookResult GenericGuestHookThunk(poyo::State& state, void* user) noexcept
+		{
+			auto* slot = reinterpret_cast<GenericGuestHookSlot*>(user);
+			GuestHookContext ctx{};
+			ctx.gpr = state.gpr;
+			ctx.lr = &state.lr;
+			ctx.pc = &state.pc;
+			ctx.coreId = state.spr[poyo::spr::kUpir];
+			ctx.opaqueState = &state;
+			const GuestHookAction action = slot->fn(ctx, slot->user);
+			switch (action)
+			{
+			case GuestHookAction::Return:
+				return poyo::HookResult::Return;
+			case GuestHookAction::ContinueAt:
+				return poyo::HookResult::ContinueAt;
+			case GuestHookAction::Exit:
+				return poyo::HookResult::Exit;
+			case GuestHookAction::RunOriginal:
+			default:
+				return poyo::HookResult::RunOriginal;
+			}
+		}
+
+		void InstallGenericGuestHookOnEngine(GenericGuestHookSlot& slot) noexcept
+		{
+			if (!g_engine || slot.pc == 0 || !slot.fn)
+				return;
+			if (slot.leaf)
+				g_engine->SetLeafHook(slot.pc, &GenericGuestHookThunk, &slot);
+			else
+				g_engine->SetHook(slot.pc, &GenericGuestHookThunk, &slot);
+		}
+
 		// General HLE hook forward declaration (defined below)
 		poyo::HookResult HleHookThunk(poyo::State& state, void* user) noexcept;
 
@@ -733,6 +777,12 @@ namespace PoyoBridge
 			// Automatically engage Poyo JIT whenever BrawlOnline rollback/room netplay is launched via CLI/env.
 			if (LaunchSettings::HasBrawlOnlineRollbackMode())
 				return true;
+			const char* gp = std::getenv("CEMU_SMASH4_GP_ROLLBACK");
+			if (gp && gp[0] && gp[0] != '0')
+				return true;
+			const char* gpt = std::getenv("CEMU_SMASH4_GP_TEST");
+			if (gpt && gpt[0] && gpt[0] != '0')
+				return true;
 			const char* netPeer = std::getenv("CEMU_NET_PEER");
 			return netPeer && netPeer[0] != '\0';
 		}();
@@ -807,12 +857,14 @@ namespace PoyoBridge
 		}
 		g_engine->SetTimebase(&CemuTimebase, nullptr);
 
-		// Replay any HLE trampolines registered before Engine::Create.
+		// Replay any HLE trampolines & generic guest hooks registered before Engine::Create.
 		std::lock_guard lock(g_trampolineMtx);
 		for (const auto& t : g_trampolines)
 			InstallTrampolineOnEngine(t);
-		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, {} early HLE hooks registered)",
-			opt.directStores, g_trampolines.size());
+		for (uint32_t i = 0; i < g_guestHookCount; ++i)
+			InstallGenericGuestHookOnEngine(g_guestHooks[i]);
+		cemuLog_log(LogType::Force, "[Poyo] Espresso JIT engine initialized (directStores={}, {} early HLE hooks, {} guest hooks registered)",
+			opt.directStores, g_trampolines.size(), g_guestHookCount);
 	}
 
 	void InstallResimSkipHooks()
@@ -860,6 +912,128 @@ namespace PoyoBridge
 		if (profileCount > 0 || envCount > 0)
 			cemuLog_log(LogType::Force, "[Poyo] Installed {} resim-only leaf skip hook(s) ({} game profile, {} env)",
 				profileCount + envCount, profileCount, envCount);
+	}
+
+	bool VerifyGuestSig4(uint32_t va, const std::array<uint32_t, 4>& expectedBe)
+	{
+		if ((va & 3u) != 0 || !memory_isAddressRangeAccessible(va, 16))
+			return false;
+		const auto* words = reinterpret_cast<const uint32_t*>(memory_getPointerFromVirtualOffset(va));
+		for (size_t i = 0; i < 4; ++i)
+		{
+			if (_swapEndianU32(words[i]) != expectedBe[i])
+				return false;
+		}
+		return true;
+	}
+
+	bool RegisterGuestHook(uint32_t pc, GuestHookFn fn, void* user, bool leaf)
+	{
+		if (pc == 0 || !fn)
+			return false;
+		std::lock_guard lock(g_trampolineMtx);
+		for (uint32_t i = 0; i < g_guestHookCount; ++i)
+		{
+			if (g_guestHooks[i].pc == pc)
+			{
+				g_guestHooks[i].fn = fn;
+				g_guestHooks[i].user = user;
+				g_guestHooks[i].leaf = leaf;
+				if (g_engine)
+					InstallGenericGuestHookOnEngine(g_guestHooks[i]);
+				return true;
+			}
+		}
+		if (g_guestHookCount >= std::size(g_guestHooks))
+			return false;
+		GenericGuestHookSlot& slot = g_guestHooks[g_guestHookCount++];
+		slot.pc = pc;
+		slot.fn = fn;
+		slot.user = user;
+		slot.leaf = leaf;
+		if (g_engine)
+			InstallGenericGuestHookOnEngine(slot);
+		return true;
+	}
+
+	uint32_t CallGuest(GuestHookContext& ctx, uint32_t pc, uint32_t r3, uint32_t r4, uint32_t r5) noexcept
+	{
+		if (!g_engine || !ctx.opaqueState || pc == 0)
+			return 0;
+		auto& st = *reinterpret_cast<poyo::State*>(ctx.opaqueState);
+		const uint32_t savedGpr0 = st.gpr[0];
+		uint32_t savedVol[10];
+		std::memcpy(savedVol, &st.gpr[3], sizeof(savedVol));
+		const uint32_t savedLr = st.lr;
+		const uint32_t savedCtr = st.ctr;
+		const uint32_t savedPc = st.pc;
+		const int32_t savedCycles = st.remainingCycles;
+		int64_t savedCr[8];
+		std::memcpy(savedCr, st.cr, sizeof(savedCr));
+		const uint8_t savedXerCa = st.xerCa;
+		const uint8_t savedXerSoOv = st.xerSoOv;
+
+		st.gpr[3] = r3;
+		st.gpr[4] = r4;
+		st.gpr[5] = r5;
+		if (st.remainingCycles < 50'000'000)
+			st.remainingCycles = 50'000'000;
+
+		poyo::RunResult res = g_engine->Call(st, pc);
+		for (int guard = 0; res.kind != poyo::ExitKind::Returned && guard < 10000; ++guard)
+		{
+			if (res.kind == poyo::ExitKind::Quantum)
+			{
+				st.remainingCycles = 50'000'000;
+				res = g_engine->Run(st, st.pc);
+			}
+			else if (res.kind == poyo::ExitKind::HookExit && t_deferredHleFuncId >= 0)
+			{
+				const int32_t deferredId = t_deferredHleFuncId;
+				t_deferredHleFuncId = -1;
+				PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+				SyncPoyoToHcpu(st, hCPU);
+				InvokeHle(hCPU, deferredId);
+				hCPU = PPCInterpreter_getCurrentInstance();
+				SyncHcpuToPoyo(hCPU, st);
+				if (st.remainingCycles < 50'000'000)
+					st.remainingCycles = 50'000'000;
+				res = g_engine->Run(st, st.pc);
+			}
+			else if (res.kind == poyo::ExitKind::Hle)
+			{
+				const uint32_t hlePc = st.pc;
+				const uint32_t word = memory_readU32(hlePc);
+				const int32_t hleFuncId = static_cast<int32_t>(word & 0xFFFFu);
+				RegisterHleTrampoline(hlePc, hleFuncId, HleHookKind::Normal);
+				PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+				SyncPoyoToHcpu(st, hCPU);
+				InvokeHle(hCPU, hleFuncId);
+				hCPU = PPCInterpreter_getCurrentInstance();
+				SyncHcpuToPoyo(hCPU, st);
+				if (st.remainingCycles < 50'000'000)
+					st.remainingCycles = 50'000'000;
+				res = g_engine->Run(st, st.pc);
+			}
+			else
+			{
+				cemuLog_log(LogType::Force, "[Poyo] CallGuest(0x{:08x}) exited unexpectedly with kind={} at pc=0x{:08x}",
+					pc, (int)res.kind, st.pc);
+				break;
+			}
+		}
+		const uint32_t ret = st.gpr[3];
+
+		st.gpr[0] = savedGpr0;
+		std::memcpy(&st.gpr[3], savedVol, sizeof(savedVol));
+		st.lr = savedLr;
+		st.ctr = savedCtr;
+		st.pc = savedPc;
+		st.remainingCycles = savedCycles;
+		std::memcpy(st.cr, savedCr, sizeof(savedCr));
+		st.xerCa = savedXerCa;
+		st.xerSoOv = savedXerSoOv;
+		return ret;
 	}
 
 	void LogResimSkipStats()
