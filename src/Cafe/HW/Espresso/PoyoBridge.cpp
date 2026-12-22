@@ -1,6 +1,7 @@
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/EspressoISA.h"
+#include "Cafe/HW/Espresso/DragoonEngine.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Scheduler.h"
@@ -79,6 +80,7 @@ namespace PoyoBridge
 
 		std::unique_ptr<poyo::GuestMemory> g_memory;
 		std::unique_ptr<poyo::Engine> g_engine;
+		bool g_isDragoon = false;
 
 		std::mutex g_trampolineMtx;
 		std::vector<TrampolineEntry> g_trampolines;
@@ -107,11 +109,21 @@ namespace PoyoBridge
 			}
 		}
 
+		// Which bits above summary overflow tell it from the sign of a comparison. Poyo reads the bit alone, Dragoon also looks
+		// at the one above.
+		uint64_t g_crSummaryMask = 1;
+
+		FORCE_INLINE uint32_t CrNibble(int64_t field) noexcept
+		{
+			const uint64_t summary = (static_cast<uint64_t>(field) >> 59) & g_crSummaryMask;
+			return (poyo::GetCrField(field) & 0xEu) | (summary == 1 ? 1u : 0u);
+		}
+
 		FORCE_INLINE void SyncCrPoyoToHcpu(const poyo::State& s, PPCInterpreter_t* hCPU) noexcept
 		{
 			for (uint32_t i = 0; i < 8; ++i)
 			{
-				const uint32_t nibble = poyo::GetCrField(s.cr[i]) & 0xFu;
+				const uint32_t nibble = CrNibble(s.cr[i]);
 				std::memcpy(&hCPU->cr[i * 4], &kCrNibbleToBytes[nibble], 4);
 			}
 		}
@@ -163,6 +175,31 @@ namespace PoyoBridge
 			hCPU->sprExtended.srr1 = s.srr1;
 			hCPU->remainingCycles = s.remainingCycles;
 			hCPU->skippedCycles = s.skippedCycles;
+		}
+
+		bool DragoonFetch(uint32_t pc, uint32_t& word) noexcept
+		{
+			if (!memory_isAddressRangeAccessible(pc, 4))
+				return false;
+			word = memory_readU32(pc);
+			return true;
+		}
+
+		void DragoonInterpret(poyo::State& state) noexcept
+		{
+			PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+			SyncPoyoToHcpu(state, hCPU);
+			PPCInterpreterSlim_executeInstruction(hCPU);
+			hCPU->remainingCycles--;
+			SyncHcpuToPoyo(hCPU, state);
+		}
+
+		void DragoonQuantization(uint32_t gqr[8]) noexcept
+		{
+			const PPCInterpreter_t* hCPU = PPCInterpreter_getCurrentInstance();
+			std::memset(gqr, 0, 8 * sizeof(uint32_t));
+			if (hCPU)
+				std::memcpy(gqr, hCPU->spr.UGQR, 8 * sizeof(uint32_t));
 		}
 
 		uint64_t CemuTimebase(void*) noexcept
@@ -913,7 +950,19 @@ namespace PoyoBridge
 			opt.compileThreads = ct;
 		}
 		std::string err;
-		g_engine = poyo::Engine::Create(opt, &err);
+		const char* dragoonEnv = std::getenv("CEMU_DRAGOON");
+		if (!dragoonEnv || dragoonEnv[0] != '0')
+		{
+			g_isDragoon = true;
+			g_crSummaryMask = 3;
+			g_engine = DragoonEngine::Create(*g_memory, opt.codeBytes, opt.compileThreads,
+				{&DragoonFetch, &DragoonInterpret, &DragoonQuantization});
+			cemuLog_log(LogType::Force, "[Dragoon] Runs the guest's code. CEMU_DRAGOON=0 has Poyo do so");
+		}
+		else
+		{
+			g_engine = poyo::Engine::Create(opt, &err);
+		}
 		if (!g_engine)
 		{
 			cemuLog_log(LogType::Force, "[Poyo] Engine::Create failed: {}", err);
@@ -1103,6 +1152,8 @@ namespace PoyoBridge
 
 	void LogResimSkipStats()
 	{
+		if (g_isDragoon)
+			DragoonEngine::LogStats(*g_engine);
 		if (g_resimSkipCount == 0)
 			return;
 		std::string msg;
@@ -1125,6 +1176,7 @@ namespace PoyoBridge
 			cemuLog_log(LogType::Force, "[Poyo] Shutdown stats: compiled={} precompiled={} skipped={}",
 				st.compiled, st.precompiled, st.precompileSkipped);
 			g_engine->RequestStop();
+			g_isDragoon = false;
 			g_engine.reset();
 		}
 		{

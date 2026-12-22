@@ -62,6 +62,8 @@ add_library(CemuCafe
   HW/Espresso/PPCCallback.h
   HW/Espresso/PoyoBridge.cpp
   HW/Espresso/PoyoBridge.h
+  HW/Espresso/DragoonEngine.cpp
+  HW/Espresso/DragoonEngine.h
   HW/Espresso/PPCScheduler.cpp
   HW/Espresso/PPCSchedulerLLE.cpp
   HW/Espresso/PPCState.h
@@ -710,6 +712,7 @@ target_link_libraries(CemuCafe PRIVATE
   CURL::libcurl
   ih264d
   poyo_runtime
+  dragoon
   GekkoNet
   brawlonline::enet
   CemuBrawlOnlineCore

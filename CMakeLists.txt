@@ -306,6 +306,23 @@ set(POYO_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
+# Dragoon is a Rust library. Cargo decides whether there is something to build.
+set(DRAGOON_DIR "${CMAKE_SOURCE_DIR}/../dragoon" CACHE PATH "The Dragoon repository")
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+set(DRAGOON_TARGET "${CMAKE_BINARY_DIR}/dragoon")
+set(DRAGOON_LIBRARY "${DRAGOON_TARGET}/release/libdragoon_capi.a")
+add_custom_target(dragoon_build
+	COMMAND ${CARGO_EXECUTABLE} build --quiet --release --package dragoon-capi --target-dir ${DRAGOON_TARGET}
+	WORKING_DIRECTORY ${DRAGOON_DIR}
+	BYPRODUCTS ${DRAGOON_LIBRARY}
+	COMMENT "Building Dragoon")
+add_library(dragoon STATIC IMPORTED GLOBAL)
+set_target_properties(dragoon PROPERTIES
+	IMPORTED_LOCATION ${DRAGOON_LIBRARY}
+	INTERFACE_INCLUDE_DIRECTORIES ${DRAGOON_DIR}/crates/dragoon-capi/include
+	INTERFACE_LINK_LIBRARIES "dl;pthread;m")
+add_dependencies(dragoon dragoon_build)
+
 if(CEMU_BUILD_TESTS AND WIN32)
 	enable_testing()
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
