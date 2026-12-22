@@ -99,6 +99,8 @@ namespace
 			};
 			options.memory = codeBytes;
 			options.threads = threads;
+			// No game takes the way round from one end of the addresses to the other. Poyo relies on that, too.
+			options.margin = true;
 			const dragoon_compute estimates[2] = {&Reciprocal, &ReciprocalRoot};
 			m_engine = dragoon_ppc_new(&options, &kRegisters, estimates);
 			m_table = dragoon_table(m_engine);
