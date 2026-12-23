@@ -1882,7 +1882,8 @@ namespace Rollback
 			CaptureSnapshot(snap, coreIndex, true);
 			g_history.push_back(std::move(snap));
 			TrimHistory();
-			g_lastMatchRamHashAtomic.store(g_cow.GetRamXorHash(), std::memory_order_release);
+			if (!OnlinePlugin::IsGameplayRollbackEnabled())
+				g_lastMatchRamHashAtomic.store(g_cow.GetRamXorHash(), std::memory_order_release);
 			return;
 		}
 
@@ -1898,14 +1899,16 @@ namespace Rollback
 					g_history.push_back(std::move(snap));
 					TrimHistory();
 				}
-				const uint64_t rh = g_cow.GetRamXorHash();
-				g_lastMatchRamHashAtomic.store(rh, std::memory_order_release);
-				const bool recordReplayFrame = (frame >= 0 && OnlinePlugin::IsGameplayRollbackEnabled() &&
+				const bool gameplayRollback = OnlinePlugin::IsGameplayRollbackEnabled();
+				const uint64_t rh = gameplayRollback ? 0ULL : g_cow.GetRamXorHash();
+				if (!gameplayRollback)
+					g_lastMatchRamHashAtomic.store(rh, std::memory_order_release);
+				const bool recordReplayFrame = (frame >= 0 && gameplayRollback &&
 				                                g_hasActiveNetOp && g_activeNetOp.frame == frame);
 				uint32_t computedChk = 0;
 				if (checksumOut || recordReplayFrame)
 				{
-					if (OnlinePlugin::IsGameplayRollbackEnabled())
+					if (gameplayRollback)
 						computedChk = OnlinePlugin::ComputeGameplayChecksum(frame);
 					else if (checksumOut)
 					{
