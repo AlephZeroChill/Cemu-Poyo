@@ -8,6 +8,7 @@
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
 #include "Cafe/OS/libs/coreinit/coreinit_MEM.h"
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <vector>
@@ -387,9 +388,168 @@ namespace RollbackGameOpt
 		cemuLog_log(LogType::Force, "[Smash4LoopTop] applied (cave=0x{:08x}, state=0x{:08x}, mode={})", caveMem.GetMPTR(), base, pacedHere ? "loop-top pacing" : "reorder only");
 	}
 
+	namespace
+	{
+		// Verified NU::Graphics::flushQueues -> NU::GPUStreamOutSkinningManager::DrainBeginStreamOut
+		// patch descriptors. Level-1 resim skip omits core0_scene_render (0x03333A48 / 0x030A9F90),
+		// which was the sole caller of DrainBeginStreamOut, while submitFrame still calls flushQueues
+		// and flips CommandManager+0x24's double-buffered bump arena. Draining GPUStreamOutSkinningManager
+		// inside flushQueues before CommandManager::+0x7C eliminates dangling head_cmd arena UAF
+		// (LR=0x0373141C in NU::CommandBeginGPUSkinningStreamOut::execute) with 0-byte visual diff.
+		struct Smash4GpuStreamOutDrainProfile
+		{
+			uint32_t rpxHash;
+			const char* versionLabel;
+			uint32_t sig4Addr;
+			uint32_t patchSite;
+			uint32_t origCallee;
+			uint32_t drainFn;
+			std::array<uint32_t, 4> patchSig4;
+			std::array<uint32_t, 4> drainSig4;
+		};
+
+		constexpr std::array<Smash4GpuStreamOutDrainProfile, 2> kSmash4GpuStreamOutDrainProfiles = {{
+			{
+				kSmash4UsaV304RpxHash,
+				"USA v304/1.1.7",
+				0x0371F14Cu,
+				0x0371F150u,
+				0x036E7BE4u,
+				0x036E981Cu,
+				{ 0x807f00b4u, 0x4bfc8a95u, 0x80ff00b4u, 0x80670010u },
+				{ 0x7c0802a6u, 0x9421ffe8u, 0x93c10010u, 0x7c7e1b78u },
+			},
+			{
+				kSmash4UsaBaseRpxHash,
+				"USA base v16",
+				0x03487954u,
+				0x03487958u,
+				0x03450AACu,
+				0x034526E4u,
+				{ 0x807f00b4u, 0x4bfc9155u, 0x80ff00b4u, 0x80670010u },
+				{ 0x7c0802a6u, 0x9421ffe8u, 0x93c10010u, 0x7c7e1b78u },
+			},
+		}};
+
+		constexpr const Smash4GpuStreamOutDrainProfile* ResolveSmash4GpuStreamOutDrainProfile(
+			uint64_t titleId, uint32_t rpxHash) noexcept
+		{
+			if (titleId != kSmash4UsaTitleId)
+				return nullptr;
+			for (const auto& prof : kSmash4GpuStreamOutDrainProfiles)
+			{
+				if (prof.rpxHash == rpxHash)
+					return &prof;
+			}
+			return nullptr;
+		}
+
+		constexpr bool IsPpcBranchInRange(uint32_t from, uint32_t to) noexcept
+		{
+			const int64_t diff = static_cast<int64_t>(to) - static_cast<int64_t>(from);
+			return ((diff & 3LL) == 0LL) && diff >= -0x2000000LL && diff < 0x2000000LL;
+		}
+
+		constexpr uint32_t EncodePpcBl(uint32_t from, uint32_t to) noexcept
+		{
+			return 0x48000001u | (static_cast<uint32_t>(to - from) & 0x03fffffcu);
+		}
+
+		// Builds the 25-instruction PowerPC Wii U EABI code cave for NU::Graphics::flushQueues:
+		//   1. Allocates 16-byte stack frame (no red-zone writes below r1) and saves LR at 0x14(r1).
+		//   2. Calls original ShaderParameterBuffer flush (r3 = *(r31 + 0xB4), return value unused).
+		//   3. Loads r3 = *(r31 + 0x158) (SkinningManagerContainer*), invokes vtable[+0x24](r3, 2)
+		//      (GetSkinningManager(2)), and if non-null invokes DrainBeginStreamOut(r3).
+		//   4. Restores LR and stack pointer and returns via blr.
+		constexpr std::array<uint32_t, 25> BuildSmash4GpuStreamOutDrainCave(
+			uint32_t origCallee, uint32_t drainFn) noexcept
+		{
+			return {
+				0x7c0802a6u,                                             // [0]  mflr  r0
+				0x9421fff0u,                                             // [1]  stwu  r1, -0x10(r1)
+				0x90010014u,                                             // [2]  stw   r0, 0x14(r1)
+				0x3d800000u | ((origCallee >> 16u) & 0xffffu),           // [3]  lis   r12, origCallee@h
+				0x618c0000u | (origCallee & 0xffffu),                    // [4]  ori   r12, r12, origCallee@l
+				0x7d8903a6u,                                             // [5]  mtctr r12
+				0x4e800421u,                                             // [6]  bctrl
+				0x807f0158u,                                             // [7]  lwz   r3, 0x158(r31)
+				0x2c030000u,                                             // [8]  cmpwi r3, 0
+				0x41820030u,                                             // [9]  beq   epilogue (+12 insns -> [21])
+				0x81830000u,                                             // [10] lwz   r12, 0x0(r3)
+				0x818c0024u,                                             // [11] lwz   r12, 0x24(r12)
+				0x7d8903a6u,                                             // [12] mtctr r12
+				0x38800002u,                                             // [13] li    r4, 2
+				0x4e800421u,                                             // [14] bctrl
+				0x2c030000u,                                             // [15] cmpwi r3, 0
+				0x41820014u,                                             // [16] beq   epilogue (+5 insns -> [21])
+				0x3d800000u | ((drainFn >> 16u) & 0xffffu),              // [17] lis   r12, drainFn@h
+				0x618c0000u | (drainFn & 0xffffu),                       // [18] ori   r12, r12, drainFn@l
+				0x7d8903a6u,                                             // [19] mtctr r12
+				0x4e800421u,                                             // [20] bctrl
+				0x80010014u,                                             // [21] lwz   r0, 0x14(r1)  ; epilogue
+				0x7c0803a6u,                                             // [22] mtlr  r0
+				0x38210010u,                                             // [23] addi  r1, r1, 0x10
+				0x4e800020u,                                             // [24] blr
+			};
+		}
+
+		bool VerifyDrainSig4(uint32_t addr, const std::array<uint32_t, 4>& sig4) noexcept
+		{
+			if (!memory_isAddressRangeAccessible(addr, 16u))
+				return false;
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				if (memory_readU32(addr + i * 4u) != sig4[i])
+					return false;
+			}
+			return true;
+		}
+
+		void ApplySmash4GpuStreamOutDrainPatch()
+		{
+			const uint64_t titleId = CafeSystem::GetForegroundTitleId();
+			const uint32_t rpxHash = CafeSystem::GetRPXHashUpdated();
+			const Smash4GpuStreamOutDrainProfile* prof = ResolveSmash4GpuStreamOutDrainProfile(titleId, rpxHash);
+			if (!prof)
+				return;
+
+			if (!VerifyDrainSig4(prof->sig4Addr, prof->patchSig4) || !VerifyDrainSig4(prof->drainFn, prof->drainSig4))
+			{
+				cemuLog_log(LogType::Force, "[RollbackGameOpt] Smash 4 {} GPUStreamOut drain sig4 mismatch; not applied", prof->versionLabel);
+				return;
+			}
+
+			MEMPTR<void> caveMem = RPLLoader_AllocateCodeCaveMem(64, 128);
+			if (!caveMem)
+			{
+				cemuLog_log(LogType::Force, "[RollbackGameOpt] Smash 4 {} GPUStreamOut drain code cave alloc failed", prof->versionLabel);
+				return;
+			}
+			const uint32_t caveAddr = caveMem.GetMPTR();
+			const auto cave = BuildSmash4GpuStreamOutDrainCave(prof->origCallee, prof->drainFn);
+			if (caveAddr == 0u || !IsPpcBranchInRange(prof->patchSite, caveAddr) ||
+			    !memory_isAddressRangeAccessible(caveAddr, static_cast<uint32_t>(cave.size() * 4u)) ||
+			    !memory_isAddressRangeAccessible(prof->patchSite, 4u))
+			{
+				RPLLoader_ReleaseCodeCaveMem(caveMem);
+				cemuLog_log(LogType::Force,
+					"[RollbackGameOpt] Smash 4 {} GPUStreamOut drain install failed (cave=0x{:08x}, site=0x{:08x})",
+					prof->versionLabel, caveAddr, prof->patchSite);
+				return;
+			}
+			for (uint32_t i = 0u; i < static_cast<uint32_t>(cave.size()); ++i)
+				memory_writeU32(caveAddr + i * 4u, cave[i]);
+			memory_writeU32(prof->patchSite, EncodePpcBl(prof->patchSite, caveAddr));
+			cemuLog_log(LogType::Force,
+				"[RollbackGameOpt] Applied Smash 4 {} GPUStreamOut drain cave (cave=0x{:08x}, site=0x{:08x}, drain=0x{:08x})",
+				prof->versionLabel, caveAddr, prof->patchSite, prof->drainFn);
+		}
+	}
+
 	void ApplyBootPatches()
 	{
 		ApplySmash4LoopTopPatch();
+		ApplySmash4GpuStreamOutDrainPatch();
 		OnlinePlugin::OnTitleLoaded();
 		g_bootToCssApplied.store(false, std::memory_order_relaxed);
 		g_competitiveRulesApplied.store(false, std::memory_order_relaxed);
