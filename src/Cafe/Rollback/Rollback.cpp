@@ -1392,9 +1392,24 @@ namespace Rollback
 			FrameSnapshot s0 = TakeSnapshotSlot();
 			CaptureSnapshot(s0, coreIndex, false);
 			g_history.push_back(std::move(s0));
-			g_gameplayLocalMatch = true;
-			g_gameplayLocalJustEngaged = isReplay;
-			g_sessionRunning.store(true, std::memory_order_release);
+			if (!isReplay && g_test.phase == TestPhase::WaitingStart)
+			{
+				g_gameplayLocalMatch = false;
+				g_gameplayLocalJustEngaged = false;
+				g_test.baseSimFrame = 0;
+				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
+				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
+				g_sessionRunning.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at gameplay match start (bootFrame={}, mode={}, opt={})",
+					g_bootSwapCount, g_fuzz.enabled ? (g_fuzz.noRollback ? "FUZZ_REF" : "FUZZ") : "TEST",
+					RollbackGameOpt::GetActiveOptLevel());
+			}
+			else
+			{
+				g_gameplayLocalMatch = true;
+				g_gameplayLocalJustEngaged = isReplay;
+				g_sessionRunning.store(true, std::memory_order_release);
+			}
 		}
 		const uint64_t initHash = g_cow.GetRamXorHash();
 		g_lastMatchRamHashAtomic.store(initHash, std::memory_order_release);
@@ -1751,7 +1766,15 @@ namespace Rollback
 		}
 
 		// Honor Smash4Online Gameplay-Only Rollback transitions cleanly off all guest fiber stacks
+		const bool wasSessionRunning = g_sessionRunning.load(std::memory_order_relaxed);
 		OnlinePlugin::OnFrameBoundary(coreIndex);
+		if (!wasSessionRunning && g_sessionRunning.load(std::memory_order_relaxed) &&
+		    !g_gameplayLocalMatch && !g_net.IsConnected())
+		{
+			// EngageGameplayMatchRollback() just captured S0 (simFrame=0) for deterministic
+			// test/fuzz runs; return immediately so RunA executes 1 real frame before simFrame=1.
+			return;
+		}
 
 		if (!g_sessionRunning.load(std::memory_order_relaxed))
 		{
@@ -1806,7 +1829,7 @@ namespace Rollback
 				}
 				return;
 			}
-			if (g_test.phase == TestPhase::WaitingStart && g_bootSwapCount >= g_test.startBootFrame)
+			if (g_test.phase == TestPhase::WaitingStart && !OnlinePlugin::IsGameplayRollbackEnabled() && g_bootSwapCount >= g_test.startBootFrame)
 			{
 				// Freeze virtual clock and disable async host/timed VSync BEFORE waiting for GPU
 				// and BEFORE copying resident RAM into the mirror (otherwise LatteThread mutates
