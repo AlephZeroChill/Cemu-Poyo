@@ -20,6 +20,7 @@
 #include "Cafe/OS/libs/gx2/GX2_Command.h"
 #include "Cafe/OS/libs/nn_hpad/nn_hpad.h"
 #include "Cafe/OS/libs/nsyshid/GameCubeAdapter.h"
+#include "audio/IAudioAPI.h"
 #include "Cemu/Logging/CemuLogging.h"
 #include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -2011,7 +2013,12 @@ namespace Rollback
 				const bool stillResim = (g_netOpCursor + 1 < g_netOps.size());
 				g_resimulating.store(stillResim, std::memory_order_relaxed);
 				if (wasResim && !stillResim)
+				{
 					nsyshid::GameCubeAdapterDevice::SyncHostRumbleFromState();
+					std::shared_lock<std::shared_mutex> audioLock(g_audioMutex);
+					if (g_tvAudio)
+						g_tvAudio->NotifyDiscontinuity();
+				}
 				return;
 			}
 

@@ -9,58 +9,49 @@
 #endif
 
 
-static void state_cb(cubeb_stream* stream, void* user, cubeb_state state)
+void CubebAPI::state_cb(cubeb_stream* stream, void* user, cubeb_state state)
 {
-	if (!stream)
+	if (!stream || !user)
 		return;
 
-	/*switch (state)
+	auto* thisptr = static_cast<CubebAPI*>(user);
+	switch (state)
 	{
 	case CUBEB_STATE_STARTED:
-		fprintf(stderr, "stream started\n");
+		thisptr->m_is_playing.store(true, std::memory_order_release);
+		thisptr->m_stream_error.store(false, std::memory_order_release);
 		break;
 	case CUBEB_STATE_STOPPED:
-		fprintf(stderr, "stream stopped\n");
-		break;
 	case CUBEB_STATE_DRAINED:
-		fprintf(stderr, "stream drained\n");
+		thisptr->m_is_playing.store(false, std::memory_order_release);
+		break;
+	case CUBEB_STATE_ERROR:
+		thisptr->m_is_playing.store(false, std::memory_order_release);
+		thisptr->m_stream_error.store(true, std::memory_order_release);
+		cemuLog_log(LogType::Force, "Cubeb: audio stream entered error state; will reset and restart on next Play()");
 		break;
 	default:
-		fprintf(stderr, "unknown stream state %d\n", state);
-	}*/
+		break;
+	}
 }
 
 long CubebAPI::data_cb(cubeb_stream* stream, void* user, const void* inputbuffer, void* outputbuffer, long nframes)
 {
-	auto* thisptr = (CubebAPI*)user;
-	//const auto size = (size_t)thisptr->m_bytesPerBlock; // (size_t)nframes* thisptr->m_channels;
+	if (!user || !outputbuffer || nframes <= 0)
+		return nframes;
 
-	// m_bytesPerBlock = samples_per_block * channels * (bits_per_sample / 8);
-	const auto size = (size_t)nframes * thisptr->m_channels * (thisptr->m_bitsPerSample/8);
+	auto* thisptr = static_cast<CubebAPI*>(user);
+	const uint32 delayBlocks = thisptr->GetAudioDelay();
 
-	std::unique_lock lock(thisptr->m_mutex);
-	if (thisptr->m_buffer.empty())
-	{
-		// we got no data, just write silence
-		memset(outputbuffer, 0x00, size);
-	}
-	else
-	{
-		const auto copied = std::min(thisptr->m_buffer.size(), size);
-		memcpy(outputbuffer, thisptr->m_buffer.data(), copied);
-		thisptr->m_buffer.erase(thisptr->m_buffer.begin(), std::next(thisptr->m_buffer.begin(), copied));
-		lock.unlock();
-		// fill rest with silence
-		if (copied != size)
-			memset((uint8*)outputbuffer + copied, 0x00, size - copied);
-	}
-
+	std::lock_guard<std::mutex> lock(thisptr->m_mutex);
+	thisptr->m_ring.Pull(outputbuffer, static_cast<size_t>(nframes), delayBlocks);
 	return nframes;
 }
 
 CubebAPI::CubebAPI(cubeb_devid devid, uint32 samplerate, uint32 channels, uint32 samples_per_block,
                    uint32 bits_per_sample)
 	: IAudioAPI(samplerate, channels, samples_per_block, bits_per_sample)
+	, m_ring(samplerate, channels, samples_per_block, bits_per_sample, kBlockCount)
 {
 	cubeb_stream_params output_params;
 
@@ -88,10 +79,9 @@ CubebAPI::CubebAPI(cubeb_devid devid, uint32 samplerate, uint32 channels, uint32
 		break;
 	}
 
-	uint32 latency = 1;
-	cubeb_get_min_latency(s_context, &output_params, &latency);
-
-	m_buffer.reserve((size_t)m_bytesPerBlock * kBlockCount);
+	uint32 latency = 0;
+	if (cubeb_get_min_latency(s_context, &output_params, &latency) != CUBEB_OK || latency == 0)
+		latency = std::max<uint32>(1u, samplerate / 100u);
 
 	if (cubeb_stream_init(s_context, &m_stream, "Cemu Cubeb output",
 	                      nullptr, nullptr,
@@ -113,31 +103,36 @@ CubebAPI::~CubebAPI()
 
 bool CubebAPI::NeedAdditionalBlocks() const
 {
-	std::shared_lock lock(m_mutex);
-	return m_buffer.size() < GetAudioDelay() * m_bytesPerBlock;
+	return m_ring.NeedAdditionalBlocks(GetAudioDelay());
 }
 
 bool CubebAPI::FeedBlock(sint16* data)
 {
-	std::unique_lock lock(m_mutex);
-	if (m_buffer.capacity() <= m_buffer.size() + m_bytesPerBlock)
-	{
-		cemuLog_logDebug(LogType::Force, "dropped direct sound block since too many buffers are queued");
-		return false;
-	}
-
-	m_buffer.insert(m_buffer.end(), (uint8*)data, (uint8*)data + m_bytesPerBlock);
-	return true;
+	std::lock_guard<std::mutex> lock(m_mutex);
+	return m_ring.PushBlock(data, GetAudioDelay());
 }
 
 bool CubebAPI::Play()
 {
-	if (m_is_playing)
+	if (m_is_playing.load(std::memory_order_acquire) && !m_stream_error.load(std::memory_order_acquire))
 		return true;
+
+	const bool hadError = m_stream_error.exchange(false, std::memory_order_acq_rel);
+	if (hadError)
+	{
+		cubeb_stream_stop(m_stream);
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.Clear();
+	}
+	else
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.TrimToTarget(GetAudioDelay());
+	}
 
 	if (cubeb_stream_start(m_stream) == CUBEB_OK)
 	{
-		m_is_playing = true;
+		m_is_playing.store(true, std::memory_order_release);
 		return true;
 	}
 
@@ -146,16 +141,25 @@ bool CubebAPI::Play()
 
 bool CubebAPI::Stop()
 {
-	if (!m_is_playing)
-		return true;
-
-	if (cubeb_stream_stop(m_stream) == CUBEB_OK)
+	const bool wasPlaying = m_is_playing.load(std::memory_order_acquire);
+	const bool hadError = m_stream_error.exchange(false, std::memory_order_acq_rel);
+	bool ok = true;
+	if (wasPlaying || hadError)
 	{
-		m_is_playing = false;
-		return true;
+		ok = (cubeb_stream_stop(m_stream) == CUBEB_OK);
+		m_is_playing.store(false, std::memory_order_release);
 	}
+	{
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ring.Clear();
+	}
+	return ok;
+}
 
-	return false;
+void CubebAPI::NotifyDiscontinuity()
+{
+	std::lock_guard<std::mutex> lock(m_mutex);
+	m_ring.NotifyDiscontinuity();
 }
 
 void CubebAPI::SetVolume(sint32 volume)

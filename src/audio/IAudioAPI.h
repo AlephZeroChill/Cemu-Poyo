@@ -64,6 +64,7 @@ public:
 	virtual bool FeedBlock(sint16* data) = 0;
 	virtual bool Play() = 0;
 	virtual bool Stop() = 0;
+	virtual void NotifyDiscontinuity() {}
 	void SetAudioDelayOverride(uint32 delay);
 	uint32 GetAudioDelay() const;
 
