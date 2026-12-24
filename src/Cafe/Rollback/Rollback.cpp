@@ -177,7 +177,7 @@ namespace Rollback
 							continue;
 						for (PatchGroup* pg : gp->GetPatchGroups())
 						{
-							if (!pg)
+							if (!pg || !pg->isApplied())
 								continue;
 							const uint64_t pgBase = pg->getCodeCaveBase();
 							const uint64_t pgSize = pg->getCodeCaveSize();
