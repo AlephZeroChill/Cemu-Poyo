@@ -107,6 +107,8 @@ public:
 		m_hasOutput = false;
 		m_inUnderrun = false;
 		m_pendingCrossfade = false;
+		m_hasDiscontinuitySeam = false;
+		m_discontinuityFramesAhead = 0;
 		m_crossfadeTotal = 0;
 		m_crossfadeRem = 0;
 		m_underrunFadeTotal = 0;
@@ -117,12 +119,24 @@ public:
 		m_bufferedFramesAtomic.store(0, std::memory_order_release);
 	}
 
-	// Signals a rollback or timeline discontinuity so the next Pull() applies
-	// a click-free kFadeMs (3 ms) crossfade from the last emitted sample.
+	// Signals a rollback or timeline discontinuity. When pre-rollback audio is still
+	// buffered, records the exact seam offset so the 3 ms crossfade triggers right
+	// where post-rollback audio begins (including mid-Pull()) rather than prematurely
+	// at the read head. If the ring is empty (and not in underrun), arms an immediate
+	// crossfade for the next block.
 	void NotifyDiscontinuity() noexcept
 	{
-		if (m_hasOutput && !m_inUnderrun)
+		if (!m_hasOutput || m_inUnderrun)
+			return;
+		if (m_sizeFrames > 0)
+		{
+			m_discontinuityFramesAhead = m_sizeFrames;
+			m_hasDiscontinuitySeam = true;
+		}
+		else
+		{
 			m_pendingCrossfade = true;
+		}
 	}
 
 	// Trims oldest frames down to effectiveTargetFrames (e.g. before starting stream playback).
@@ -210,26 +224,10 @@ public:
 			{
 				auto* outS16 = reinterpret_cast<int16_t*>(outBytes);
 
-				if (m_inUnderrun)
-				{
-					m_inUnderrun = false;
-					m_underrunFadeRem = 0;
-					m_pendingCrossfade = false;
-					m_crossfadeFrom = m_lastOut;
-					m_crossfadeTotal = fadeLen;
-					m_crossfadeRem = fadeLen;
-				}
-				else if (m_pendingCrossfade)
-				{
-					m_pendingCrossfade = false;
-					m_crossfadeFrom = m_lastOut;
-					m_crossfadeTotal = fadeLen;
-					m_crossfadeRem = fadeLen;
-				}
-
-				if (m_crossfadeRem > 0)
-				{
-					const size_t rampFrames = std::min<size_t>(toRead, m_crossfadeRem);
+				auto applyCrossfade = [&](size_t startFrame, size_t count) {
+					if (m_crossfadeRem == 0 || count == 0)
+						return;
+					const size_t rampFrames = std::min<size_t>(count, m_crossfadeRem);
 					const float invTotal = 1.0f / static_cast<float>(std::max<uint32_t>(1u, m_crossfadeTotal));
 					for (size_t f = 0; f < rampFrames; ++f)
 					{
@@ -237,7 +235,7 @@ public:
 						--m_crossfadeRem;
 						const float alpha = static_cast<float>(done) * invTotal;
 						const float invAlpha = 1.0f - alpha;
-						int16_t* framePtr = outS16 + f * m_channels;
+						int16_t* framePtr = outS16 + (startFrame + f) * m_channels;
 						for (uint32_t ch = 0; ch < m_channels; ++ch)
 						{
 							const float blended = static_cast<float>(m_crossfadeFrom[ch]) * invAlpha +
@@ -246,12 +244,76 @@ public:
 							framePtr[ch] = static_cast<int16_t>(std::clamp<int32_t>(rounded, -32768, 32767));
 						}
 					}
+				};
+
+				if (m_inUnderrun)
+				{
+					m_inUnderrun = false;
+					m_underrunFadeRem = 0;
+					m_pendingCrossfade = false;
+					m_hasDiscontinuitySeam = false;
+					m_discontinuityFramesAhead = 0;
+					m_crossfadeFrom = m_lastOut;
+					m_crossfadeTotal = fadeLen;
+					m_crossfadeRem = fadeLen;
+				}
+				else if (m_pendingCrossfade)
+				{
+					m_pendingCrossfade = false;
+					if (m_hasDiscontinuitySeam && m_discontinuityFramesAhead == 0)
+						m_hasDiscontinuitySeam = false;
+					m_crossfadeFrom = m_lastOut;
+					m_crossfadeTotal = fadeLen;
+					m_crossfadeRem = fadeLen;
+				}
+				else if (m_hasDiscontinuitySeam && m_discontinuityFramesAhead == 0)
+				{
+					m_hasDiscontinuitySeam = false;
+					m_crossfadeFrom = m_lastOut;
+					m_crossfadeTotal = fadeLen;
+					m_crossfadeRem = fadeLen;
+				}
+
+				if (m_hasDiscontinuitySeam && m_discontinuityFramesAhead > 0 && m_discontinuityFramesAhead < toRead)
+				{
+					const size_t seamOffset = m_discontinuityFramesAhead;
+					applyCrossfade(0, seamOffset);
+
+					const int16_t* preSeamFrame = outS16 + (seamOffset - 1u) * m_channels;
+					for (uint32_t ch = 0; ch < m_channels; ++ch)
+						m_lastOut[ch] = preSeamFrame[ch];
+
+					m_hasDiscontinuitySeam = false;
+					m_discontinuityFramesAhead = 0;
+					m_crossfadeFrom = m_lastOut;
+					m_crossfadeTotal = fadeLen;
+					m_crossfadeRem = fadeLen;
+
+					applyCrossfade(seamOffset, toRead - seamOffset);
+				}
+				else
+				{
+					applyCrossfade(0, toRead);
+					if (m_hasDiscontinuitySeam)
+						m_discontinuityFramesAhead -= toRead;
 				}
 
 				const int16_t* lastFrame = outS16 + (toRead - 1u) * m_channels;
 				for (uint32_t ch = 0; ch < m_channels; ++ch)
 					m_lastOut[ch] = lastFrame[ch];
 				m_hasOutput = true;
+			}
+			else if (m_hasDiscontinuitySeam)
+			{
+				if (toRead >= m_discontinuityFramesAhead)
+				{
+					m_discontinuityFramesAhead = 0;
+					m_hasDiscontinuitySeam = false;
+				}
+				else
+				{
+					m_discontinuityFramesAhead -= toRead;
+				}
 			}
 		}
 
@@ -270,6 +332,8 @@ public:
 					m_inUnderrun = true;
 					m_crossfadeRem = 0;
 					m_pendingCrossfade = false;
+					m_hasDiscontinuitySeam = false;
+					m_discontinuityFramesAhead = 0;
 					if (m_hasOutput)
 					{
 						m_underrunStart = m_lastOut;
@@ -368,6 +432,20 @@ private:
 		const size_t n = std::min(count, m_sizeFrames);
 		m_readFrame = (m_readFrame + n) % m_capacityFrames;
 		m_sizeFrames -= n;
+		if (m_hasDiscontinuitySeam && n > 0)
+		{
+			if (n >= m_discontinuityFramesAhead)
+			{
+				m_discontinuityFramesAhead = 0;
+				m_hasDiscontinuitySeam = false;
+				if (m_hasOutput && !m_inUnderrun)
+					m_pendingCrossfade = true;
+			}
+			else
+			{
+				m_discontinuityFramesAhead -= n;
+			}
+		}
 	}
 
 	void WriteFrames(const uint8_t* src, size_t count) noexcept
@@ -420,6 +498,8 @@ private:
 	bool m_hasOutput = false;
 	bool m_inUnderrun = false;
 	bool m_pendingCrossfade = false;
+	bool m_hasDiscontinuitySeam = false;
+	size_t m_discontinuityFramesAhead = 0;
 	uint32_t m_crossfadeTotal = 0;
 	uint32_t m_crossfadeRem = 0;
 	uint32_t m_underrunFadeTotal = 0;
