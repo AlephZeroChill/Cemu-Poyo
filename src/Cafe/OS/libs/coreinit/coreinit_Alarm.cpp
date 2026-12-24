@@ -752,7 +752,7 @@ namespace coreinit
 		__OSUnlockScheduler();
 	}
 
-	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch)
+	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch)
 	{
 		if (s_rollbackAlarmGraveyard.empty() || oldestRetainedEpoch == 0)
 			return;
@@ -761,7 +761,7 @@ namespace coreinit
 		while (i < s_rollbackAlarmGraveyard.size())
 		{
 			OSHostAlarm* ha = s_rollbackAlarmGraveyard[i];
-			if (ha->destroyEpoch() < oldestRetainedEpoch)
+			if (Rollback::CanPruneGraveyardEntry(ha->createEpoch(), ha->destroyEpoch(), oldestRetainedEpoch, pinnedBaseEpoch))
 			{
 				s_rollbackAlarmGraveyard[i] = s_rollbackAlarmGraveyard.back();
 				s_rollbackAlarmGraveyard.pop_back();

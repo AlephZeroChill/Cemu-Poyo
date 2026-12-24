@@ -317,15 +317,12 @@ namespace Rollback
 			}
 			if (dropped && !g_history.empty())
 			{
-				uint64_t pruneThreadEpoch = g_history.front().threadEpoch;
-				uint64_t pruneAlarmEpoch = g_history.front().alarmEpoch;
-				if (g_baseRam.IsValid())
-				{
-					pruneThreadEpoch = std::min(pruneThreadEpoch, g_baseHle.threadEpoch);
-					pruneAlarmEpoch = std::min(pruneAlarmEpoch, g_baseHle.alarmEpoch);
-				}
-				coreinit::Rollback_PruneThreads(pruneThreadEpoch);
-				coreinit::Rollback_PruneAlarms(pruneAlarmEpoch);
+				const uint64_t pruneThreadEpoch = g_history.front().threadEpoch;
+				const uint64_t pruneAlarmEpoch = g_history.front().alarmEpoch;
+				const uint64_t pinnedBaseThreadEpoch = g_baseRam.IsValid() ? g_baseHle.threadEpoch : 0;
+				const uint64_t pinnedBaseAlarmEpoch = g_baseRam.IsValid() ? g_baseHle.alarmEpoch : 0;
+				coreinit::Rollback_PruneThreads(pruneThreadEpoch, pinnedBaseThreadEpoch);
+				coreinit::Rollback_PruneAlarms(pruneAlarmEpoch, pinnedBaseAlarmEpoch);
 			}
 		}
 

@@ -742,3 +742,16 @@ endif()
 if(WIN32)
 	target_link_libraries(CemuCafe PRIVATE iphlpapi ws2_32)
 endif()
+
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuRollbackGraveyardPruneTest
+		${CMAKE_SOURCE_DIR}/tests/rollback_graveyard_prune_test.cpp
+	)
+	target_include_directories(CemuRollbackGraveyardPruneTest PRIVATE
+		${CMAKE_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuRollbackGraveyardPruneTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRollbackGraveyardPrune COMMAND CemuRollbackGraveyardPruneTest)
+endif()
