@@ -3125,6 +3125,8 @@ void VulkanRenderer::WaitCommandBufferFinished(uint64 commandBufferId)
 		WaitForNextFinishedCommandBuffer();
 }
 
+static constexpr size_t kMaxVkPipelineCacheBytes = 1024ull * 1024ull * 1024ull;
+
 void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 {
 	SetThreadName("vkDriverPlCache");
@@ -3143,6 +3145,7 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 	}
 
 	const auto filename = dir / fmt::format(L"{:016x}.bin", CafeSystem::GetForegroundTitleId());
+	const auto tmpFilename = dir / fmt::format(L"{:016x}.bin.tmp", CafeSystem::GetForegroundTitleId());
 
 	while (true)
 	{
@@ -3165,31 +3168,68 @@ void VulkanRenderer::PipelineCacheSaveThread(size_t cache_size)
 
 		size_t size = 0;
 		VkResult res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, nullptr);
-		if (res == VK_SUCCESS && size > 0 && size != cache_size)
+		if (res == VK_SUCCESS && size > kMaxVkPipelineCacheBytes)
+		{
+			m_pipeline_cache_semaphore.reset();
+			m_pipeline_cache_save_mutex.unlock();
+			std::error_code rmEc;
+			fs::remove(tmpFilename, rmEc);
+			cache_size = size;
+			cemuLog_log(LogType::Force, "Vulkan pipeline cache exceeded {} MiB cap ({} MiB); skipping runtime save (keeping existing valid disk cache)",
+				kMaxVkPipelineCacheBytes / (1024ull * 1024ull), size / (1024ull * 1024ull));
+		}
+		else if (res == VK_SUCCESS && size > 0 && size != cache_size)
 		{
 			std::vector<uint8_t> cacheData(size);
 			res = vkGetPipelineCacheData(m_logicalDevice, m_pipeline_cache, &size, cacheData.data());
 			m_pipeline_cache_semaphore.reset();
 			m_pipeline_cache_save_mutex.unlock();
 
-			if (res == VK_SUCCESS)
+			if (res == VK_SUCCESS && size > 0 && size <= kMaxVkPipelineCacheBytes)
 			{
-
-				auto file = std::ofstream(filename, std::ios::out | std::ios::binary);
-				if (file.is_open())
+				cacheData.resize(size);
+				bool writeOk = false;
 				{
-					file.write((char*)cacheData.data(), cacheData.size());
-					file.close();
-
-					cache_size = size;
-					cemuLog_logDebug(LogType::Force, "pipeline cache saved");
+					auto file = std::ofstream(tmpFilename, std::ios::out | std::ios::binary | std::ios::trunc);
+					if (file.is_open())
+					{
+						file.write(reinterpret_cast<const char*>(cacheData.data()), static_cast<std::streamsize>(cacheData.size()));
+						file.flush();
+						writeOk = file.good();
+						file.close();
+					}
+				}
+				if (writeOk)
+				{
+					std::error_code renEc;
+					fs::rename(tmpFilename, filename, renEc);
+					if (renEc)
+					{
+						std::error_code rmEc;
+						fs::remove(filename, rmEc);
+						renEc.clear();
+						fs::rename(tmpFilename, filename, renEc);
+					}
+					if (!renEc)
+					{
+						cache_size = size;
+						cemuLog_logDebug(LogType::Force, "pipeline cache saved");
+					}
+					else
+					{
+						std::error_code rmEc;
+						fs::remove(tmpFilename, rmEc);
+						cemuLog_log(LogType::Force, "can't replace pipeline cache on disk: {}", renEc.message());
+					}
 				}
 				else
 				{
+					std::error_code rmEc;
+					fs::remove(tmpFilename, rmEc);
 					cemuLog_log(LogType::Force, "can't write pipeline cache to disk");
 				}
 			}
-			else
+			else if (res != VK_SUCCESS)
 			{
 				cemuLog_log(LogType::Force, "can't retrieve pipeline cache data: 0x{:x}", res);
 			}
@@ -3209,14 +3249,64 @@ void VulkanRenderer::CreatePipelineCache()
 	if (fs::exists(dir))
 	{
 		const auto filename = dir / fmt::format("{:016x}.bin", CafeSystem::GetForegroundTitleId());
-		auto file = std::ifstream(filename, std::ios::in | std::ios::binary | std::ios::ate);
-		if (file.is_open())
+		const auto tmpFilename = dir / fmt::format("{:016x}.bin.tmp", CafeSystem::GetForegroundTitleId());
+		std::error_code tmpEc;
+		if (fs::is_regular_file(tmpFilename, tmpEc))
+			fs::remove(tmpFilename, tmpEc);
+
+		std::error_code szEc;
+		const uint64 diskSize = fs::is_regular_file(filename, szEc) ? fs::file_size(filename, szEc) : 0ull;
+		if (!szEc && diskSize > kMaxVkPipelineCacheBytes)
 		{
-			const size_t fileSize = file.tellg();
-			file.seekg(0, std::ifstream::beg);
-			cacheData.resize(fileSize);
-			file.read((char*)cacheData.data(), cacheData.size());
-			file.close();
+			cemuLog_log(LogType::Force, "Vulkan pipeline cache \"{}\" exceeded {} MiB cap ({} MiB); starting fresh",
+				_pathToUtf8(filename), kMaxVkPipelineCacheBytes / (1024ull * 1024ull), diskSize / (1024ull * 1024ull));
+			std::error_code rmEc;
+			fs::remove(filename, rmEc);
+		}
+		else if (!szEc && diskSize > 0ull)
+		{
+			auto file = std::ifstream(filename, std::ios::in | std::ios::binary | std::ios::ate);
+			if (file.is_open())
+			{
+				const auto endPos = file.tellg();
+				if (endPos > 0 && static_cast<size_t>(endPos) <= kMaxVkPipelineCacheBytes)
+				{
+					const size_t fileSize = static_cast<size_t>(endPos);
+					file.seekg(0, std::ifstream::beg);
+					cacheData.resize(fileSize);
+					file.read(reinterpret_cast<char*>(cacheData.data()), static_cast<std::streamsize>(cacheData.size()));
+					if (!file.good() || file.gcount() != static_cast<std::streamsize>(fileSize))
+						cacheData.clear();
+				}
+				file.close();
+			}
+			// Validate VkPipelineCacheHeaderVersionOne against active GPU/driver UUID so stale
+			// driver blobs are purged cleanly on open instead of failing or causing stutter.
+			if (!cacheData.empty())
+			{
+				bool headerValid = false;
+				if (cacheData.size() >= sizeof(VkPipelineCacheHeaderVersionOne) && m_physicalDevice != VK_NULL_HANDLE)
+				{
+					VkPipelineCacheHeaderVersionOne hdr{};
+					std::memcpy(&hdr, cacheData.data(), sizeof(hdr));
+					VkPhysicalDeviceProperties physProps{};
+					vkGetPhysicalDeviceProperties(m_physicalDevice, &physProps);
+					headerValid = (hdr.headerSize >= sizeof(VkPipelineCacheHeaderVersionOne)) &&
+					              (hdr.headerSize <= cacheData.size()) &&
+					              (hdr.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE) &&
+					              (hdr.vendorID == physProps.vendorID) &&
+					              (hdr.deviceID == physProps.deviceID) &&
+					              (std::memcmp(hdr.pipelineCacheUUID, physProps.pipelineCacheUUID, VK_UUID_SIZE) == 0);
+				}
+				if (!headerValid)
+				{
+					cemuLog_log(LogType::Force, "Vulkan pipeline cache \"{}\" driver/GPU header mismatch; purging stale blob",
+						_pathToUtf8(filename));
+					cacheData.clear();
+					std::error_code rmEc;
+					fs::remove(filename, rmEc);
+				}
+			}
 		}
 	}
 
