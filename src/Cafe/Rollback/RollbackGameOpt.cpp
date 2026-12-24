@@ -29,13 +29,19 @@ namespace RollbackGameOpt
 			std::span<const ResimSkipHookDesc> level2Extra;
 		};
 
+		// Default auto-SKIP_DSP policy on resimulation. Kept false by default so AX/DSP voice
+		// cursors advance monotonically across rollback resimulation instead of pinning BGM/SFX
+		// at the restored frame (replay loop); CEMU_ROLLBACK_SKIP_DSP=1 remains opt-in.
+		constexpr bool kDefaultAutoSkipDspOnResim = false;
+
 		// ---- USA Base v16 (cross_f.rpx hash 0xdf40dcd0) ----
-		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (verified over 1,200f / 113 rollbacks).
+		// NOTE: 0x030792FC (SceneManager::prepareRender2) is intentionally EXCLUDED to prevent
+		// deferred scene-object queue use-after-free across multi-frame rollback bursts.
+		// NOTE: USA base v16 entries currently leave sig4 all-zero (passthrough).
 		constexpr ResimSkipHookDesc kSmash4UsaBaseLevel1[] = {
 			{ 0x030a9f90u, false, "core0_scene_render" },
 			{ 0x030a95c8u, false, "RenderManager::renderMainCore1" },
 			{ 0x03079290u, false, "SceneManager::prepareRender1" },
-			{ 0x030792fcu, false, "SceneManager::prepareRender2" },
 			{ 0x030a7588u, false, "endRenderWait_gx2Flush" },
 			{ 0x0347fbf4u, false, "NU::CommandDrawModel::execute" },
 			{ 0x0347ff50u, false, "NU::CommandDrawCustomDraw::execute" },
@@ -48,41 +54,59 @@ namespace RollbackGameOpt
 			{ 0x02e08070u, false, "MeleeScene::preUpdate2_uiA" },
 			{ 0x02e080dcu, false, "MeleeScene::preUpdate2_uiB" },
 			{ 0x02d3092cu, false, "BattleApp::preRenderUi" },
-			{ 0x02b0fc18u, false, "EffectPreRenderPass1" },
 		};
 		constexpr ResimSkipHookDesc kSmash4UsaBaseLevel2Extra[] = {
+			{ 0x02b0fc18u, false, "EffectPreRenderPass1" },
 			{ 0x02d667e0u, false, "BattleApp::updateGraphicsAndEffects" },
 		};
 
 		// ---- USA Update v304 / v1.1.7 (cross_f.rpx hash 0xc80dd694) ----
-		// Level 1: 100% 0-byte 1080p pixel-exact pure-render skips (including the 4 verified
-		// pixel-exact sub-calls split out of BattleApp::updateGraphicsAndEffects).
+		// NOTE: 0x028FA184 (BattleUiManager::update) is intentionally EXCLUDED because it updates
+		// Banner::syncLayoutActiveFlag (bannerLayout+0x2B), which MeleeRule::SuddenDeathCheck polls
+		// via BattleUiManager::getActiveBannerId() across TIME! -> Sudden Death transitions.
+		// NOTE: 0x033027B4 (SceneManager::prepareRender2) is intentionally EXCLUDED because it calls
+		// 0x03338554 -> 0x03340B7C to drain and free (0x03341674) the per-frame 20-byte std::list of
+		// deferred scene-object registration/update/removal ops. Skipping it across multi-frame rollback
+		// resimulation bursts leaves freed objects queued, causing a use-after-free 0xC0000005 crash
+		// dereferencing vtable+0x9c in 0x0372FAAC on the next rendered frame.
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level1[] = {
-			{ 0x03333a48u, false, "core0_scene_render" },
-			{ 0x03333060u, false, "RenderManager::renderMainCore1" },
-			{ 0x03302748u, false, "SceneManager::prepareRender1" },
-			{ 0x033027b4u, false, "SceneManager::prepareRender2" },
-			{ 0x0333100cu, false, "endRenderWait_gx2Flush" },
-			{ 0x037173ecu, false, "NU::CommandDrawModel::execute" },
-			{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute" },
-			{ 0x036decc4u, false, "NU3G::drawSubmitA" },
-			{ 0x036df03cu, false, "NU3G::drawSubmitB" },
-			{ 0x023a7fe0u, false, "MeleeScene::preUpdate1" },
-			{ 0x02919e48u, false, "MeleeScene::preUpdate2_submitA" },
-			{ 0x03023dc8u, false, "MeleeScene::preUpdate2_submitB" },
-			{ 0x0287e96cu, false, "MeleeScene::preUpdate2_submitC" },
-			{ 0x0309bef4u, false, "MeleeScene::preUpdate2_uiA" },
-			{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB" },
-			{ 0x02fbd46cu, false, "BattleApp::preRenderUi" },
-			{ 0x02d88b28u, false, "EffectPreRenderPass1" },
-			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals" },
-			{ 0x028fa184u, false, "BattleUiManager::update" },
-			{ 0x02fca150u, false, "BattleApp::updateVisualList" },
-			{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks" },
+			{ 0x03333a48u, false, "core0_scene_render",                 { 0x9421ffb0u, 0xbee1000cu, 0xdbc10030u, 0x13def4a0u } },
+			{ 0x03333060u, false, "RenderManager::renderMainCore1",     { 0x7c2b0b78u, 0x9421fef0u, 0xbeabffd4u, 0x7c0802a6u } },
+			{ 0x03302748u, false, "SceneManager::prepareRender1",       { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
+			{ 0x0333100cu, false, "endRenderWait_gx2Flush",             { 0x7c0802a6u, 0x9421ffe0u, 0x93c10018u, 0x93e1001cu } },
+			{ 0x037173ecu, false, "NU::CommandDrawModel::execute",      { 0x9421ffe0u, 0xbf410008u, 0x7c0802a6u, 0x7c7c1b78u } },
+			{ 0x03717748u, false, "NU::CommandDrawCustomDraw::execute", { 0x9421ffe0u, 0x7c0802a6u, 0xbf61000cu, 0x7c7e1b78u } },
+			{ 0x036decc4u, false, "NU3G::drawSubmitA",                  { 0x9421ffd0u, 0xbf410018u, 0x7c0802a6u, 0x7c7c1b78u } },
+			{ 0x036df03cu, false, "NU3G::drawSubmitB",                  { 0x9421ffd0u, 0xbf41001cu, 0x7c0802a6u, 0x7c9f2378u } },
+			{ 0x023a7fe0u, false, "MeleeScene::preUpdate1",             { 0x9421ffe0u, 0xbf61000cu, 0x7c0802a6u, 0x90010024u } },
+			{ 0x02919e48u, false, "MeleeScene::preUpdate2_submitA",     { 0x7c0802a6u, 0x9421ffe8u, 0x93810008u, 0x93a1000cu } },
+			{ 0x03023dc8u, false, "MeleeScene::preUpdate2_submitB",     { 0x7c0802a6u, 0x9421ffd0u, 0xdbe10020u, 0x13fffca0u } },
+			{ 0x0287e96cu, false, "MeleeScene::preUpdate2_submitC",     { 0x9421ff80u, 0x93e1002cu, 0x7c0802a6u, 0xdb810040u } },
+			{ 0x0309bef4u, false, "MeleeScene::preUpdate2_uiA",         { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x90010014u } },
+			{ 0x0309bf60u, false, "MeleeScene::preUpdate2_uiB",         { 0x7c0802a6u, 0x90010004u, 0x9421fff8u, 0x81830000u } },
+			{ 0x02fbd46cu, false, "BattleApp::preRenderUi",             { 0x7c0802a6u, 0x9421ffd8u, 0x93c10020u, 0x93a1001cu } },
+			{ 0x02bf3c68u, false, "BattleObjectManager::updateVisuals", { 0x7c0802a6u, 0x9421fff0u, 0x93c10008u, 0x93e1000cu } },
+			{ 0x02fca150u, false, "BattleApp::updateVisualList",        { 0x9421ffd0u, 0xbf210014u, 0x7c0802a6u, 0x90010034u } },
+			{ 0x033fbe6cu, false, "BattleApp::runRenderCallbacks",      { 0x7c0802a6u, 0x9421fff0u, 0x93e1000cu, 0x7c7f1b78u } },
 		};
 		constexpr ResimSkipHookDesc kSmash4UsaV304Level2Extra[] = {
-			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects" },
+			{ 0x02d88b28u, false, "EffectPreRenderPass1",                { 0x3d801035u, 0x8c0c256au, 0x2c000000u, 0x4c820020u } },
+			{ 0x02ff53fcu, false, "BattleApp::updateGraphicsAndEffects", { 0x7c0802a6u, 0x9421ffe8u, 0x93e10014u, 0x93a1000cu } },
 		};
+
+		bool VerifyGuestSig4(uint32_t pc, const std::array<uint32_t, 4>& sig4) noexcept
+		{
+			if (sig4[0] == 0u && sig4[1] == 0u && sig4[2] == 0u && sig4[3] == 0u)
+				return true;
+			if (!memory_isAddressRangeAccessible(pc, 16u))
+				return false;
+			for (uint32_t i = 0u; i < 4u; ++i)
+			{
+				if (memory_readU32(pc + i * 4u) != sig4[i])
+					return false;
+			}
+			return true;
+		}
 
 		constexpr Smash4Profile kSmash4UsaProfiles[] = {
 			{ kSmash4UsaBaseRpxHash, "USA base v16",  kSmash4UsaBaseLevel1, kSmash4UsaBaseLevel2Extra },
@@ -152,18 +176,35 @@ namespace RollbackGameOpt
 					titleId, rpxHash);
 				return;
 			}
+			size_t skippedModHooks = 0u;
 			for (const auto& h : matched->level1)
-				g_activeHooks.push_back(h);
+			{
+				if (VerifyGuestSig4(h.pc, h.sig4))
+					g_activeHooks.push_back(h);
+				else
+				{
+					++skippedModHooks;
+					cemuLog_log(LogType::Force, "[RollbackGameOpt] Skipping mod-patched Level 1 VA 0x{:08x} ({})", h.pc, h.label);
+				}
+			}
 			if (reqLevel >= 2)
 			{
 				for (const auto& h : matched->level2Extra)
-					g_activeHooks.push_back(h);
+				{
+					if (VerifyGuestSig4(h.pc, h.sig4))
+						g_activeHooks.push_back(h);
+					else
+					{
+						++skippedModHooks;
+						cemuLog_log(LogType::Force, "[RollbackGameOpt] Skipping mod-patched Level 2 VA 0x{:08x} ({})", h.pc, h.label);
+					}
+				}
 			}
-			g_skipDsp.store(true, std::memory_order_release);
+			g_skipDsp.store(kDefaultAutoSkipDspOnResim, std::memory_order_release);
 			g_optLevel.store(reqLevel, std::memory_order_release);
 			cemuLog_log(LogType::Force,
-				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, autoSkipDsp=1)",
-				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size());
+				"[RollbackGameOpt] Armed Smash 4 {} (rpxHash={:08x}) resim optimization level={} ({} leaf skip hooks, {} mod-skipped, autoSkipDsp={})",
+				matched->versionLabel, rpxHash, reqLevel, g_activeHooks.size(), skippedModHooks, kDefaultAutoSkipDspOnResim ? 1 : 0);
 		}
 	}
 
