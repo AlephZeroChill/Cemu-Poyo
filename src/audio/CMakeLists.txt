@@ -1,4 +1,5 @@
 add_library(CemuAudio
+	AudioLatencyRing.h
 	IAudioAPI.cpp
 	IAudioAPI.h
 	IAudioInputAPI.cpp
