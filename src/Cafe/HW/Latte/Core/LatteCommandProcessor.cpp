@@ -1093,6 +1093,13 @@ void LatteCP_processCommandBuffer_continuousDrawPass(DrawPassContext& drawPassCt
 			{
 				uint32 itCode = (itHeader >> 8) & 0xFF;
 				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
+				if (static_cast<size_t>(cmdEnd - cmd) < nWords)
+				{
+					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
+					cemu_assert_debug(false);
+					drawPassCtx.endDrawPass();
+					return;
+				}
 				LatteCMDPtr cmdData = cmd;
 				cmd += nWords;
 				switch (itCode)
@@ -1251,6 +1258,13 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 			{
 				uint32 itCode = (itHeader >> 8) & 0xFF;
 				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
+				if (static_cast<size_t>(cmdEnd - cmd) < nWords)
+				{
+					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
+					cemu_assert_debug(false);
+					cmd = cmdEnd;
+					break;
+				}
 				LatteCMDPtr cmdData = cmd;
 				cmd += nWords;
 				switch (itCode)
@@ -1503,6 +1517,13 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 			{
 				uint32 registerBase = (itHeader & 0xFFFF);
 				uint32 registerCount = ((itHeader >> 16) & 0x3FFF) + 1;
+				if (static_cast<size_t>(cmdEnd - cmd) < registerCount)
+				{
+					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
+					cemu_assert_debug(false);
+					cmd = cmdEnd;
+					break;
+				}
 				if (registerBase == 0x304A)
 				{
 					GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::TIMESTAMP_TOP);
@@ -1516,6 +1537,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				{
 					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
 					cemu_assert_debug(false);
+					cmd = cmdEnd;
+					break;
 				}
 			}
 			else
@@ -1523,6 +1546,8 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 				debug_printf("invalid itHeaderType %08x\n", itHeaderType);
 				LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
 				cemu_assert_debug(false);
+				cmd = cmdEnd;
+				break;
 			}
 		}
 		cemu_assert_debug(cmd == cmdEnd);
