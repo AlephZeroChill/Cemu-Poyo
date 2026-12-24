@@ -562,19 +562,28 @@ void GraphicPack2::ApplyPatchGroups(std::vector<PatchGroup*>& groups, const RPLM
 			return;
 		}
 	}
-	// allocate code cave for every group
+	// Align and pad PatchGroup code caves to the CoW page granularity so mod code-cave
+	// pages never share a write-protected CoW page with adjacent host scratch caves.
+	// Uses 4 KiB on x86/x86_64 (up to 1,024 groups in the 4 MiB CODE_CAVE pool) and
+	// 16 KiB on ARM64 (e.g. Apple Silicon 16 KiB host pages, up to 256 groups).
+#if defined(__aarch64__) || defined(_M_ARM64)
+	constexpr uint32 kCodeCavePageAlign = 16384u;
+#else
+	constexpr uint32 kCodeCavePageAlign = 4096u;
+#endif
 	for (auto patchGroup : groups)
 	{
 		if (patchGroup->codeCaveSize > 0)
 		{
-			auto codeCaveMem = RPLLoader_AllocateCodeCaveMem(256, patchGroup->codeCaveSize);
+			const uint32 alignedCaveSize = (patchGroup->codeCaveSize + kCodeCavePageAlign - 1u) & ~(kCodeCavePageAlign - 1u);
+			auto codeCaveMem = RPLLoader_AllocateCodeCaveMem(kCodeCavePageAlign, alignedCaveSize);
 			if (!codeCaveMem)
 			{
-				patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Not enough code cave memory for {} bytes, the code caves of all graphic packs share {} bytes", patchGroup->codeCaveSize, MEMORY_CODECAVEAREA_SIZE));
+				patchContext.errorHandler.printError(patchGroup, -1, fmt::format("Not enough code cave memory for {} bytes, the code caves of all graphic packs share {} bytes", alignedCaveSize, MEMORY_CODECAVEAREA_SIZE));
 				patchContext.errorHandler.showStageErrorMessageBox();
 				return;
 			}
-			cemuLog_log(LogType::Force, "Applying patch group \'{}\' (Codecave: {:08x}-{:08x})", patchGroup->name, codeCaveMem.GetMPTR(), codeCaveMem.GetMPTR() + patchGroup->codeCaveSize);
+			cemuLog_log(LogType::Force, "Applying patch group \'{}\' (Codecave: {:08x}-{:08x}, padded={}B)", patchGroup->name, codeCaveMem.GetMPTR(), codeCaveMem.GetMPTR() + patchGroup->codeCaveSize, alignedCaveSize);
 			patchGroup->codeCaveMem = codeCaveMem;
 		}
 		else

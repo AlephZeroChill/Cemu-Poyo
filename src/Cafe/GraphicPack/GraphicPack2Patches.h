@@ -212,7 +212,7 @@ private:
 	uint32 m_lineNumber;
 	uint32 m_addr;
 	uint32 m_size;
-	uint32 m_relocatedAddr;
+	uint32 m_relocatedAddr{};
 	bool m_addrRelocated{};
 };
 
@@ -250,6 +250,11 @@ public:
 	uint32 getCodeCaveSize()
 	{
 		return codeCaveSize;
+	}
+
+	const std::vector<PatchEntry*>& getPatches() const
+	{
+		return list_patches;
 	}
 
 	std::string_view getName()
