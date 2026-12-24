@@ -76,7 +76,7 @@ void IAudioAPI::InitWFX(sint32 samplerate, sint32 channels, sint32 bits_per_samp
 
 void IAudioAPI::InitializeStatic()
 {
-	s_audioDelay = GetConfig().audio_delay;
+	s_audioDelay = static_cast<uint32>(std::clamp<sint32>(GetConfig().audio_delay, 0, static_cast<sint32>(kBlockCount - 1)));
 
 #if BOOST_OS_WINDOWS
 	s_availableApis[DirectSound] = true;
@@ -119,10 +119,28 @@ AudioAPIPtr IAudioAPI::CreateDeviceFromConfig(AudioType type, sint32 rate, sint3
 	IAudioAPI::DeviceDescriptionPtr device_description;
 	if (IAudioAPI::IsAudioAPIAvailable(audio_api))
 	{
-		auto devices = IAudioAPI::GetDevices(audio_api);
-		const auto it = std::find_if(devices.begin(), devices.end(), [&selectedDevice](const auto& d) { return d->GetIdentifier() == selectedDevice; });
-		if (it != devices.end())
-			device_description = *it;
+#if HAS_CUBEB
+		// Fast-path Cubeb "default" straight to devid=nullptr without enumerating/activating
+		// every WASAPI endpoint on the host (avoids waking Bluetooth HFP or probing unrelated devices).
+		if (audio_api == Cubeb && selectedDevice == L"default")
+		{
+			device_description = std::make_shared<CubebAPI::CubebDeviceDescription>(nullptr, "default", L"Default Device");
+		}
+		else
+#endif
+		{
+			auto devices = IAudioAPI::GetDevices(audio_api);
+			const auto it = std::find_if(devices.begin(), devices.end(), [&selectedDevice](const auto& d) { return d->GetIdentifier() == selectedDevice; });
+			if (it != devices.end())
+				device_description = *it;
+#if HAS_CUBEB
+			else if (audio_api == Cubeb)
+			{
+				cemuLog_log(LogType::Force, "audio: configured Cubeb device unavailable; falling back to system default output");
+				device_description = std::make_shared<CubebAPI::CubebDeviceDescription>(nullptr, "default", L"Default Device");
+			}
+#endif
+		}
 	}
 	if (!device_description)
 		throw std::runtime_error("failed to find selected device while trying to create audio device");
@@ -208,7 +226,8 @@ void IAudioAPI::SetAudioDelayOverride(uint32 delay)
 
 uint32 IAudioAPI::GetAudioDelay() const
 {
-	return m_audioDelayOverride > 0 ? m_audioDelayOverride : s_audioDelay;
+	const uint32 raw = m_audioDelayOverride > 0 ? m_audioDelayOverride : s_audioDelay;
+	return std::min<uint32>(raw, kBlockCount - 1u);
 }
 
 AudioChannels IAudioAPI::AudioTypeToChannels(AudioType type)
