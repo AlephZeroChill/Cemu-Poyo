@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -10,12 +11,13 @@ namespace RollbackGameOpt
 		uint32_t pc;
 		bool zeroR3;
 		const char* label;
+		std::array<uint32_t, 4> sig4{ 0u, 0u, 0u, 0u };
 	};
 
 	// Resolve active game-specific resim optimization profile for the loaded title + RPX hash.
 	// Controlled by CEMU_ROLLBACK_GAME_OPT (or CEMU_SMASH4_RESIM_OPT):
 	//   0 = disabled (general rollback only)
-	//   1 = exact visuals (default ON for verified profiles; 0-byte 1080p pixel diff + auto SKIP_DSP)
+	//   1 = exact visuals (default ON for verified profiles; 0-byte 1080p pixel diff, autoSkipDsp=0)
 	//   2 = aggressive BrawlOnline ResimHide-style (also skips decorative VFX/cloth/UV-scroll prep during resim)
 	void OnRollbackArmed();
 
