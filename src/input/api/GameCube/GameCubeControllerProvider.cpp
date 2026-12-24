@@ -479,8 +479,8 @@ bool GameCubeControllerProvider::try_open_adapter(uint32 adapter_index, libusb_d
 void GameCubeControllerProvider::close_adapter(uint32 adapter_index)
 {
 	auto& adapter = m_adapters[adapter_index];
-	const bool was_running = adapter.m_reader_running.exchange(false, std::memory_order_acq_rel);
-	if (was_running && adapter.m_reader_thread.joinable())
+	adapter.m_reader_running.store(false, std::memory_order_release);
+	if (adapter.m_reader_thread.joinable())
 		adapter.m_reader_thread.join();
 
 	libusb_device_handle* handle = nullptr;
