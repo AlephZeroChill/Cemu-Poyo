@@ -307,14 +307,12 @@ set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
 if(CEMU_BUILD_TESTS AND WIN32)
-	enable_testing()
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
-	enable_testing()
 	add_executable(CemuRollbackCodeCaveSpansTest
 		tests/rollback_codecave_spans_test.cpp
 	)
@@ -336,7 +334,6 @@ endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
 if(CEMU_BUILD_TESTS)
-	enable_testing()
 	add_executable(CemuAudioLatencyTest
 		tests/audio_latency_test.cpp
 	)
