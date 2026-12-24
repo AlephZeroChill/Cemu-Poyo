@@ -198,6 +198,21 @@ namespace Rollback
 	{
 		std::vector<uint8_t> data;
 	};
+
+	// Returns true when a retired host thread/alarm graveyard entry cannot be
+	// referenced by either live rollback history (>= oldestRetainedEpoch) or
+	// an active immutable BaseSnapshot (captured at pinnedBaseEpoch after ++epoch).
+	inline bool CanPruneGraveyardEntry(uint64_t createEpoch,
+	                                   uint64_t destroyEpoch,
+	                                   uint64_t oldestRetainedEpoch,
+	                                   uint64_t pinnedBaseEpoch = 0) noexcept
+	{
+		if (oldestRetainedEpoch == 0 || destroyEpoch >= oldestRetainedEpoch)
+			return false;
+		if (pinnedBaseEpoch == 0)
+			return true;
+		return (createEpoch >= pinnedBaseEpoch) || (destroyEpoch < pinnedBaseEpoch);
+	}
 }
 
 // Subsystem snapshot/restore functions declared in their respective namespaces:
@@ -208,12 +223,12 @@ namespace coreinit
 	void Rollback_RestoreThreads(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	void Rollback_RestoreThreadsHostState(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	void Rollback_RebuildCoreRunQueueCounts();
-	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch);
+	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch = 0);
 	size_t Rollback_GetThreadsSnapshotBytes(const std::shared_ptr<RollbackThreadsSnapshot>& in);
 	uint64_t Rollback_HashThreads();
 	uint64_t Rollback_CaptureAlarms(std::vector<uint8_t>& out);
 	void Rollback_RestoreAlarms(const std::vector<uint8_t>& in);
-	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch);
+	void Rollback_PruneAlarms(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch = 0);
 	uint64_t Rollback_GetSoonestAlarmTick();
 }
 
