@@ -1093,13 +1093,12 @@ void LatteCP_processCommandBuffer_continuousDrawPass(DrawPassContext& drawPassCt
 			{
 				uint32 itCode = (itHeader >> 8) & 0xFF;
 				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
-				if (cmd + nWords > cmdEnd)
+				if (static_cast<size_t>(cmdEnd - cmd) < nWords)
 				{
 					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
 					cemu_assert_debug(false);
 					drawPassCtx.endDrawPass();
-					cmd = cmdEnd;
-					break;
+					return;
 				}
 				LatteCMDPtr cmdData = cmd;
 				cmd += nWords;
@@ -1259,7 +1258,7 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 			{
 				uint32 itCode = (itHeader >> 8) & 0xFF;
 				uint32 nWords = ((itHeader >> 16) & 0x3FFF) + 1;
-				if (cmd + nWords > cmdEnd)
+				if (static_cast<size_t>(cmdEnd - cmd) < nWords)
 				{
 					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
 					cemu_assert_debug(false);
@@ -1518,6 +1517,13 @@ void LatteCP_processCommandBuffer(DrawPassContext& drawPassCtx)
 			{
 				uint32 registerBase = (itHeader & 0xFFFF);
 				uint32 registerCount = ((itHeader >> 16) & 0x3FFF) + 1;
+				if (static_cast<size_t>(cmdEnd - cmd) < registerCount)
+				{
+					LatteCP_dumpCommandBufferError(cmdStart, cmdEnd, cmd);
+					cemu_assert_debug(false);
+					cmd = cmdEnd;
+					break;
+				}
 				if (registerBase == 0x304A)
 				{
 					GX2::__GX2NotifyEvent(GX2::GX2CallbackEventType::TIMESTAMP_TOP);
