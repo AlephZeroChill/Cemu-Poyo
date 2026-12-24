@@ -590,9 +590,13 @@ namespace LatteAddrLib
 
 	uint32 ComputeSurfaceBankSwappedWidth(E_HWTILEMODE tileMode, uint32 bpp, uint32 numSamples, uint32 pitch)
 	{
+		if (bpp == 0 || pitch == 0)
+			return 0;
 		uint32 bankSwapWidth = 0;
 		uint32 slicesPerTile = 1;
 		uint32 bytesPerSample = 8 * bpp;
+		if (bytesPerSample == 0)
+			return 0;
 		uint32 samplesPerTile = m_splitSize / bytesPerSample;
 		if (m_splitSize / bytesPerSample)
 		{
@@ -609,6 +613,8 @@ namespace LatteAddrLib
 			uint32 swapTiles = std::max<uint32>((m_swapSize >> 1) / bpp, 1);
 			uint32 swapWidth = swapTiles * 8 * m_banks;
 			uint32 heightBytes = numSamples * aspectRatioFactor * m_pipes * bpp / slicesPerTile;
+			if (bytesPerTileSlice == 0 || heightBytes == 0)
+				return 0;
 			uint32 swapMax = m_pipes * m_banks * m_rowSize / heightBytes;
 			uint32 swapMin = m_pipeInterleaveBytes * 8 * m_banks / bytesPerTileSlice;
 			uint32 swapVal;
@@ -616,7 +622,8 @@ namespace LatteAddrLib
 				swapVal = std::max(swapWidth, swapMin);
 			else
 				swapVal = swapMax;
-			for (bankSwapWidth = swapVal; bankSwapWidth >= 2 * pitch; bankSwapWidth >>= 1);
+			const uint64 twoPitch = 2ULL * static_cast<uint64>(pitch);
+			for (bankSwapWidth = swapVal; static_cast<uint64>(bankSwapWidth) >= twoPitch; bankSwapWidth >>= 1);
 		}
 		return bankSwapWidth;
 	}
