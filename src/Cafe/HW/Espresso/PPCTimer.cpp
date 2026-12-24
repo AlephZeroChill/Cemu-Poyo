@@ -4,13 +4,16 @@
 #include "util/highresolutiontimer/HighResolutionTimer.h"
 #include "Common/cpu_features.h"
 
+#include <algorithm>
+#include <atomic>
+
 #if defined(ARCH_X86_64)
 #include <immintrin.h>
 #pragma intrinsic(__rdtsc)
 #endif
 
 uint64 _rdtscLastMeasure = 0;
-uint64 _rdtscFrequency = 0;
+std::atomic<uint64> _rdtscFrequency{ 0 };
 
 struct uint128_t
 {
@@ -31,6 +34,32 @@ uint64 muldiv64(uint64 a, uint64 b, uint64 d)
 	return diva * b + moda * divb + moda * modb / d;
 }
 
+static void PPCTimer_sampleTscAndHrt(uint64& outTsc, HRTick& outTick)
+{
+	// Bracket each HighResolutionTimer read with two TSC reads and retain the
+	// tightest pair so OS thread preemption cannot skew the calibration window.
+	uint64 bestSpan = ~uint64{ 0 };
+	uint64 bestTsc = 0;
+	HRTick bestTick = 0;
+	for (int attempt = 0; attempt < 8; ++attempt)
+	{
+		_mm_mfence();
+		const uint64 t0 = __rdtsc();
+		const HRTick hrt = HighResolutionTimer::now().getTick();
+		_mm_mfence();
+		const uint64 t1 = __rdtsc();
+		const uint64 span = (t1 >= t0) ? (t1 - t0) : (~uint64{ 0 });
+		if (attempt == 0 || span < bestSpan)
+		{
+			bestSpan = span;
+			bestTsc = (t1 >= t0) ? (t0 + (span >> 1)) : t0;
+			bestTick = hrt;
+		}
+	}
+	outTsc = bestTsc;
+	outTick = bestTick;
+}
+
 uint64 PPCTimer_estimateRDTSCFrequency()
 {
     #if defined(ARCH_X86_64)
@@ -38,40 +67,38 @@ uint64 PPCTimer_estimateRDTSCFrequency()
 		cemuLog_log(LogType::Force, "Invariant TSC not supported");
     #endif
 
-	_mm_mfence();
-	uint64 tscStart = __rdtsc();
-	unsigned int startTime = GetTickCount();
-	HRTick startTick = HighResolutionTimer::now().getTick();
-	// wait roughly 3 seconds
-	while (true)
+	// Calibrate over 100 ms using HighResolutionTimer (10 MHz QPC on Windows ->
+	// >= 1,000,000 ticks -> <= 1 ppm quantization error; 1 GHz monotonic raw on
+	// Linux/macOS -> <= 0.01 ppm) instead of sleeping 3,000 ms on GetTickCount().
+	const uint64 targetFreq = std::max<uint64>(1, HighResolutionTimer::getFrequency());
+	const uint64 targetTicks = std::max<uint64>(1, targetFreq / 10ULL); // 100 ms
+
+	uint64 tscStart = 0;
+	HRTick startTick = 0;
+	PPCTimer_sampleTscAndHrt(tscStart, startTick);
+
+	while ((HighResolutionTimer::now().getTick() - startTick) < targetTicks)
 	{
-		if ((GetTickCount() - startTime) >= 3000)
-			break;
-		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	_mm_mfence();
-	HRTick stopTick = HighResolutionTimer::now().getTick();
-	uint64 tscEnd = __rdtsc();
+
+	uint64 tscEnd = 0;
+	HRTick stopTick = 0;
+	PPCTimer_sampleTscAndHrt(tscEnd, stopTick);
+
 	// derive frequency approximation from measured time difference
-	uint64 tsc_diff = tscEnd - tscStart;
-	uint64 hrtFreq = 0;
-	uint64 hrtDiff = HighResolutionTimer::getTimeDiffEx(startTick, stopTick, hrtFreq);
-	uint64 tsc_freq = muldiv64(tsc_diff, hrtFreq, hrtDiff);
+	const uint64 tsc_diff = (tscEnd > tscStart) ? (tscEnd - tscStart) : 1;
+	uint64 hrtFreq = targetFreq;
+	const uint64 rawHrtDiff = (stopTick > startTick) ? HighResolutionTimer::getTimeDiffEx(startTick, stopTick, hrtFreq) : 1;
+	const uint64 hrtDiff = std::max<uint64>(1, rawHrtDiff);
+	const uint64 tsc_freq = muldiv64(tsc_diff, std::max<uint64>(1, hrtFreq), hrtDiff);
 
-	// uint64 freqMultiplier = tsc_freq / hrtFreq;
-	//cemuLog_log(LogType::Force, "RDTSC measurement test:");
-	//cemuLog_log(LogType::Force, "TSC-diff:   0x{:016x}", tsc_diff);
-	//cemuLog_log(LogType::Force, "TSC-freq:   0x{:016x}", tsc_freq);
-	//cemuLog_log(LogType::Force, "HPC-diff:   0x{:016x}", qpc_diff);
-	//cemuLog_log(LogType::Force, "HPC-freq:   0x{:016x}", (uint64)qpc_freq.QuadPart);
-	//cemuLog_log(LogType::Force, "Multiplier: 0x{:016x}", freqMultiplier);
-
-	return tsc_freq;
+	return std::max<uint64>(1, tsc_freq);
 }
 
 int PPCTimer_initThread()
 {
-	_rdtscFrequency = PPCTimer_estimateRDTSCFrequency();
+	_rdtscFrequency.store(PPCTimer_estimateRDTSCFrequency(), std::memory_order_release);
 	return 0;
 }
 
@@ -97,7 +124,7 @@ uint64 PPCTimer_getRawTsc()
 
 uint64 PPCTimer_microsecondsToTsc(uint64 us)
 {
-	return (us * _rdtscFrequency) / 1000000ULL;
+	return (us * _rdtscFrequency.load(std::memory_order_relaxed)) / 1000000ULL;
 }
 
 uint64 PPCTimer_tscToMicroseconds(uint64 us)
@@ -106,19 +133,19 @@ uint64 PPCTimer_tscToMicroseconds(uint64 us)
 	r.low = _umul128(us, 1000000ULL, &r.high);
 
 	uint64 remainder;
-	const uint64 microseconds = _udiv128(r.high, r.low, _rdtscFrequency, &remainder);
+	const uint64 microseconds = _udiv128(r.high, r.low, _rdtscFrequency.load(std::memory_order_relaxed), &remainder);
 
 	return microseconds;
 }
 
 bool PPCTimer_isReady()
 {
-	return _rdtscFrequency != 0;
+	return _rdtscFrequency.load(std::memory_order_acquire) != 0;
 }
 
 void PPCTimer_waitForInit()
 {
-	while (!PPCTimer_isReady()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	while (!PPCTimer_isReady()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 FSpinlock sTimerSpinlock;
@@ -150,7 +177,7 @@ uint64 PPCTimer_getFromRDTSC()
 	#endif
 
 	uint64 remainder;
-	uint64 elapsedTick = _udiv128(_rdtscAcc.high, _rdtscAcc.low, _rdtscFrequency, &remainder);
+	uint64 elapsedTick = _udiv128(_rdtscAcc.high, _rdtscAcc.low, _rdtscFrequency.load(std::memory_order_relaxed), &remainder);
 
 	_rdtscAcc.low = remainder;
 	_rdtscAcc.high = 0;
