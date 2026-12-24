@@ -5,6 +5,8 @@
 #include "Cafe/Rollback/RollbackHarness.h"
 #include "Cafe/Rollback/RollbackNet.h"
 #include "Cafe/Online/OnlinePlugin.h"
+#include "Cafe/GraphicPack/GraphicPack2.h"
+#include "Cafe/GraphicPack/GraphicPack2Patches.h"
 #include "Cafe/HW/Espresso/PPCState.h"
 #include "Cafe/HW/Espresso/PoyoBridge.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
@@ -161,10 +163,52 @@ namespace Rollback
 				if (!r || !r->isMapped())
 					continue;
 				const auto id = r->areaId;
+				if (id == MMU_MEM_AREA_ID::CODE_CAVE)
+				{
+					// Track only allocated graphic-pack PatchGroup code caves (e.g. .asm mods
+					// storing mutable runtime state in a code cave) while keeping host/online
+					// scratch caves excluded.
+					const uint64_t caveBase = r->getBase();
+					const uint64_t caveEnd = caveBase + static_cast<uint64_t>(r->getSize());
+					std::vector<CodeCaveRegion> regions;
+					for (const auto& gp : GraphicPack2::GetActiveGraphicPacks())
+					{
+						if (!gp)
+							continue;
+						for (PatchGroup* pg : gp->GetPatchGroups())
+						{
+							if (!pg)
+								continue;
+							const uint64_t pgBase = pg->getCodeCaveBase();
+							const uint64_t pgSize = pg->getCodeCaveSize();
+							if (pgBase != 0 && pgSize != 0)
+								regions.push_back({pgBase, pgSize});
+							// Also cover explicit CODE_CAVE PatchEntryInstruction pages (e.g. mods writing
+							// directly to 0x018xxxxx without `.origin = codecave`).
+							for (PatchEntry* pe : pg->getPatches())
+							{
+								auto* instr = dynamic_cast<PatchEntryInstruction*>(pe);
+								if (!instr)
+									continue;
+								const uint64_t va = instr->getRelocatedAddr();
+								const uint64_t sz = instr->getSize();
+								if (sz != 0 && va >= caveBase && va < caveEnd)
+									regions.push_back({va, sz});
+							}
+						}
+					}
+					uint64_t totalCaveBytes = 0;
+					const size_t mergedCount = CollectCodeCaveSpans(caveBase, caveEnd, regions, mergedExcl, spans, &totalCaveBytes);
+					if (mergedCount > 0)
+					{
+						cemuLog_log(LogType::Force, "[RollbackCow] Tracking {} graphic-pack PatchGroup CODE_CAVE span(s) ({} KiB)",
+							mergedCount, totalCaveBytes / 1024u);
+					}
+					continue;
+				}
 				if (id == MMU_MEM_AREA_ID::CODE_MAIN ||
 					id == MMU_MEM_AREA_ID::CODE_TRAMPOLINE ||
 					id == MMU_MEM_AREA_ID::CODE_LOW0 ||
-					id == MMU_MEM_AREA_ID::CODE_CAVE ||
 					id == MMU_MEM_AREA_ID::IOSU_PRIVATE)
 					continue;
 				uint64_t cur = r->getBase();

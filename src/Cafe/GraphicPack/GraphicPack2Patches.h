@@ -252,6 +252,11 @@ public:
 		return codeCaveSize;
 	}
 
+	const std::vector<PatchEntry*>& getPatches() const
+	{
+		return list_patches;
+	}
+
 	std::string_view getName()
 	{
 		return name;
