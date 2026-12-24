@@ -310,6 +310,20 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
 endif()
 
+if(CEMU_BUILD_TESTS)
+	enable_testing()
+	add_executable(CemuRollbackCodeCaveSpansTest
+		tests/rollback_codecave_spans_test.cpp
+	)
+	target_include_directories(CemuRollbackCodeCaveSpansTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuRollbackCodeCaveSpansTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuRollbackCodeCaveSpans COMMAND CemuRollbackCodeCaveSpansTest)
+endif()
+
 set(NO_ASIO_BUILD ON CACHE BOOL "" FORCE)
 set(BUILD_DOCS OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/gekkonet/GekkoLib" EXCLUDE_FROM_ALL)

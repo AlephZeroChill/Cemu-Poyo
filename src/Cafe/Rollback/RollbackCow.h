@@ -1,9 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Rollback
@@ -13,6 +16,84 @@ namespace Rollback
 		uint32_t base;
 		uint32_t size;
 	};
+
+	struct CodeCaveRegion
+	{
+		uint64_t base;
+		uint64_t size;
+	};
+
+	// Collects page-aligned WritableSpan entries for PatchGroup CODE_CAVE regions within
+	// [caveBase, caveEnd), merging overlapping/adjacent regions and subtracting sorted
+	// non-overlapping `mergedExcl`. Returns the number of merged regions before exclusion.
+	inline size_t CollectCodeCaveSpans(uint64_t caveBase,
+	                                   uint64_t caveEnd,
+	                                   std::span<const CodeCaveRegion> regions,
+	                                   const std::vector<std::pair<uint32_t, uint32_t>>& mergedExcl,
+	                                   std::vector<WritableSpan>& outSpans,
+	                                   uint64_t* outTotalBytes = nullptr)
+	{
+		if (outTotalBytes)
+			*outTotalBytes = 0;
+		if (caveEnd <= caveBase || regions.empty())
+			return 0;
+
+		constexpr uint64_t kPageMask = 4095ULL;
+		std::vector<std::pair<uint64_t, uint64_t>> pgRanges;
+		pgRanges.reserve(regions.size());
+		for (const auto& reg : regions)
+		{
+			if (reg.size == 0 || reg.base < caveBase || reg.base >= caveEnd)
+				continue;
+			const uint64_t regEnd = (reg.size > caveEnd - reg.base) ? caveEnd : (reg.base + reg.size);
+			const uint64_t a = std::max<uint64_t>(caveBase, reg.base & ~kPageMask);
+			const uint64_t b = std::min<uint64_t>(caveEnd, (regEnd + kPageMask) & ~kPageMask);
+			if (b > a)
+				pgRanges.emplace_back(a, b);
+		}
+		if (pgRanges.empty())
+			return 0;
+
+		std::sort(pgRanges.begin(), pgRanges.end());
+		std::vector<std::pair<uint64_t, uint64_t>> mergedPg;
+		for (const auto& pr : pgRanges)
+		{
+			if (!mergedPg.empty() && pr.first <= mergedPg.back().second)
+				mergedPg.back().second = std::max(mergedPg.back().second, pr.second);
+			else
+				mergedPg.push_back(pr);
+		}
+
+		uint64_t totalCaveBytes = 0;
+		for (const auto& pr : mergedPg)
+		{
+			uint64_t cur = pr.first;
+			const uint64_t end = pr.second;
+			for (const auto& ex : mergedExcl)
+			{
+				if (static_cast<uint64_t>(ex.second) <= cur)
+					continue;
+				if (static_cast<uint64_t>(ex.first) >= end)
+					break;
+				if (static_cast<uint64_t>(ex.first) > cur)
+				{
+					const uint64_t len = static_cast<uint64_t>(ex.first) - cur;
+					outSpans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(len)});
+					totalCaveBytes += len;
+				}
+				cur = std::max<uint64_t>(cur, ex.second);
+			}
+			if (cur < end)
+			{
+				const uint64_t len = end - cur;
+				outSpans.push_back({static_cast<uint32_t>(cur), static_cast<uint32_t>(len)});
+				totalCaveBytes += len;
+			}
+		}
+		if (outTotalBytes)
+			*outTotalBytes = totalCaveBytes;
+		return mergedPg.size();
+	}
 
 	struct CowCounters
 	{
