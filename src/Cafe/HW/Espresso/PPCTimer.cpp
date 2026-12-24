@@ -150,6 +150,16 @@ void PPCTimer_waitForInit()
 
 FSpinlock sTimerSpinlock;
 
+void PPCTimer_syncFromVirtualCycles(uint64 virtualCycles)
+{
+	sTimerSpinlock.lock();
+	_mm_mfence();
+	_rdtscLastMeasure = __rdtsc();
+	_rdtscAcc = { 0, 0 };
+	_tickSummary = virtualCycles;
+	sTimerSpinlock.unlock();
+}
+
 // thread safe
 uint64 PPCTimer_getFromRDTSC()
 {

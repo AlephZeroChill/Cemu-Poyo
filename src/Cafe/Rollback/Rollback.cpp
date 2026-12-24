@@ -1257,7 +1257,10 @@ namespace Rollback
 
 		const bool ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
 		if (!wasActive)
-			g_active.store(false, std::memory_order_release);
+		{
+			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			g_active.store(false, std::memory_order_seq_cst);
+		}
 		if (!ok)
 			return false;
 
@@ -1425,7 +1428,11 @@ namespace Rollback
 		ClearHistory();
 		if (g_cow.IsArmed())
 			g_cow.Shutdown();
-		g_active.store(false, std::memory_order_release);
+		if (g_active.load(std::memory_order_acquire))
+		{
+			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+			g_active.store(false, std::memory_order_seq_cst);
+		}
 		coreinit::SetSingleThreadSchedulerBypass(false);
 		cemuLog_log(LogType::Force, "[RollbackBase] Disengaged per-match Gameplay Rollback (net stopped, CoW disarmed, free-running menus)");
 	}
@@ -1820,7 +1827,8 @@ namespace Rollback
 				if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
 				{
 					coreinit::SetSingleThreadSchedulerBypass(false);
-					g_active.store(false, std::memory_order_release);
+					PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+					g_active.store(false, std::memory_order_seq_cst);
 					g_test.phase = TestPhase::Done;
 					return;
 				}
