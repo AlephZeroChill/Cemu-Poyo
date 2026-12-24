@@ -318,4 +318,18 @@ if(MSVC)
 endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
+if(CEMU_BUILD_TESTS)
+	enable_testing()
+	add_executable(CemuAudioLatencyTest
+		tests/audio_latency_test.cpp
+	)
+	target_include_directories(CemuAudioLatencyTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuAudioLatencyTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuAudioLatency COMMAND CemuAudioLatencyTest)
+endif()
+
 add_subdirectory(src)
