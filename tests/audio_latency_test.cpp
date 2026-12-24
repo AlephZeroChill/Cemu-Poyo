@@ -119,7 +119,6 @@ AxOutSimMetrics RunAxOutSimulation(const AxOutSimConfig& cfg, AudioSink& sink)
 	double lastAxCheck = 0.0;
 	double nextWasapiPull = effectiveWasapiPeriodMs;
 	uint32_t axGroupCounter = 0;
-	uint64_t producedFramesTotal = 0;
 
 	std::vector<int16_t> blockBuf(kBlockFrames * kChannels, 0);
 	std::vector<int16_t> pullBuf(pullFrames * kChannels, 0);
@@ -167,7 +166,6 @@ AxOutSimMetrics RunAxOutSimulation(const AxOutSimConfig& cfg, AudioSink& sink)
 					if (!sink.PushBlock(blockBuf.data()))
 						++m.blocksDroppedByPush;
 					++m.blocksProduced;
-					producedFramesTotal += kBlockFrames;
 				}
 			}
 		}
@@ -569,11 +567,12 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		CHECK(out[0] == 16000);
 		CHECK(out[479 * 2] == 16000);
 
-		// Drain remaining 96 frames from posBlk, then push negBlk and signal rollback discontinuity.
-		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+		// Drain remaining 96 frames from posBlk, signal rollback discontinuity at the
+		// real seam (before post-rollback audio is pushed), then push negBlk.
 		std::vector<int16_t> drain96(96 * kChannels, 0);
 		CHECK(ring.Pull(drain96.data(), 96, kDelayBlocks) == 96);
 		ring.NotifyDiscontinuity();
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
 
 		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
 		// Must smoothly blend from +16000 to -16000 across 144 frames (3 ms @ 48 kHz) with zero step click!
@@ -586,6 +585,75 @@ void TestNotifyDiscontinuityAndRollbackBursts()
 		CHECK(out[143 * 2] == -16000);
 		CHECK(out[200 * 2] == -16000);
 		REACHED("notify_discontinuity_crossfade");
+	}
+
+	// 1b. Buffered pre-rollback audio (> 1 pull) + mid-Pull() seam boundary test.
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> posBlk1(kBlockFrames * kChannels, 16000);
+		std::vector<int16_t> posBlk2(kBlockFrames * kChannels, 8000);
+		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -16000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+
+		CHECK(ring.PushBlock(posBlk1.data(), kDelayBlocks));
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480); // 96 frames of +16000 remain
+		CHECK(ring.PushBlock(posBlk2.data(), kDelayBlocks));     // 672 frames (14 ms) pre-rollback buffered
+		CHECK(ring.BufferedFrames() == 672u);
+
+		// Signal rollback discontinuity while 672 frames of pre-rollback audio are still buffered.
+		ring.NotifyDiscontinuity();
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+
+		// Pull #1 (480 frames): entirely pre-rollback audio - ZERO false crossfade at frame 0 or frame 96.
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		for (size_t f = 0; f < 96; ++f)
+			CHECK(out[f * 2] == 16000 && out[f * 2 + 1] == 16000);
+		for (size_t f = 96; f < 480; ++f)
+			CHECK(out[f * 2] == 8000 && out[f * 2 + 1] == 8000);
+
+		// Pull #2 (480 frames): seam falls mid-Pull() at exact frame 192 (672 - 480).
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		for (size_t f = 0; f < 192; ++f)
+			CHECK(out[f * 2] == 8000 && out[f * 2 + 1] == 8000);
+		const int32_t seamFirstStep = std::abs(static_cast<int32_t>(out[192 * 2]) - 8000);
+		CHECK(seamFirstStep > 0 && seamFirstStep <= 300);
+		int32_t maxSeamStep = seamFirstStep;
+		for (size_t f = 193; f < 340; ++f)
+			maxSeamStep = std::max(maxSeamStep, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
+		CHECK(maxSeamStep <= 300);
+		CHECK(out[335 * 2] == -16000); // 192 + 143
+		CHECK(out[400 * 2] == -16000);
+		REACHED("notify_discontinuity_mid_pull_seam");
+	}
+
+	// 1c. Exact Pull()-boundary seam (m_sizeFrames == 480 when NotifyDiscontinuity() is called).
+	{
+		AudioLatencyRing ring(kRate, kChannels, kBlockFrames, 16, kCapacityBlocks);
+		std::vector<int16_t> posBlk(kBlockFrames * kChannels, 16000);
+		std::vector<int16_t> negBlk(kBlockFrames * kChannels, -16000);
+		std::vector<int16_t> out(480 * kChannels, 0);
+		std::vector<int16_t> drain96(96 * kChannels, 0);
+
+		CHECK(ring.PushBlock(posBlk.data(), kDelayBlocks));
+		CHECK(ring.Pull(drain96.data(), 96, kDelayBlocks) == 96); // 480 frames remain
+		CHECK(ring.BufferedFrames() == 480u);
+		ring.NotifyDiscontinuity();
+		CHECK(ring.PushBlock(negBlk.data(), kDelayBlocks));
+
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		for (size_t f = 0; f < 480; ++f)
+			CHECK(out[f * 2] == 16000 && out[f * 2 + 1] == 16000);
+
+		CHECK(ring.Pull(out.data(), 480, kDelayBlocks) == 480);
+		const int32_t firstStep = std::abs(static_cast<int32_t>(out[0]) - 16000);
+		CHECK(firstStep > 0 && firstStep <= 300);
+		int32_t maxAdjDiff = firstStep;
+		for (size_t f = 1; f < 160; ++f)
+			maxAdjDiff = std::max(maxAdjDiff, std::abs(static_cast<int32_t>(out[f * 2]) - static_cast<int32_t>(out[(f - 1) * 2])));
+		CHECK(maxAdjDiff <= 300);
+		CHECK(out[143 * 2] == -16000);
+		CHECK(out[200 * 2] == -16000);
+		REACHED("notify_discontinuity_exact_boundary");
 	}
 
 	// 2. 1000-frame rollback burst property test (d=4..8, 480-frame WASAPI pulls, 8-35 ms resim bursts)
@@ -688,6 +756,8 @@ int main()
 		"trim_to_target",
 		"fuzz_500_trials",
 		"notify_discontinuity_crossfade",
+		"notify_discontinuity_mid_pull_seam",
+		"notify_discontinuity_exact_boundary",
 		"rollback_burst_1000f_property",
 	};
 	for (const char* tag : requiredTags)
