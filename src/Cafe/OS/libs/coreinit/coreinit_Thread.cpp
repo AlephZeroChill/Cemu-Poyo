@@ -2041,7 +2041,7 @@ namespace coreinit
 		Rollback_RebuildCoreRunQueueCounts();
 	}
 
-	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch)
+	void Rollback_PruneThreads(uint64_t oldestRetainedEpoch, uint64_t pinnedBaseEpoch)
 	{
 		if (s_rollbackThreadGraveyard.empty() && !s_deferredDeleteHostThread)
 			return;
@@ -2057,7 +2057,8 @@ namespace coreinit
 			while (i < s_rollbackThreadGraveyard.size())
 			{
 				OSHostThread* ht = s_rollbackThreadGraveyard[i];
-				if (ht->destroyEpoch < oldestRetainedEpoch && !IsHostThreadRunningOnAnyCore(ht))
+				if (Rollback::CanPruneGraveyardEntry(ht->createEpoch, ht->destroyEpoch, oldestRetainedEpoch, pinnedBaseEpoch) &&
+				    !IsHostThreadRunningOnAnyCore(ht))
 				{
 					s_rollbackThreadGraveyard[i] = s_rollbackThreadGraveyard.back();
 					s_rollbackThreadGraveyard.pop_back();
