@@ -10,6 +10,7 @@
 #include <atomic>
 #include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -91,6 +92,12 @@ namespace
 		Engine(poyo::GuestMemory& memory, uint64_t codeBytes, uint32_t threads, const DragoonEngine::Callbacks& callbacks)
 			: m_memory(memory), m_callbacks(callbacks), m_hooks(std::make_unique<Hook[]>(kMostHooks))
 		{
+			auto envFlag = [](const char* name, bool def) {
+				const char* v = std::getenv(name);
+				if (!v || !v[0])
+					return def;
+				return v[0] != '0';
+			};
 			dragoon_options options{};
 			options.layout = kLayout;
 			options.user = this;
@@ -101,6 +108,10 @@ namespace
 			options.threads = threads;
 			// No game takes the way round from one end of the addresses to the other. Poyo relies on that, too.
 			options.margin = true;
+			options.liveness = DRAGOON_LIVE_CALLING;
+			if (const char* lv = std::getenv("DRAGOON_LIVENESS"); lv && lv[0])
+				options.liveness = static_cast<uint32_t>(std::strtoul(lv, nullptr, 10));
+			m_precompileEnabled = envFlag("DRAGOON_PRECOMPILE", true);
 			const dragoon_compute estimates[2] = {&Reciprocal, &ReciprocalRoot};
 			m_engine = dragoon_ppc_new(&options, &kRegisters, estimates);
 			m_table = dragoon_table(m_engine);
@@ -242,6 +253,8 @@ namespace
 
 		void Precompile(const uint32_t* pcs, size_t count, bool) noexcept override
 		{
+			if (!m_precompileEnabled)
+				return;
 			uint32_t gqr[8];
 			m_callbacks.quantization(gqr);
 			const std::vector<uint64_t> all(pcs, pcs + count);
@@ -397,6 +410,7 @@ namespace
 		void* m_timebaseUser = nullptr;
 		std::atomic<bool> m_stop{false};
 		std::atomic<uint64_t> m_interpreted{0};
+		bool m_precompileEnabled = true;
 	};
 }
 
