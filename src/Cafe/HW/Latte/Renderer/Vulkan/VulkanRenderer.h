@@ -432,6 +432,7 @@ private:
 
 		// draw sequence
 		bool drawSequenceSkip; // if true, skip draw_execute()
+		bool drawSequenceExecuted{ false }; // true if at least one draw emitted in the current sequence
 	}m_state;
 
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};
