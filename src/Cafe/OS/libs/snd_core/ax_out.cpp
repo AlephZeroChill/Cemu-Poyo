@@ -4,21 +4,23 @@
 #include "config/CemuConfig.h"
 #include "config/LaunchSettings.h"
 #include "Common/CafeStaticVar.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/Rollback/Rollback.h"
+#include <atomic>
 #include <cstring>
 
 namespace snd_core
 {
-	uint32 numProcessedFrames = 0;
+	std::atomic<uint32> numProcessedFrames{0};
 
 	void resetNumProcessedFrames()
 	{
-		numProcessedFrames = 0;
+		numProcessedFrames.store(0, std::memory_order_release);
 	}
 
 	uint32 getNumProcessedFrames()
 	{
-		return numProcessedFrames;
+		return numProcessedFrames.load(std::memory_order_acquire);
 	}
 
 	sint32 __AXMode[AX_DEV_COUNT]; // audio mode (AX_MODE_*) per device
@@ -400,6 +402,11 @@ namespace snd_core
 
 	uint32 numQueuedFramesSndGeneric = 0;
 
+	uint32 getPendingQueuedFrames()
+	{
+		return static_cast<uint32>(numQueuedFramesSndGeneric - numProcessedFrames.load(std::memory_order_acquire));
+	}
+
 	void AXOut_init()
 	{
 
@@ -541,7 +548,8 @@ namespace snd_core
 	{
 		if (!snd_core::isInitialized())
 			return;
-		if (numQueuedFramesSndGeneric == snd_core::getNumProcessedFrames())
+		const uint32 maxPending = coreinit::__CemuIsParallelCore2() ? 12u : 1u;
+		if (static_cast<uint32>(numQueuedFramesSndGeneric - snd_core::getNumProcessedFrames()) < maxPending)
 		{
 			if (!Rollback::IsResimulating())
 				AXOut_updateDevicePlayState(true);
@@ -557,7 +565,7 @@ namespace snd_core
 		{
 			uint32 queued;
 			uint32 processed;
-		} hdr{numQueuedFramesSndGeneric, numProcessedFrames};
+		} hdr{numQueuedFramesSndGeneric, numProcessedFrames.load(std::memory_order_acquire)};
 		out.resize(sizeof(hdr));
 		std::memcpy(out.data(), &hdr, sizeof(hdr));
 		Rollback_CaptureVoiceState(out);
@@ -576,7 +584,7 @@ namespace snd_core
 			return;
 		std::memcpy(&hdr, in.data(), sizeof(hdr));
 		numQueuedFramesSndGeneric = hdr.queued;
-		numProcessedFrames = hdr.processed;
+		numProcessedFrames.store(hdr.processed, std::memory_order_release);
 		const uint8_t* p = in.data() + sizeof(hdr);
 		const uint8_t* end = in.data() + in.size();
 		Rollback_RestoreVoiceState(p, end);

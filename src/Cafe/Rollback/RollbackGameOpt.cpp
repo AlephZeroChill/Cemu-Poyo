@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace RollbackGameOpt
@@ -212,6 +213,30 @@ namespace RollbackGameOpt
 	bool ShouldSkipDspOnResim()
 	{
 		return g_skipDsp.load(std::memory_order_relaxed);
+	}
+
+	bool ShouldAutoEnableParallelCore2()
+	{
+		if (ParseRequestedLevel() <= 0)
+			return false;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_SKIP_DSP"); v && v[0] == '0')
+			return false;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_FORCE_FULL_CHECKSUM"); v && v[0] && v[0] != '0')
+			return false;
+		if (const char* v = std::getenv("CEMU_ROLLBACK_FUZZ_VERIFY"); v && v[0] && v[0] != '0')
+			return false;
+		if (std::thread::hardware_concurrency() < 4)
+			return false;
+		const uint64_t titleId = CafeSystem::GetForegroundTitleId();
+		const uint32_t rpxHash = CafeSystem::GetRPXHashUpdated();
+		if (titleId != kSmash4UsaTitleId)
+			return false;
+		for (const auto& prof : kSmash4UsaProfiles)
+		{
+			if (prof.rpxHash == rpxHash)
+				return true;
+		}
+		return false;
 	}
 
 	std::span<const ResimSkipHookDesc> GetActiveResimSkipHooks()

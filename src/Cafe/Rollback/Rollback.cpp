@@ -394,6 +394,9 @@ namespace Rollback
 			uint64_t refIncHash = 0;
 			uint64_t refThrHash = 0;
 			uint64_t refVcyc = 0;
+			uint32_t refGpChk = 0;
+			uint64_t gpVerifyPassed = 0;
+			uint64_t gpVerifyFailed = 0;
 			std::unordered_map<uint32_t, std::vector<uint8_t>> refPages;
 
 			// Stats
@@ -2338,6 +2341,19 @@ namespace Rollback
 					                   (newVcyc == g_fuzz.refVcyc) && incOk;
 					if (!incOk)
 						g_fuzz.incHashMismatches++;
+					if (OnlinePlugin::GetActive() != nullptr)
+					{
+						const uint32_t newGpChk = OnlinePlugin::ComputeGameplayChecksum(static_cast<int32_t>(g_simFrame));
+						if (newGpChk == g_fuzz.refGpChk)
+							g_fuzz.gpVerifyPassed++;
+						else
+						{
+							g_fuzz.gpVerifyFailed++;
+							cemuLog_log(LogType::Force,
+								"[RollbackFuzz] GP MISMATCH at frame={} depth={}: gp=0x{:08x} (ref=0x{:08x})",
+								g_simFrame, g_fuzz.rbDepth, newGpChk, g_fuzz.refGpChk);
+						}
+					}
 					if (allOk)
 					{
 						g_fuzz.verifyPassed++;
@@ -2381,12 +2397,14 @@ namespace Rollback
 				if (!g_test.faults.empty()) meanFaults /= g_test.faults.size();
 				const auto& cc = g_cow.GetCounters();
 				cemuLog_log(LogType::Force,
-					"[RollbackFuzz] COMPLETE ({} frames, {} rollbacks [{} chained], verify={}/{}, incErr={} | {} {}T): "
+					"[RollbackFuzz] COMPLETE ({} frames, {} rollbacks [{} chained], verify={}/{}, gpVerify={}/{}, incErr={} | {} {}T): "
 					"save_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f}) | "
 					"dirtyPg={:.0f} logged={:.1f} KiB/f faults/f={:.2f} hot={} cooled={} | "
 					"restore_ms mean={:.3f} p50={:.3f} p95={:.3f} (cow_p50={:.3f} hle_p50={:.3f} clean={}/{}) +jit={}",
 					g_simFrame, g_fuzz.totalRollbacks, g_fuzz.chainedRollbacks,
-					g_fuzz.verifyPassed, g_fuzz.verifyPassed + g_fuzz.verifyFailed, g_fuzz.incHashMismatches,
+					g_fuzz.verifyPassed, g_fuzz.verifyPassed + g_fuzz.verifyFailed,
+					g_fuzz.gpVerifyPassed, g_fuzz.gpVerifyPassed + g_fuzz.gpVerifyFailed,
+					g_fuzz.incHashMismatches,
 					g_cow.ActiveSimdName(), g_cow.ActiveWorkerCount(),
 					Mean(g_test.saveMs), Pct(g_test.saveMs, 0.5), Pct(g_test.saveMs, 0.95),
 					Pct(g_test.saveCowMs, 0.5), Pct(g_test.saveHleMs, 0.5),
@@ -2438,6 +2456,9 @@ namespace Rollback
 					}
 					g_fuzz.refThrHash = coreinit::Rollback_HashThreads();
 					g_fuzz.refVcyc = g_virtualCycles.load(std::memory_order_relaxed);
+					g_fuzz.refGpChk = OnlinePlugin::GetActive()
+						? OnlinePlugin::ComputeGameplayChecksum(static_cast<int32_t>(g_simFrame))
+						: 0u;
 					// Capture touched pages only on first few or if we ever see a mismatch (kept lightweight)
 					if (g_fuzz.verifyFailed > 0 || g_fuzz.totalRollbacks < 3)
 						g_cow.CaptureTouchedPages(g_history.front().cowSnapId, g_fuzz.refPages);

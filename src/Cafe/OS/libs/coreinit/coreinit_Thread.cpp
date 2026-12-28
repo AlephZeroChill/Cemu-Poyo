@@ -5,6 +5,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/Rollback/Rollback.h"
+#include "Cafe/Rollback/RollbackGameOpt.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "Cafe/OS/libs/coreinit/coreinit_GHS.h"
@@ -73,6 +74,32 @@ namespace coreinit
 	CounterSemaphore g_coreRunQueueThreadCount[3];
 
 	bool g_isMulticoreMode;
+	bool g_parallelCore2 = false;
+
+	namespace
+	{
+		std::mutex g_core2StateMtx;
+		std::condition_variable g_core2StateCv;
+		std::atomic<bool> g_core2PauseReq{false};
+		std::atomic<bool> g_core2Running{false};
+		uint64_t g_core2LastBoundaryVc = 0;
+
+		void PauseCore2ForBoundary()
+		{
+			std::unique_lock lk(g_core2StateMtx);
+			g_core2PauseReq.store(true, std::memory_order_release);
+			g_core2StateCv.wait(lk, [] { return !g_core2Running.load(std::memory_order_acquire); });
+		}
+
+		void ResumeCore2AfterBoundary()
+		{
+			{
+				std::lock_guard lk(g_core2StateMtx);
+				g_core2PauseReq.store(false, std::memory_order_release);
+			}
+			g_core2StateCv.notify_all();
+		}
+	}
 
 #if BOOST_OS_WINDOWS
 	namespace
@@ -206,6 +233,11 @@ namespace coreinit
 	bool __CemuIsMulticoreMode()
 	{
 		return g_isMulticoreMode;
+	}
+
+	bool __CemuIsParallelCore2()
+	{
+		return g_parallelCore2;
 	}
 
 	// create host thread (fiber) that will be used to run the PPC instance
@@ -865,12 +897,17 @@ namespace coreinit
 			return;
 		if (thread->suspendCounter != 0)
 			return;
+		const uint32 aff = thread->context.affinity;
 		for (sint32 i = 0; i < PPC_CORE_COUNT; i++)
 		{
 			if (thread->currentRunQueue[i] != nullptr)
 				continue; // already on the queue
 			// check affinity
 			if(!thread->context.hasCoreAffinitySet(i))
+				continue;
+			// In parallel-Core-2 mode, keep threads that can run on Core 0/1 off Core 2's host thread
+			// so only Core-2-exclusive threads (e.g. AXIst, nus::DeviceUpdateThread) run on Thread 2.
+			if (g_parallelCore2 && i == 2 && (aff & 3u) != 0)
 				continue;
 			g_coreRunQueue.GetPtr()[i].addThread(thread, thread->linkRun + i);
 			thread->currentRunQueue[i] = (g_coreRunQueue.GetPtr() + i);
@@ -1256,7 +1293,7 @@ namespace coreinit
 		else
 			executedCycles -= hCPU->skippedCycles;
 		thread->totalCycles += (uint64)executedCycles;
-		if (Rollback::IsActive())
+		if (Rollback::IsActive() && (!g_parallelCore2 || GetAssignedCoreIndex() != 2))
 		{
 			const uint64 adv = (uint64)std::max<sint64>(100, executedCycles) * 2ULL;
 			Rollback::AdvanceExecutedCycles(adv);
@@ -1356,11 +1393,57 @@ namespace coreinit
 	// this is necessary since we can't block in __OSThreadSwitchToNext() (__OSStoreThread + thread switch must happen inside same scheduler lock)
 	void __OSThreadCoreIdle(void* unusedParam)
 	{
-		bool isMainCore = g_isMulticoreMode == false || GetAssignedCoreIndex() == 1;
-		sint32 coreIndex = GetAssignedCoreIndex();
+		const uint32 assignedCore = GetAssignedCoreIndex();
+		const bool isParallelCore2Worker = g_parallelCore2 && assignedCore == 2;
+		bool isMainCore = isParallelCore2Worker ? false : (g_isMulticoreMode == false || assignedCore == 1);
+		sint32 coreIndex = static_cast<sint32>(assignedCore);
 		__OSUnlockScheduler();
-		if (g_isMulticoreMode == false)
+		if (g_isMulticoreMode == false && !g_parallelCore2)
 			SetCurrentThreadIsSingleCoreSched(true);
+		if (isParallelCore2Worker)
+		{
+			while (true)
+			{
+				{
+					std::unique_lock lk(g_core2StateMtx);
+					g_core2StateCv.wait(lk, [] {
+						return !g_core2PauseReq.load(std::memory_order_acquire) || !sSchedulerActive.load(std::memory_order_relaxed);
+					});
+					if (!sSchedulerActive.load(std::memory_order_relaxed))
+						break;
+					g_core2Running.store(true, std::memory_order_release);
+				}
+				while (!g_core2PauseReq.load(std::memory_order_acquire) &&
+				       sSchedulerActive.load(std::memory_order_relaxed) &&
+				       !g_coreRunQueueThreadCount[2].isZero())
+				{
+					__OSLockScheduler();
+					OSThread_t* nextThread = __OSGetNextRunableThread(2);
+					if (nextThread)
+					{
+						cemu_assert_debug(nextThread->state == OSThread_t::THREAD_STATE::STATE_RUNNING);
+						FrameTelemetry::CoreBusyBegin(2);
+						__OSSwitchToThreadFiber(nextThread, 2);
+						FrameTelemetry::CoreBusyEnd(2);
+					}
+					__OSUnlockScheduler();
+				}
+				const bool pausedNow = g_core2PauseReq.load(std::memory_order_acquire);
+				{
+					std::lock_guard lk(g_core2StateMtx);
+					g_core2Running.store(false, std::memory_order_release);
+				}
+				g_core2StateCv.notify_all();
+				if (!sSchedulerActive.load(std::memory_order_relaxed))
+					break;
+				if (!pausedNow && g_coreRunQueueThreadCount[2].isZero())
+					g_coreRunQueueThreadCount[2].waitUntilNonZero();
+				if (!sSchedulerActive.load(std::memory_order_relaxed))
+					break;
+			}
+			Fiber::Switch(*GetSchedulerFiber());
+			return;
+		}
 		while (true)
 		{
 			if (!g_coreRunQueueThreadCount[coreIndex].isZero()) // avoid hammering the lock on the main core if there is no runable thread
@@ -1380,15 +1463,45 @@ namespace coreinit
 			{
 				if (Rollback::HasPendingBoundary())
 				{
+					if (g_parallelCore2)
+						PauseCore2ForBoundary();
 					Rollback::HandleBoundary(coreIndex);
+					if (g_parallelCore2)
+					{
+						g_core2LastBoundaryVc = Rollback::GetVirtualCycles();
+						ResumeCore2AfterBoundary();
+					}
 				}
 				if (Rollback::IsActive())
 				{
-					if (g_coreRunQueueThreadCount[0].isZero() &&
-						g_coreRunQueueThreadCount[1].isZero() &&
-						g_coreRunQueueThreadCount[2].isZero())
+					const bool core01Idle = g_coreRunQueueThreadCount[0].isZero() && g_coreRunQueueThreadCount[1].isZero();
+					if (core01Idle)
 					{
-						Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+						if (!g_parallelCore2)
+						{
+							if (g_coreRunQueueThreadCount[2].isZero())
+								Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+						}
+						else
+						{
+							const uint64_t vc = Rollback::GetVirtualCycles();
+							const bool withinOneFrame = (FrameTelemetry::CurrentFrame() > 0) &&
+								(vc >= g_core2LastBoundaryVc) &&
+								((vc - g_core2LastBoundaryVc) < 22'000'000ULL);
+							const bool allowOverlap = withinOneFrame &&
+								snd_core::isInitialized() &&
+								(snd_core::getPendingQueuedFrames() < 6u);
+							const bool c2Active = !g_coreRunQueueThreadCount[2].isZero() || g_core2Running.load(std::memory_order_acquire);
+							if (!allowOverlap && c2Active)
+							{
+								std::this_thread::sleep_for(std::chrono::microseconds(50));
+								Rollback::AdvanceExecutedCycles(180'000ULL);
+							}
+							else
+							{
+								Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
+							}
+						}
 					}
 					Rollback::TickDeterministicEvents();
 				}
@@ -1396,8 +1509,8 @@ namespace coreinit
 				{
 					__OSCheckSystemEvents();
 				}
-				if(g_isMulticoreMode == false)
-					coreIndex = (coreIndex + 1) % 3;
+				if (g_isMulticoreMode == false)
+					coreIndex = g_parallelCore2 ? ((coreIndex == 0) ? 1 : 0) : ((coreIndex + 1) % 3);
 			}
 			else
 			{
@@ -1445,8 +1558,8 @@ namespace coreinit
 		bool isMainThread = g_isMulticoreMode == false || assignedCore == 1;
 
 		// find next thread to run
-		// for main thread we force switching to the idle loop since it calls __OSCheckSystemEvents()
-		if(isMainThread)
+		// for main thread (and parallel-Core-2 worker) we force switching to the idle loop
+		if (isMainThread || (g_parallelCore2 && assignedCore == 2))
 			Fiber::Switch(*g_idleLoopFiber[assignedCore]);
 		else if (OSThread_t* nextThread = __OSGetNextRunableThread(coreIndex))
 		{
@@ -1579,7 +1692,25 @@ namespace coreinit
 		}
 		cemu_assert_debug(numCPUEmulationThreads == 1 || numCPUEmulationThreads == 3);
 		g_isMulticoreMode = numCPUEmulationThreads > 1;
+		const char* pc2Env = std::getenv("CEMU_PARALLEL_CORE2");
+		const bool pc2Explicit = (pc2Env && pc2Env[0]);
 		if (numCPUEmulationThreads == 1)
+		{
+			g_parallelCore2 = pc2Explicit ? (pc2Env[0] != '0') : RollbackGameOpt::ShouldAutoEnableParallelCore2();
+		}
+		else
+		{
+			g_parallelCore2 = false;
+		}
+		if (g_parallelCore2)
+		{
+			SetSingleThreadSchedulerBypass(false);
+			cemuLog_log(LogType::Force, "[Core2Parallel] Running Core 2 on dedicated scheduler thread (Cores 0+1 on main thread; source={})",
+				pc2Explicit ? "CEMU_PARALLEL_CORE2=1" : "auto:Smash4+GAME_OPT");
+			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
+			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)2);
+		}
+		else if (numCPUEmulationThreads == 1)
 			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
 		else if (numCPUEmulationThreads == 3)
 		{
@@ -1597,6 +1728,11 @@ namespace coreinit
 	{
 		std::unique_lock _lock(sSchedulerStateMtx);
 		sSchedulerActive.store(false);
+		{
+			std::lock_guard lk(g_core2StateMtx);
+			g_core2PauseReq.store(false, std::memory_order_release);
+		}
+		g_core2StateCv.notify_all();
 		for (size_t i = 0; i < Espresso::CORE_COUNT; i++)
 			g_coreRunQueueThreadCount[i].increment(); // make sure to wake up cores if they are paused and waiting for runnable threads
 		// wait for threads to stop execution

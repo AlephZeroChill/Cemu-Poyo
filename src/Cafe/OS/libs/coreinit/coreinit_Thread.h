@@ -519,6 +519,7 @@ namespace coreinit
 	void InitializeConcurrency();
 
 	bool __CemuIsMulticoreMode();
+	bool __CemuIsParallelCore2();
 
 	OSThread_t* OSGetDefaultThread(sint32 coreIndex);
 	void* OSGetDefaultThreadStack(sint32 coreIndex, uint32& size);
