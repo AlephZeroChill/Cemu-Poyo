@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -219,6 +220,12 @@ namespace RollbackGameOpt
 	{
 		if (ParseRequestedLevel() <= 0)
 			return false;
+		if (LaunchSettings::GetMachineSessionJson().has_value())
+			return false;
+		if (const char* v = std::getenv("CEMU_SMASH4_GP_ROLLBACK"); v && v[0] == '0')
+			return false;
+		if (const char* v = std::getenv("CEMU_SMASH4_GP_TEST"); v && v[0] && v[0] != '0')
+			return false;
 		if (const char* v = std::getenv("CEMU_ROLLBACK_SKIP_DSP"); v && v[0] == '0')
 			return false;
 		if (const char* v = std::getenv("CEMU_ROLLBACK_FORCE_FULL_CHECKSUM"); v && v[0] && v[0] != '0')
@@ -236,6 +243,17 @@ namespace RollbackGameOpt
 			if (prof.rpxHash == rpxHash)
 				return true;
 		}
+		return false;
+	}
+
+	bool IsParallelCore2AudioThread(uint32_t entryPc, const char* threadName)
+	{
+		if (CafeSystem::GetForegroundTitleId() != kSmash4UsaTitleId)
+			return false;
+		if (CafeSystem::GetRPXHashUpdated() == kSmash4UsaV304RpxHash && entryPc == 0x03699bdcu)
+			return true;
+		if (threadName && std::strcmp(threadName, "nus::DeviceUpdateThread") == 0)
+			return true;
 		return false;
 	}
 
