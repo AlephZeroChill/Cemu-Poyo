@@ -1186,9 +1186,12 @@ namespace Rollback
 
 	void HarnessNetplayLeave()
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		g_net.StopSession();
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_hasActiveNetOp = false;
+		if (coreinit::__CemuIsParallelCore2())
+			coreinit::Rollback_RebuildCoreRunQueueCounts();
 	}
 
 	void FillHarnessNetplayStatus(picojson::object& out)
@@ -1212,6 +1215,7 @@ namespace Rollback
 
 	void ShutdownAll()
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		OnlinePlugin::Shutdown();
 		g_baseRam.Clear();
 		g_net.Shutdown();
@@ -1221,6 +1225,7 @@ namespace Rollback
 
 	bool CaptureBaseSnapshot(int32_t coreIndex)
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		const uint64_t t0 = NowNs();
 		// Freeze virtual clock and async host VSync/AX timers BEFORE draining GPU and copying RAM/HLE,
 		// otherwise LatteThread / host timers can mutate flip counters or queues mid-capture.
@@ -1278,6 +1283,7 @@ namespace Rollback
 
 	bool RestoreBaseSnapshot(int32_t& coreIndex)
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		if (!g_baseRam.IsValid())
 			return false;
 
@@ -1286,6 +1292,8 @@ namespace Rollback
 		g_gameplayLocalMatch = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
+		if (coreinit::__CemuIsParallelCore2())
+			coreinit::Rollback_RebuildCoreRunQueueCounts();
 		g_hasActiveNetOp = false;
 		g_netOps.clear();
 		g_netOpCursor = 0;
@@ -1324,6 +1332,7 @@ namespace Rollback
 
 	bool EngageGameplayMatchRollback(int32_t coreIndex, bool startNetSession)
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		TCL::Rollback_WaitGpuIdle();
 		RollbackGameOpt::OnRollbackArmed();
 		if (PoyoBridge::IsEnabled())
@@ -1380,6 +1389,8 @@ namespace Rollback
 			}
 			g_gameplayLocalMatch = false;
 			g_sessionRunning.store(true, std::memory_order_release);
+			if (coreinit::__CemuIsParallelCore2())
+				coreinit::Rollback_RebuildCoreRunQueueCounts();
 		}
 		else
 		{
@@ -1403,6 +1414,8 @@ namespace Rollback
 				g_test.phase = g_fuzz.enabled ? TestPhase::FuzzLoop : TestPhase::RunA;
 				g_test.compiledAtStressStart = PoyoBridge::GetCompiledCount();
 				g_sessionRunning.store(true, std::memory_order_release);
+				if (coreinit::__CemuIsParallelCore2())
+					coreinit::Rollback_RebuildCoreRunQueueCounts();
 				cemuLog_log(LogType::Force, "[RollbackTest] Activated deterministic rollback at gameplay match start (bootFrame={}, mode={}, opt={})",
 					g_bootSwapCount, g_fuzz.enabled ? (g_fuzz.noRollback ? "FUZZ_REF" : "FUZZ") : "TEST",
 					RollbackGameOpt::GetActiveOptLevel());
@@ -1412,6 +1425,8 @@ namespace Rollback
 				g_gameplayLocalMatch = true;
 				g_gameplayLocalJustEngaged = isReplay;
 				g_sessionRunning.store(true, std::memory_order_release);
+				if (coreinit::__CemuIsParallelCore2())
+					coreinit::Rollback_RebuildCoreRunQueueCounts();
 			}
 		}
 		const uint64_t initHash = g_cow.GetRamXorHash();
@@ -1423,6 +1438,7 @@ namespace Rollback
 
 	void DisengageGameplayMatchRollback()
 	{
+		coreinit::ScopedParallelCore2Pause pauseCore2;
 		g_net.StopSession();
 		nsyshid::GameCubeAdapterDevice::StopAllHostRumble();
 		if (auto c = InputManager::instance().get_vpad_controller(0))
@@ -1436,6 +1452,8 @@ namespace Rollback
 		g_gameplayLocalJustEngaged = false;
 		g_sessionRunning.store(false, std::memory_order_release);
 		g_resimulating.store(false, std::memory_order_release);
+		if (coreinit::__CemuIsParallelCore2())
+			coreinit::Rollback_RebuildCoreRunQueueCounts();
 		g_lastMatchRamHashAtomic.store(0, std::memory_order_release);
 		g_hasActiveNetOp = false;
 		g_netOps.clear();
@@ -1802,6 +1820,8 @@ namespace Rollback
 				if (!g_net.StartSession(ramHash0, thrHash0))
 					return;
 				g_sessionRunning.store(true, std::memory_order_release);
+				if (coreinit::__CemuIsParallelCore2())
+					coreinit::Rollback_RebuildCoreRunQueueCounts();
 
 				// Drive the very first GekkoNet step (Save(0) + Advance(0)) before leaving HandleBoundary!
 				auto onSave = [&](int32_t frame, uint32_t* checksumOut) {
@@ -1856,6 +1876,8 @@ namespace Rollback
 					return;
 				}
 				g_sessionRunning.store(true, std::memory_order_release);
+				if (coreinit::__CemuIsParallelCore2())
+					coreinit::Rollback_RebuildCoreRunQueueCounts();
 				g_simFrame = 0;
 				ClearHistory();
 

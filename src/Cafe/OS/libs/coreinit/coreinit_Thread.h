@@ -520,6 +520,25 @@ namespace coreinit
 
 	bool __CemuIsMulticoreMode();
 	bool __CemuIsParallelCore2();
+	void PauseParallelCore2();
+	void ResumeParallelCore2();
+
+	struct ScopedParallelCore2Pause
+	{
+		bool active;
+		ScopedParallelCore2Pause() : active(__CemuIsParallelCore2())
+		{
+			if (active)
+				PauseParallelCore2();
+		}
+		~ScopedParallelCore2Pause()
+		{
+			if (active)
+				ResumeParallelCore2();
+		}
+		ScopedParallelCore2Pause(const ScopedParallelCore2Pause&) = delete;
+		ScopedParallelCore2Pause& operator=(const ScopedParallelCore2Pause&) = delete;
+	};
 
 	OSThread_t* OSGetDefaultThread(sint32 coreIndex);
 	void* OSGetDefaultThreadStack(sint32 coreIndex, uint32& size);

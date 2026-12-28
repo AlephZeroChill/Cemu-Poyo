@@ -28,6 +28,11 @@ namespace RollbackGameOpt
 	// Cores 0+1 (e.g. Smash 4 with CEMU_ROLLBACK_GAME_OPT >= 1 and no full-RAM checksum mode).
 	bool ShouldAutoEnableParallelCore2();
 
+	// Whether a Core-2-exclusive guest thread is a verified audio-only worker eligible to run
+	// on the parallel Core 2 host thread (keeps ResourceSystem, MultitaskEngine, render_parallel,
+	// etc. deterministic on the main scheduler thread).
+	bool IsParallelCore2AudioThread(uint32_t entryPc, const char* threadName);
+
 	// Guest PCs to skip with a zero-overhead Poyo leaf hook while Rollback::IsResimulating() is true.
 	std::span<const ResimSkipHookDesc> GetActiveResimSkipHooks();
 
