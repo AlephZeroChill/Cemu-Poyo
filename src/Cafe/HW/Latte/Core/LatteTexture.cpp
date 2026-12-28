@@ -267,6 +267,13 @@ bool LatteTexture_IsFormatViewCompatible(Latte::E_GX2SURFFMT formatA, Latte::E_G
 		if (formatA == Latte::E_GX2SURFFMT::R8_G8_B8_A8_UNORM && hwFormatB == Latte::E_HWFMT::HWFMT_2_10_10_10)
 			return false;
 
+		// disallow raw bit-aliasing between RGBA8 and floating-point HDR formats:
+		// transient MEM1 reuse otherwise copies opaque RGBA8 pixels (alpha 0xFF -> exponent 0x1F)
+		// into R11_G11_B10_FLOAT / R16_G16_B16_A16_FLOAT, injecting NaN/Inf/65000.0 into HDR passes
+		if (hwFormatA == Latte::E_HWFMT::HWFMT_8_8_8_8 &&
+			(formatB == Latte::E_GX2SURFFMT::R11_G11_B10_FLOAT || formatB == Latte::E_GX2SURFFMT::R16_G16_B16_A16_FLOAT))
+			return false;
+
 		// format A1B5G5R5 views are not compatible with other 16-bit formats in OpenGL
 		if (formatA == Latte::E_GX2SURFFMT::A1_B5_G5_R5_UNORM || formatB == Latte::E_GX2SURFFMT::A1_B5_G5_R5_UNORM)
 			return false;
