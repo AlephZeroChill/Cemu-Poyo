@@ -1627,6 +1627,10 @@ namespace coreinit
 #if BOOST_OS_LINUX
 	#include <unistd.h>
 	#include <sys/prctl.h>
+	#include <sched.h>
+	#include <pthread.h>
+	#include <fstream>
+	#include <set>
 
 	std::vector<pid_t> g_schedulerThreadIds;
 	std::mutex g_schedulerThreadIdsLock;
@@ -1638,11 +1642,247 @@ namespace coreinit
 	}
 #endif
 
+	namespace
+	{
+		struct SharedL3PinTarget
+		{
+			bool active = false;
+#if BOOST_OS_LINUX
+			cpu_set_t mask{};
+#elif BOOST_OS_WINDOWS
+			GROUP_AFFINITY groupAffinity{};
+#endif
+		};
+
+		SharedL3PinTarget g_parallelCore2L3Pin;
+
+#if BOOST_OS_LINUX
+		uint64_t ParseSysfsSizeKiB(const std::string& s)
+		{
+			char* end = nullptr;
+			const unsigned long long val = std::strtoull(s.c_str(), &end, 10);
+			if (!end || end == s.c_str())
+				return 0;
+			if (*end == 'M' || *end == 'm')
+				return static_cast<uint64_t>(val) * 1024ULL;
+			if (*end == 'G' || *end == 'g')
+				return static_cast<uint64_t>(val) * 1024ULL * 1024ULL;
+			return static_cast<uint64_t>(val);
+		}
+
+		bool ParseCpuListToMask(const std::string& list, const cpu_set_t& allowed, cpu_set_t& outMask, int& outCount)
+		{
+			CPU_ZERO(&outMask);
+			outCount = 0;
+			const char* p = list.c_str();
+			while (*p)
+			{
+				while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\n' || *p == '\r')
+					++p;
+				if (!*p)
+					break;
+				char* end = nullptr;
+				const long a = std::strtol(p, &end, 10);
+				if (end == p)
+					break;
+				long b = a;
+				p = end;
+				if (*p == '-')
+				{
+					++p;
+					b = std::strtol(p, &end, 10);
+					if (end == p)
+						break;
+					p = end;
+				}
+				for (long cpu = a; cpu <= b; ++cpu)
+				{
+					if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(static_cast<int>(cpu), &allowed))
+					{
+						if (!CPU_ISSET(static_cast<int>(cpu), &outMask))
+						{
+							CPU_SET(static_cast<int>(cpu), &outMask);
+							++outCount;
+						}
+					}
+				}
+			}
+			return outCount > 0;
+		}
+#endif
+
+		void InitParallelCore2L3Pin()
+		{
+			g_parallelCore2L3Pin = {};
+			if (const char* env = std::getenv("CEMU_PARALLEL_CORE2_PIN"); env && env[0] == '0')
+				return;
+
+#if BOOST_OS_LINUX
+			cpu_set_t allowed{};
+			CPU_ZERO(&allowed);
+			if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+				return;
+
+			struct Domain
+			{
+				cpu_set_t mask{};
+				int cpuCount = 0;
+				uint64_t l3KiB = 0;
+				int firstCpu = CPU_SETSIZE;
+			};
+			std::vector<Domain> domains;
+			std::set<std::string> seenLists;
+
+			for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+			{
+				if (!CPU_ISSET(cpu, &allowed))
+					continue;
+				for (int idx = 0; idx < 8; ++idx)
+				{
+					const std::string base = fmt::format("/sys/devices/system/cpu/cpu{}/cache/index{}", cpu, idx);
+					std::ifstream fLevel(base + "/level");
+					if (!fLevel)
+						break;
+					int level = 0;
+					fLevel >> level;
+					if (level != 3)
+						continue;
+					std::ifstream fList(base + "/shared_cpu_list");
+					std::string listStr;
+					if (!fList || !std::getline(fList, listStr) || listStr.empty())
+						break;
+					if (!seenLists.insert(listStr).second)
+						break;
+					cpu_set_t dmask{};
+					int cnt = 0;
+					if (!ParseCpuListToMask(listStr, allowed, dmask, cnt) || cnt < 2)
+						break;
+					uint64_t sizeKiB = 0;
+					if (std::ifstream fSize(base + "/size"); fSize)
+					{
+						std::string szStr;
+						if (std::getline(fSize, szStr))
+							sizeKiB = ParseSysfsSizeKiB(szStr);
+					}
+					int firstCpu = CPU_SETSIZE;
+					for (int c = 0; c < CPU_SETSIZE; ++c)
+					{
+						if (CPU_ISSET(c, &dmask))
+						{
+							firstCpu = c;
+							break;
+						}
+					}
+					domains.push_back({dmask, cnt, sizeKiB, firstCpu});
+					break;
+				}
+			}
+
+			if (domains.size() < 2)
+				return;
+
+			// Pick the L3 domain with the largest cache (prefers 3D V-Cache CCD on dual-CCD X3D),
+			// breaking ties by most allowed CPUs, then lowest CPU index.
+			const Domain* best = &domains[0];
+			for (size_t i = 1; i < domains.size(); ++i)
+			{
+				const Domain& d = domains[i];
+				if (d.l3KiB > best->l3KiB ||
+				    (d.l3KiB == best->l3KiB && d.cpuCount > best->cpuCount) ||
+				    (d.l3KiB == best->l3KiB && d.cpuCount == best->cpuCount && d.firstCpu < best->firstCpu))
+				{
+					best = &d;
+				}
+			}
+
+			g_parallelCore2L3Pin.active = true;
+			g_parallelCore2L3Pin.mask = best->mask;
+			cemuLog_log(LogType::Force,
+				"[Core2Parallel] Pinning OSSched[core=0] and OSSched[core=2] to shared L3 domain ({} CPUs, L3={} KiB, domains={})",
+				best->cpuCount, best->l3KiB, domains.size());
+#elif BOOST_OS_WINDOWS
+			DWORD len = 0;
+			GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+			if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0)
+				return;
+			std::vector<uint8_t> buf(len);
+			if (!GetLogicalProcessorInformationEx(RelationCache,
+			                                      reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+			                                      &len))
+				return;
+
+			DWORD_PTR procMask = 0, sysMask = 0;
+			const bool hasProcMask = GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) != 0;
+
+			struct Domain
+			{
+				GROUP_AFFINITY ga{};
+				int cpuCount = 0;
+				uint32_t l3Bytes = 0;
+			};
+			std::vector<Domain> domains;
+
+			size_t offset = 0;
+			while (offset < len)
+			{
+				const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + offset);
+				if (info->Size == 0)
+					break;
+				if (info->Relationship == RelationCache && info->Cache.Level == 3)
+				{
+					GROUP_AFFINITY ga = info->Cache.GroupMask;
+					if (hasProcMask && ga.Group == 0)
+						ga.Mask &= static_cast<KAFFINITY>(procMask);
+					int cnt = 0;
+					for (KAFFINITY m = ga.Mask; m; m &= (m - 1))
+						++cnt;
+					if (cnt >= 2)
+						domains.push_back({ga, cnt, info->Cache.CacheSize});
+				}
+				offset += info->Size;
+			}
+
+			if (domains.size() < 2)
+				return;
+
+			const Domain* best = &domains[0];
+			for (size_t i = 1; i < domains.size(); ++i)
+			{
+				const Domain& d = domains[i];
+				if (d.l3Bytes > best->l3Bytes ||
+				    (d.l3Bytes == best->l3Bytes && d.cpuCount > best->cpuCount))
+				{
+					best = &d;
+				}
+			}
+
+			g_parallelCore2L3Pin.active = true;
+			g_parallelCore2L3Pin.groupAffinity = best->ga;
+			cemuLog_log(LogType::Force,
+				"[Core2Parallel] Pinning OSSched[core=0] and OSSched[core=2] to shared L3 domain ({} CPUs, L3={} KiB, domains={})",
+				best->cpuCount, best->l3Bytes >> 10, domains.size());
+#endif
+		}
+
+		void ApplyParallelCore2L3PinToCurrentThread()
+		{
+			if (!g_parallelCore2L3Pin.active)
+				return;
+#if BOOST_OS_LINUX
+			pthread_setaffinity_np(pthread_self(), sizeof(g_parallelCore2L3Pin.mask), &g_parallelCore2L3Pin.mask);
+#elif BOOST_OS_WINDOWS
+			SetThreadGroupAffinity(GetCurrentThread(), &g_parallelCore2L3Pin.groupAffinity, nullptr);
+#endif
+		}
+	}
+
 	void OSSchedulerCoreEmulationThread(void* _assignedCoreIndex)
 	{
 		SetThreadName(fmt::format("OSSched[core={}]", (uintptr_t)_assignedCoreIndex).c_str());
 		const uint32 assignedCore = static_cast<uint32>(reinterpret_cast<uintptr_t>(_assignedCoreIndex));
 		SetAssignedCoreIndex(assignedCore);
+		if (g_parallelCore2)
+			ApplyParallelCore2L3PinToCurrentThread();
 
 		ConfigureHostFloatingPointEnvironment();
 
@@ -1705,6 +1945,7 @@ namespace coreinit
 		if (g_parallelCore2)
 		{
 			SetSingleThreadSchedulerBypass(false);
+			InitParallelCore2L3Pin();
 			cemuLog_log(LogType::Force, "[Core2Parallel] Running Core 2 on dedicated scheduler thread (Cores 0+1 on main thread; source={})",
 				pc2Explicit ? "CEMU_PARALLEL_CORE2=1" : "auto:Smash4+GAME_OPT");
 			sSchedulerThreads.emplace_back(OSSchedulerCoreEmulationThread, (void*)0);
