@@ -135,6 +135,26 @@ namespace coreinit
 					_mm_pause();
 				}
 			}
+			else if (coreinit::__CemuIsParallelCore2())
+			{
+				// Core 2 audio workers run on a separate host thread while Cores 0/1/non-audio-2
+				// share the main scheduler thread. Spin briefly for cross-thread contention without
+				// hitting the scheduler lock, then yield so same-host-thread owners and
+				// ScopedParallelCore2Pause can always make forward progress without deadlocking.
+				uint32 spinCount = 0;
+				while (!spinlock->ownerThread.atomic_compare_exchange(nullptr, currentThread))
+				{
+					if (++spinCount < 256)
+					{
+						_mm_pause();
+					}
+					else
+					{
+						spinCount = 0;
+						OSYieldThread();
+					}
+				}
+			}
 			else
 			{
 				// we are in single-core mode and the lock will never be released unless we let other threads resume work
