@@ -989,6 +989,8 @@ namespace PoyoBridge
 		if (s_installed)
 			return;
 		s_installed = true;
+		if (g_isDragoon)
+			DragoonEngine::OnFightStart(*g_engine);
 
 		uint32_t profileCount = 0;
 		for (const auto& desc : RollbackGameOpt::GetActiveResimSkipHooks())

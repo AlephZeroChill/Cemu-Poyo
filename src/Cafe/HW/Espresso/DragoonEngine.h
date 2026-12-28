@@ -24,4 +24,7 @@ namespace DragoonEngine
 
 	// Logs what an engine from Create has done so far.
 	void LogStats(const poyo::Engine& engine);
+
+	// Optional hook invoked when gameplay starts (used for fight-only seen-mark recording).
+	void OnFightStart(poyo::Engine& engine);
 }

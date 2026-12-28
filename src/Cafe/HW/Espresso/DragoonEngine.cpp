@@ -126,6 +126,7 @@ namespace
 			const dragoon_compute estimates[2] = {&Reciprocal, &ReciprocalRoot};
 			m_engine = dragoon_ppc_new(&options, &kRegisters, estimates);
 			m_table = dragoon_table(m_engine);
+			InitSeenMarks(envFlag("DRAGOON_SEEN_CLEAR_ON_START", false));
 			dragoon_hook_stop(m_engine, kReturned, kReturnedReason);
 		}
 
@@ -138,6 +139,7 @@ namespace
 		void LogStats() const
 		{
 			SaveRegionList();
+			SaveSeenMarks();
 			const dragoon_stats s = dragoon_get_stats(m_engine);
 			cemuLog_log(LogType::Force,
 				"[Dragoon] {} regions from {} instructions, {} KiB of code and {} KiB of tables, {} ms of compiling (longest {} us), "
@@ -146,6 +148,15 @@ namespace
 				s.regions, s.instructions, s.code >> 10, s.tables >> 10, s.nanoseconds / 1000000, s.longest / 1000,
 				s.wasted, s.changed, s.context, s.flushes, s.entered, m_interpreted.load(), m_hookCount,
 				s.late, s.late_nanoseconds / 1000);
+		}
+
+		void OnFightStart()
+		{
+			if (!m_seen || !m_seenClearOnStart || !m_engine)
+				return;
+			std::memset(m_seen, 0, kSeenCount);
+			dragoon_flush(m_engine);
+			cemuLog_log(LogType::Force, "[Dragoon] Cleared seen marks and flushed regions at fight start");
 		}
 
 		poyo::GuestMemory& memory() noexcept override { return m_memory; }
@@ -479,10 +490,75 @@ namespace
 			}
 		}
 
+		void InitSeenMarks(bool clearOnStart)
+		{
+			const char* loadEnv = std::getenv("DRAGOON_SEEN_LOAD");
+			const char* saveEnv = std::getenv("DRAGOON_SEEN_SAVE");
+			if ((!loadEnv || !loadEnv[0]) && (!saveEnv || !saveEnv[0]))
+				return;
+			if (saveEnv && saveEnv[0])
+				m_seenSavePath = std::filesystem::path(saveEnv);
+			m_seenClearOnStart = clearOnStart;
+			m_seen = dragoon_seen(m_engine, kSeenStart, kSeenCount);
+			if (!m_seen)
+				return;
+			if (loadEnv && loadEnv[0])
+			{
+				if (std::ifstream in(loadEnv, std::ios::binary | std::ios::ate); in)
+				{
+					const auto bytes = in.tellg();
+					if (bytes > 0)
+					{
+						const size_t n = std::min<size_t>(static_cast<size_t>(bytes), kSeenCount);
+						in.seekg(0);
+						in.read(reinterpret_cast<char*>(m_seen), static_cast<std::streamsize>(n));
+						size_t nonzero = 0;
+						for (size_t i = 0; i < n; ++i)
+							nonzero += (m_seen[i] != 0);
+						cemuLog_log(LogType::Force, "[Dragoon] Loaded {} non-zero seen marks ({} KiB) from {}", nonzero, n >> 10, loadEnv);
+					}
+				}
+			}
+		}
+
+		void SaveSeenMarks() const
+		{
+			if (!m_seen || m_seenSavePath.empty())
+				return;
+			size_t last = 0;
+			size_t nonzero = 0;
+			for (size_t i = 0; i < kSeenCount; ++i)
+			{
+				if (m_seen[i] != 0)
+				{
+					++nonzero;
+					last = i + 1;
+				}
+			}
+			std::error_code ec;
+			if (m_seenSavePath.has_parent_path())
+				std::filesystem::create_directories(m_seenSavePath.parent_path(), ec);
+			const auto tmp = m_seenSavePath.string() + ".tmp";
+			if (std::ofstream out(tmp, std::ios::binary | std::ios::trunc); out)
+			{
+				if (last > 0)
+					out.write(reinterpret_cast<const char*>(m_seen), static_cast<std::streamsize>(last));
+				out.close();
+				std::filesystem::rename(tmp, m_seenSavePath, ec);
+				cemuLog_log(LogType::Force, "[Dragoon] Saved {} non-zero seen marks ({} KiB) to {}", nonzero, last >> 10, m_seenSavePath.string());
+			}
+		}
+
+		static constexpr uint64_t kSeenStart = 0x00000000ull;
+		static constexpr size_t kSeenCount = 0x04000000ull; // 64 MiB covering 0x00000000..0x10000000 (4B PPC insns)
+
 		std::atomic<bool> m_stop{false};
 		std::atomic<uint64_t> m_interpreted{0};
 		bool m_precompileEnabled = true;
 		std::filesystem::path m_regionListDir;
+		uint8_t* m_seen = nullptr;
+		std::filesystem::path m_seenSavePath;
+		bool m_seenClearOnStart = false;
 	};
 }
 
@@ -494,4 +570,6 @@ namespace DragoonEngine
 	}
 
 	void LogStats(const poyo::Engine& engine) { static_cast<const Engine&>(engine).LogStats(); }
+
+	void OnFightStart(poyo::Engine& engine) { static_cast<Engine&>(engine).OnFightStart(); }
 }
