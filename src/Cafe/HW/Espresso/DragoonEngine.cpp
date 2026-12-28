@@ -1,6 +1,8 @@
+#include "Cafe/CafeSystem.h"
 #include "Cafe/HW/Espresso/DragoonEngine.h"
 #include "Cafe/HW/Espresso/Interpreter/PPCInterpreterInternal.h"
 #include "Cemu/Logging/CemuLogging.h"
+#include "config/ActiveSettings.h"
 #include "mem/guest_memory.h"
 
 #include "dragoon.h"
@@ -12,7 +14,10 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace
@@ -112,6 +117,12 @@ namespace
 			if (const char* lv = std::getenv("DRAGOON_LIVENESS"); lv && lv[0])
 				options.liveness = static_cast<uint32_t>(std::strtoul(lv, nullptr, 10));
 			m_precompileEnabled = envFlag("DRAGOON_PRECOMPILE", true);
+			if (const char* rl = std::getenv("DRAGOON_PRECOMPILE_LIST"); rl && rl[0] && std::strcmp(rl, "0") != 0)
+			{
+				m_regionListDir = (std::strcmp(rl, "1") == 0)
+					? ActiveSettings::GetUserDataPath("shaderCache/dragoon")
+					: std::filesystem::path(rl);
+			}
 			const dragoon_compute estimates[2] = {&Reciprocal, &ReciprocalRoot};
 			m_engine = dragoon_ppc_new(&options, &kRegisters, estimates);
 			m_table = dragoon_table(m_engine);
@@ -126,12 +137,15 @@ namespace
 
 		void LogStats() const
 		{
+			SaveRegionList();
 			const dragoon_stats s = dragoon_get_stats(m_engine);
 			cemuLog_log(LogType::Force,
 				"[Dragoon] {} regions from {} instructions, {} KiB of code and {} KiB of tables, {} ms of compiling (longest {} us), "
-				"{} wasted, {} changed, {} for other formats, {} flushes; entered {} times, {} instructions interpreted, {} hooks",
+				"{} wasted, {} changed, {} for other formats, {} flushes; entered {} times, {} instructions interpreted, {} hooks, "
+				"{} late ({} us)",
 				s.regions, s.instructions, s.code >> 10, s.tables >> 10, s.nanoseconds / 1000000, s.longest / 1000,
-				s.wasted, s.changed, s.context, s.flushes, s.entered, m_interpreted.load(), m_hookCount);
+				s.wasted, s.changed, s.context, s.flushes, s.entered, m_interpreted.load(), m_hookCount,
+				s.late, s.late_nanoseconds / 1000);
 		}
 
 		poyo::GuestMemory& memory() noexcept override { return m_memory; }
@@ -257,6 +271,31 @@ namespace
 				return;
 			uint32_t gqr[8];
 			m_callbacks.quantization(gqr);
+			if (!m_regionListDir.empty())
+			{
+				const auto path = RegionListPath();
+				std::vector<uint64_t> saved;
+				if (std::ifstream in(path, std::ios::binary | std::ios::ate); in)
+				{
+					const auto bytes = in.tellg();
+					if (bytes > 0 && static_cast<size_t>(bytes) % sizeof(uint64_t) == 0)
+					{
+						saved.resize(static_cast<size_t>(bytes) / sizeof(uint64_t));
+						in.seekg(0);
+						in.read(reinterpret_cast<char*>(saved.data()), bytes);
+					}
+				}
+				if (!saved.empty())
+				{
+					cemuLog_log(LogType::Force, "[Dragoon] Precompiling {} saved regions from {}", saved.size(), path.string());
+					dragoon_precompile(m_engine, saved.data(), saved.size(), gqr);
+				}
+				else
+				{
+					cemuLog_log(LogType::Force, "[Dragoon] Recording executed regions to {} (skipping full precompile)", path.string());
+				}
+				return;
+			}
 			const std::vector<uint64_t> all(pcs, pcs + count);
 			dragoon_precompile(m_engine, all.data(), all.size(), gqr);
 		}
@@ -408,9 +447,42 @@ namespace
 		void* m_quantumUser = nullptr;
 		poyo::TimebaseFn m_timebase = nullptr;
 		void* m_timebaseUser = nullptr;
+		std::filesystem::path RegionListPath() const
+		{
+			const uint64 titleId = CafeSystem::GetForegroundTitleId();
+			const uint16 version = CafeSystem::GetForegroundTitleVersion();
+			return m_regionListDir / fmt::format("{:016x}_v{}.regions", titleId, version);
+		}
+
+		void SaveRegionList() const
+		{
+			if (m_regionListDir.empty() || !m_engine)
+				return;
+			const size_t need = dragoon_regions(m_engine, nullptr, 0);
+			if (need == 0)
+				return;
+			std::vector<uint64_t> pcs(need);
+			const size_t got = dragoon_regions(m_engine, pcs.data(), pcs.size());
+			pcs.resize(std::min(got, pcs.size()));
+			std::sort(pcs.begin(), pcs.end());
+			pcs.erase(std::unique(pcs.begin(), pcs.end()), pcs.end());
+			std::error_code ec;
+			std::filesystem::create_directories(m_regionListDir, ec);
+			const auto path = RegionListPath();
+			const auto tmp = path.string() + ".tmp";
+			if (std::ofstream out(tmp, std::ios::binary | std::ios::trunc); out)
+			{
+				out.write(reinterpret_cast<const char*>(pcs.data()), static_cast<std::streamsize>(pcs.size() * sizeof(uint64_t)));
+				out.close();
+				std::filesystem::rename(tmp, path, ec);
+				cemuLog_log(LogType::Force, "[Dragoon] Saved {} regions to {}", pcs.size(), path.string());
+			}
+		}
+
 		std::atomic<bool> m_stop{false};
 		std::atomic<uint64_t> m_interpreted{0};
 		bool m_precompileEnabled = true;
+		std::filesystem::path m_regionListDir;
 	};
 }
 
