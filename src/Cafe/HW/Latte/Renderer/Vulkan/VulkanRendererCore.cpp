@@ -1246,6 +1246,7 @@ void VulkanRenderer::draw_setRenderPass()
 		return;
 	}
 	draw_endRenderPass();
+	fboVk->PrepareUninitializedAttachments(this);
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 

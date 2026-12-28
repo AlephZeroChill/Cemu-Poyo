@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include "Cafe/HW/Latte/Core/LatteTexture.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "util/ChunkedHeap/ChunkedHeap.h"
@@ -21,6 +22,37 @@ public:
 	VkFormat GetFormat() const { return vkObjTex->m_format; }
 	VkImageAspectFlags GetImageAspect() const { return vkObjTex->m_imageAspect; }
 	VkImageLayout GetDefaultLayout() const { return m_defaultLayout; }
+
+	static constexpr bool IsFloatColorVkFormat(VkFormat fmt) noexcept
+	{
+		switch (fmt)
+		{
+		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+		case VK_FORMAT_R16_SFLOAT:
+		case VK_FORMAT_R16G16_SFLOAT:
+		case VK_FORMAT_R16G16B16A16_SFLOAT:
+		case VK_FORMAT_R32_SFLOAT:
+		case VK_FORMAT_R32G32_SFLOAT:
+		case VK_FORMAT_R32G32B32A32_SFLOAT:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	bool IsFloatColorFormat() const noexcept
+	{
+		return !isDepth && IsFloatColorVkFormat(GetFormat());
+	}
+
+	uint32 GetLayoutMipCount() const noexcept { return m_layoutsMips; }
+	uint32 GetLayoutDepthCount() const noexcept { return m_layoutsDepth; }
+	uint32 GetVkArrayLayerCount() const noexcept { return m_vkArrayLayers; }
+
+	void SetAllImageLayouts(VkImageLayout newLayout)
+	{
+		std::fill(m_layouts.begin(), m_layouts.end(), newLayout);
+	}
 
 	VkImageLayout GetImageLayout(VkImageSubresource& subresource)
 	{
@@ -96,4 +128,5 @@ private:
 	std::vector<VkImageLayout> m_layouts;
 	uint32 m_layoutsMips;
 	uint32 m_layoutsDepth;
+	uint32 m_vkArrayLayers{ 1 };
 };
