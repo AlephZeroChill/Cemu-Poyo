@@ -19,6 +19,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace
 {
@@ -126,7 +129,9 @@ namespace
 			const dragoon_compute estimates[2] = {&Reciprocal, &ReciprocalRoot};
 			m_engine = dragoon_ppc_new(&options, &kRegisters, estimates);
 			m_table = dragoon_table(m_engine);
-			InitSeenMarks(envFlag("DRAGOON_SEEN_CLEAR_ON_START", false));
+			const bool clearOnStart = envFlag("DRAGOON_SEEN_CLEAR_ON_START", false);
+			InitSeenMarks(clearOnStart);
+			InitWeights(clearOnStart);
 			dragoon_hook_stop(m_engine, kReturned, kReturnedReason);
 		}
 
@@ -140,6 +145,7 @@ namespace
 		{
 			SaveRegionList();
 			SaveSeenMarks();
+			SaveWeights();
 			const dragoon_stats s = dragoon_get_stats(m_engine);
 			cemuLog_log(LogType::Force,
 				"[Dragoon] {} regions from {} instructions, {} KiB of code and {} KiB of tables, {} ms of compiling (longest {} us), "
@@ -152,11 +158,24 @@ namespace
 
 		void OnFightStart()
 		{
-			if (!m_seen || !m_seenClearOnStart || !m_engine)
+			if (!m_seenClearOnStart || !m_engine)
 				return;
-			std::memset(m_seen, 0, kSeenCount);
-			dragoon_flush(m_engine);
-			cemuLog_log(LogType::Force, "[Dragoon] Cleared seen marks and flushed regions at fight start");
+			if (m_profileCounts)
+			{
+				const size_t bytes = kSeenCount * 3 * sizeof(uint32_t);
+#ifdef __linux__
+				madvise(m_profileCounts, bytes, MADV_DONTNEED);
+#else
+				std::memset(m_profileCounts, 0, bytes);
+#endif
+				cemuLog_log(LogType::Force, "[Dragoon] Cleared profile counters at fight start");
+			}
+			if (m_seen)
+			{
+				std::memset(m_seen, 0, kSeenCount);
+				dragoon_flush(m_engine);
+				cemuLog_log(LogType::Force, "[Dragoon] Cleared seen marks and flushed regions at fight start");
+			}
 		}
 
 		poyo::GuestMemory& memory() noexcept override { return m_memory; }
@@ -549,6 +568,122 @@ namespace
 			}
 		}
 
+		void InitWeights(bool clearOnStart)
+		{
+			const char* loadEnv = std::getenv("DRAGOON_WEIGHTS_LOAD");
+			const char* saveEnv = std::getenv("DRAGOON_WEIGHTS_SAVE");
+			if ((!loadEnv || !loadEnv[0]) && (!saveEnv || !saveEnv[0]))
+				return;
+			m_seenClearOnStart = m_seenClearOnStart || clearOnStart;
+			if (loadEnv && loadEnv[0])
+			{
+				m_weights = dragoon_weights(m_engine, kSeenStart, kSeenCount);
+				if (m_weights)
+				{
+					if (std::ifstream in(loadEnv, std::ios::binary | std::ios::ate); in)
+					{
+						const auto bytes = in.tellg();
+						if (bytes > 0)
+						{
+							const size_t n = std::min<size_t>(static_cast<size_t>(bytes), kSeenCount);
+							in.seekg(0);
+							in.read(reinterpret_cast<char*>(m_weights), static_cast<std::streamsize>(n));
+							size_t nonzero = 0;
+							size_t biased = 0;
+							for (size_t i = 0; i < n; ++i)
+							{
+								const uint8_t b = m_weights[i];
+								if (b != 0)
+								{
+									++nonzero;
+									const uint8_t bias = b >> 4;
+									if (bias != 0 && bias != 8)
+										++biased;
+								}
+							}
+							cemuLog_log(LogType::Force, "[Dragoon] Loaded {} non-zero weight bytes ({} biased branches, {} KiB) from {}",
+								nonzero, biased, n >> 10, loadEnv);
+						}
+					}
+				}
+			}
+			if (saveEnv && saveEnv[0])
+			{
+				m_weightsSavePath = std::filesystem::path(saveEnv);
+				m_profileCounts = dragoon_profile_counts(m_engine, kSeenStart, kSeenCount);
+			}
+		}
+
+		void SaveWeights() const
+		{
+			if (!m_profileCounts || m_weightsSavePath.empty())
+				return;
+			std::error_code ec;
+			if (m_weightsSavePath.has_parent_path())
+				std::filesystem::create_directories(m_weightsSavePath.parent_path(), ec);
+			const auto tmp = m_weightsSavePath.string() + ".tmp";
+			const bool raw = m_weightsSavePath.extension() == ".raw";
+			if (raw)
+			{
+				struct Rec { uint32_t idx, c0, c1, c2; };
+				std::vector<Rec> recs;
+				recs.reserve(65536);
+				for (size_t i = 0; i < kSeenCount; ++i)
+				{
+					const uint32_t c0 = m_profileCounts[i * 3 + 0];
+					const uint32_t c1 = m_profileCounts[i * 3 + 1];
+					const uint32_t c2 = m_profileCounts[i * 3 + 2];
+					if (c0 || c1 || c2)
+						recs.push_back({static_cast<uint32_t>(i), c0, c1, c2});
+				}
+				if (std::ofstream out(tmp, std::ios::binary | std::ios::trunc); out)
+				{
+					if (!recs.empty())
+						out.write(reinterpret_cast<const char*>(recs.data()), static_cast<std::streamsize>(recs.size() * sizeof(Rec)));
+					out.close();
+					std::filesystem::rename(tmp, m_weightsSavePath, ec);
+					cemuLog_log(LogType::Force, "[Dragoon] Saved {} raw profile count records to {}", recs.size(), m_weightsSavePath.string());
+				}
+				return;
+			}
+			std::vector<uint8_t> outBytes;
+			size_t last = 0;
+			size_t nonzero = 0;
+			size_t biased = 0;
+			for (size_t i = 0; i < kSeenCount; ++i)
+			{
+				const uint32_t c0 = m_profileCounts[i * 3 + 0];
+				const uint32_t c1 = m_profileCounts[i * 3 + 1];
+				const uint32_t c2 = m_profileCounts[i * 3 + 2];
+				const uint32_t total = (c1 > 0 || c2 > 0) ? (c1 + std::min(c2, UINT32_MAX - c1)) : c0;
+				if (total == 0)
+					continue;
+				const uint8_t hot = static_cast<uint8_t>(std::min<uint32_t>(15u, 1u + (31u - static_cast<uint32_t>(std::countl_zero(total))) / 2u));
+				uint8_t bias = 0;
+				if (c1 > 0 || c2 > 0)
+				{
+					const uint64_t t = static_cast<uint64_t>(c1) + static_cast<uint64_t>(c2);
+					bias = static_cast<uint8_t>(std::clamp<uint64_t>((static_cast<uint64_t>(c1) * 16 + t / 2) / t, 1, 15));
+					if (bias != 8)
+						++biased;
+				}
+				if (i >= outBytes.size())
+					outBytes.resize(i + 1, 0);
+				outBytes[i] = static_cast<uint8_t>((bias << 4) | hot);
+				++nonzero;
+				last = i + 1;
+			}
+			if (std::ofstream out(tmp, std::ios::binary | std::ios::trunc); out)
+			{
+				if (last > 0)
+					out.write(reinterpret_cast<const char*>(outBytes.data()), static_cast<std::streamsize>(last));
+				out.close();
+				std::filesystem::rename(tmp, m_weightsSavePath, ec);
+				cemuLog_log(LogType::Force, "[Dragoon] Saved {} non-zero weights ({} biased branches, {} KiB) to {}",
+					nonzero, biased, last >> 10, m_weightsSavePath.string());
+			}
+		}
+
 		static constexpr uint64_t kSeenStart = 0x00000000ull;
 		static constexpr size_t kSeenCount = 0x04000000ull; // 64 MiB covering 0x00000000..0x10000000 (4B PPC insns)
 
@@ -559,6 +694,9 @@ namespace
 		uint8_t* m_seen = nullptr;
 		std::filesystem::path m_seenSavePath;
 		bool m_seenClearOnStart = false;
+		uint8_t* m_weights = nullptr;
+		uint32_t* m_profileCounts = nullptr;
+		std::filesystem::path m_weightsSavePath;
 	};
 }
 
