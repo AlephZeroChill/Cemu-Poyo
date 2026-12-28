@@ -24,6 +24,10 @@ namespace RollbackGameOpt
 	// Whether the active profile recommends skipping Core 2 AX/DSP work during resimulation.
 	bool ShouldSkipDspOnResim();
 
+	// Whether the active profile can safely auto-enable parallel Core 2 execution alongside
+	// Cores 0+1 (e.g. Smash 4 with CEMU_ROLLBACK_GAME_OPT >= 1 and no full-RAM checksum mode).
+	bool ShouldAutoEnableParallelCore2();
+
 	// Guest PCs to skip with a zero-overhead Poyo leaf hook while Rollback::IsResimulating() is true.
 	std::span<const ResimSkipHookDesc> GetActiveResimSkipHooks();
 
