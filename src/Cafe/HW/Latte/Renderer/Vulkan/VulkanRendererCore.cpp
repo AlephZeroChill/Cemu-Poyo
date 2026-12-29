@@ -1513,10 +1513,12 @@ bool VulkanRenderer::draw_execute_precheck(uint32 instanceCount, uint32& count, 
 		if (count < 3)
 			return true;
 	}
+	if (m_state.drawSequenceSkip)
+		return true;
 	// prepare streamout
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
-	return m_state.drawSequenceSkip;
+	return false;
 }
 
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
@@ -1594,7 +1596,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.activeVertexDS = nullptr;
 		m_state.drawSequenceSkip = true;
 		return;
@@ -1766,7 +1769,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.drawSequenceSkip = true;
 		return;
 	}
