@@ -897,39 +897,208 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 VulkanRenderer::~VulkanRenderer()
 {
-	ShutdownDecoupledPresent();
-	SubmitCommandBuffer();
-	WaitDeviceIdle();
-	WaitCommandBufferFinished(GetCurrentCommandBufferId());
+	auto waitDeviceIdleNoexcept = [this]() noexcept {
+		if (m_logicalDevice == VK_NULL_HANDLE)
+			return;
+		try
+		{
+			WaitDeviceIdle();
+		}
+		catch (...)
+		{
+		}
+	};
+
+	try
+	{
+		ShutdownDecoupledPresent();
+	}
+	catch (const std::exception& ex)
+	{
+		try
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring ShutdownDecoupledPresent error during shutdown: {}", ex.what());
+		}
+		catch (...)
+		{
+		}
+	}
+	catch (...)
+	{
+		try
+		{
+			cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown ShutdownDecoupledPresent error during shutdown");
+		}
+		catch (...)
+		{
+		}
+	}
+
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		if (m_state.currentCommandBuffer != VK_NULL_HANDLE &&
+			m_cmdBufferRecording &&
+			!m_deviceLost.load(std::memory_order_acquire))
+		{
+			try
+			{
+				SubmitCommandBuffer();
+				WaitDeviceIdle();
+				WaitCommandBufferFinished(GetCurrentCommandBufferId());
+			}
+			catch (const std::exception& ex)
+			{
+				m_deviceLost.store(true, std::memory_order_release);
+				try
+				{
+					cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring Vulkan submit/wait error during shutdown: {}", ex.what());
+				}
+				catch (...)
+				{
+				}
+				waitDeviceIdleNoexcept();
+			}
+			catch (...)
+			{
+				m_deviceLost.store(true, std::memory_order_release);
+				try
+				{
+					cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown Vulkan submit/wait error during shutdown");
+				}
+				catch (...)
+				{
+				}
+				waitDeviceIdleNoexcept();
+			}
+		}
+		else
+		{
+			waitDeviceIdleNoexcept();
+		}
+	}
+
 	// shut down pipeline save thread
 	m_destructionRequested.store(true, std::memory_order_release);
 	m_pipeline_cache_semaphore.notify();
-	m_pipeline_cache_save_thread.join();
-
-	vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
-
-	if(!m_backbufferBlitDescriptorSetCache.empty())
+	if (m_pipeline_cache_save_thread.joinable())
 	{
-		std::vector<VkDescriptorSet> freeVector;
-		freeVector.reserve(m_backbufferBlitDescriptorSetCache.size());
-		std::transform(m_backbufferBlitDescriptorSetCache.begin(), m_backbufferBlitDescriptorSetCache.end(), std::back_inserter(freeVector), [](auto& i) {
-		  return i.second;
-		});
-		vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, freeVector.size(), freeVector.data());
+		try
+		{
+			m_pipeline_cache_save_thread.join();
+		}
+		catch (const std::exception& ex)
+		{
+			try
+			{
+				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring pipeline cache save thread join error: {}", ex.what());
+			}
+			catch (...)
+			{
+			}
+		}
+		catch (...)
+		{
+			try
+			{
+				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown pipeline cache save thread join error");
+			}
+			catch (...)
+			{
+			}
+		}
 	}
 
-	vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
+	if (m_logicalDevice == VK_NULL_HANDLE)
+	{
+		m_padSwapchainInfo = nullptr;
+		m_mainSwapchainInfo = nullptr;
+		delete defaultShaders.copySurface_vs;
+		defaultShaders.copySurface_vs = nullptr;
+		delete defaultShaders.copySurface_psColor2Depth;
+		defaultShaders.copySurface_psColor2Depth = nullptr;
+		delete defaultShaders.copySurface_psDepth2Color;
+		defaultShaders.copySurface_psDepth2Color = nullptr;
+		if (m_instance != VK_NULL_HANDLE && m_debugCallback)
+		{
+			PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(m_instance, "vkDestroyDebugUtilsMessengerEXT"));
+			if (vkDestroyDebugUtilsMessengerEXT)
+				vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugCallback, nullptr);
+			m_debugCallback = nullptr;
+		}
+		memoryManager.reset();
+		if (m_instance != VK_NULL_HANDLE)
+		{
+			vkDestroyInstance(m_instance, nullptr);
+			m_instance = VK_NULL_HANDLE;
+		}
+		return;
+	}
 
-	for(auto& i : m_backbufferBlitPipelineCache)
+	// After best-effort GPU idle / device-lost drain, mark all submitted command buffers
+	// as finished so queued Vulkan objects can be destroyed without spinning forever.
+	// Drain before destroying m_descriptorPool so queued VKRObjectDescriptorSet entries
+	// free from a live pool.
+	if (m_countCommandBufferFinished <= m_numSubmittedCmdBuffers)
+	{
+		m_countCommandBufferFinished = m_numSubmittedCmdBuffers + 1;
+		if (memoryManager)
+		{
+			try
+			{
+				memoryManager->cleanupBuffers(m_countCommandBufferFinished);
+			}
+			catch (...)
+			{
+			}
+		}
+	}
+	DrainDestructionQueueForShutdown();
+
+	if (m_pipeline_cache != VK_NULL_HANDLE)
+	{
+		vkDestroyPipelineCache(m_logicalDevice, m_pipeline_cache, nullptr);
+		m_pipeline_cache = VK_NULL_HANDLE;
+	}
+
+	if (m_descriptorPool != VK_NULL_HANDLE)
+	{
+		if (!m_backbufferBlitDescriptorSetCache.empty())
+		{
+			try
+			{
+				std::vector<VkDescriptorSet> freeVector;
+				freeVector.reserve(m_backbufferBlitDescriptorSetCache.size());
+				std::transform(m_backbufferBlitDescriptorSetCache.begin(), m_backbufferBlitDescriptorSetCache.end(), std::back_inserter(freeVector), [](auto& i) {
+					return i.second;
+				});
+				vkFreeDescriptorSets(m_logicalDevice, m_descriptorPool, static_cast<uint32>(freeVector.size()), freeVector.data());
+			}
+			catch (...)
+			{
+			}
+		}
+		vkDestroyDescriptorPool(m_logicalDevice, m_descriptorPool, nullptr);
+		m_descriptorPool = VK_NULL_HANDLE;
+	}
+	m_backbufferBlitDescriptorSetCache.clear();
+
+	for (auto& i : m_backbufferBlitPipelineCache)
 	{
 		vkDestroyPipeline(m_logicalDevice, i.second, nullptr);
 	}
 	m_backbufferBlitPipelineCache = {};
 
-	if(m_occlusionQueries.queryPool != VK_NULL_HANDLE)
+	if (m_occlusionQueries.queryPool != VK_NULL_HANDLE)
+	{
 		vkDestroyQueryPool(m_logicalDevice, m_occlusionQueries.queryPool, nullptr);
+		m_occlusionQueries.queryPool = VK_NULL_HANDLE;
+	}
 
-	vkDestroyDescriptorSetLayout(m_logicalDevice, m_swapchainDescriptorSetLayout, nullptr);
+	if (m_swapchainDescriptorSetLayout != VK_NULL_HANDLE)
+	{
+		vkDestroyDescriptorSetLayout(m_logicalDevice, m_swapchainDescriptorSetLayout, nullptr);
+		m_swapchainDescriptorSetLayout = VK_NULL_HANDLE;
+	}
 
 	// shut down imgui
 	ImGui_ImplVulkan_Shutdown();
@@ -938,11 +1107,14 @@ VulkanRenderer::~VulkanRenderer()
 	DeleteNullObjects();
 
 	// delete buffers
-	memoryManager->DeleteBuffer(m_uniformVarBuffer, m_uniformVarBufferMemory);
-	memoryManager->DeleteBuffer(m_textureReadbackBuffer, m_textureReadbackBufferMemory);
-	memoryManager->DeleteBuffer(m_xfbRingBuffer, m_xfbRingBufferMemory);
-	memoryManager->DeleteBuffer(m_occlusionQueries.bufferQueryResults, m_occlusionQueries.memoryQueryResults);
-	memoryManager->DeleteBuffer(m_bufferCache, m_bufferCacheMemory);
+	if (memoryManager)
+	{
+		memoryManager->DeleteBuffer(m_uniformVarBuffer, m_uniformVarBufferMemory);
+		memoryManager->DeleteBuffer(m_textureReadbackBuffer, m_textureReadbackBufferMemory);
+		memoryManager->DeleteBuffer(m_xfbRingBuffer, m_xfbRingBufferMemory);
+		memoryManager->DeleteBuffer(m_occlusionQueries.bufferQueryResults, m_occlusionQueries.memoryQueryResults);
+		memoryManager->DeleteBuffer(m_bufferCache, m_bufferCacheMemory);
+	}
 
 	m_padSwapchainInfo = nullptr;
 	m_mainSwapchainInfo = nullptr;
@@ -961,33 +1133,47 @@ VulkanRenderer::~VulkanRenderer()
 	// destroy misc
 	for (auto& it : m_cmdBufferFences)
 	{
-		vkDestroyFence(m_logicalDevice, it, nullptr);
-		it = VK_NULL_HANDLE;
+		if (it != VK_NULL_HANDLE)
+		{
+			vkDestroyFence(m_logicalDevice, it, nullptr);
+			it = VK_NULL_HANDLE;
+		}
 	}
 
-	for(auto& sem : m_commandBufferSemaphores)
+	for (auto& sem : m_commandBufferSemaphores)
 	{
-		vkDestroySemaphore(m_logicalDevice, sem, nullptr);
-		sem = VK_NULL_HANDLE;
+		if (sem != VK_NULL_HANDLE)
+		{
+			vkDestroySemaphore(m_logicalDevice, sem, nullptr);
+			sem = VK_NULL_HANDLE;
+		}
 	}
 
 	if (m_pipelineLayout != VK_NULL_HANDLE)
+	{
 		vkDestroyPipelineLayout(m_logicalDevice, m_pipelineLayout, nullptr);
+		m_pipelineLayout = VK_NULL_HANDLE;
+	}
 
 	if (m_commandPool != VK_NULL_HANDLE)
+	{
 		vkDestroyCommandPool(m_logicalDevice, m_commandPool, nullptr);
+		m_commandPool = VK_NULL_HANDLE;
+	}
 
 	VKRObjectSampler::DestroyCache();
 
 	// destroy debug callback
-	if (m_debugCallback)
+	if (m_instance != VK_NULL_HANDLE && m_debugCallback)
 	{
 		PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(m_instance, "vkDestroyDebugUtilsMessengerEXT"));
-		vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugCallback, nullptr);
+		if (vkDestroyDebugUtilsMessengerEXT)
+			vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugCallback, nullptr);
+		m_debugCallback = nullptr;
 	}
 
-	while(!m_destructionQueue.empty())
-		ProcessDestructionQueue();
+	// Drain any objects released by surfaceCopy_cleanup() / DestroyCache()
+	DrainDestructionQueueForShutdown();
 
 	// destroy memory manager
 	memoryManager.reset();
@@ -998,9 +1184,11 @@ VulkanRenderer::~VulkanRenderer()
 		if (m_logicalDevice != VK_NULL_HANDLE)
 		{
 			vkDestroyDevice(m_logicalDevice, nullptr);
+			m_logicalDevice = VK_NULL_HANDLE;
 		}
 
 		vkDestroyInstance(m_instance, nullptr);
+		m_instance = VK_NULL_HANDLE;
 	}
 
 	// crashes?
@@ -2143,20 +2331,34 @@ void VulkanRenderer::ShutdownDecoupledPresent()
 	if (st.presentThread.joinable())
 		st.presentThread.join();
 
-	WaitDeviceIdle();
-	for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
-	{
-		if (st.presentFences[i] != VK_NULL_HANDLE)
-			vkDestroyFence(m_logicalDevice, st.presentFences[i], nullptr);
-	}
-	if (st.presentCmdPool != VK_NULL_HANDLE)
-		vkDestroyCommandPool(m_logicalDevice, st.presentCmdPool, nullptr);
-	for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
-		st.DestroySlot(m_logicalDevice, st.slots[i]);
-	if (st.renderPass != VK_NULL_HANDLE)
-		vkDestroyRenderPass(m_logicalDevice, st.renderPass, nullptr);
+	// Take ownership after presentThread has exited so m_mainDecoupledPresent is
+	// always cleared even if subsequent Vulkan teardown throws.
+	auto ownedState = std::move(m_mainDecoupledPresent);
 
-	m_mainDecoupledPresent.reset();
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		WaitDeviceIdle();
+		for (int i = 0; i < DecoupledPresentState::kPresentInFlight; ++i)
+		{
+			if (st.presentFences[i] != VK_NULL_HANDLE)
+			{
+				vkDestroyFence(m_logicalDevice, st.presentFences[i], nullptr);
+				st.presentFences[i] = VK_NULL_HANDLE;
+			}
+		}
+		if (st.presentCmdPool != VK_NULL_HANDLE)
+		{
+			vkDestroyCommandPool(m_logicalDevice, st.presentCmdPool, nullptr);
+			st.presentCmdPool = VK_NULL_HANDLE;
+		}
+		for (int i = 0; i < DecoupledPresentState::kRingSize; ++i)
+			st.DestroySlot(m_logicalDevice, st.slots[i]);
+		if (st.renderPass != VK_NULL_HANDLE)
+		{
+			vkDestroyRenderPass(m_logicalDevice, st.renderPass, nullptr);
+			st.renderPass = VK_NULL_HANDLE;
+		}
+	}
 }
 
 bool VulkanRenderer::AcquireOffscreenSlot()
@@ -2273,6 +2475,53 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 	SetThreadName("vkPresentThread");
 	auto& st = *m_mainDecoupledPresent;
 
+	auto stopOnFatalError = [&]() noexcept {
+		try
+		{
+			std::lock_guard<std::mutex> lock(st.stateMutex);
+			st.presentingSlot = -1;
+			st.stopRequested = true;
+			st.stateCv.notify_all();
+		}
+		catch (...)
+		{
+		}
+	};
+
+	try
+	{
+		DecoupledPresentThreadLoop();
+	}
+	catch (const std::exception& ex)
+	{
+		m_deviceLost.store(true, std::memory_order_release);
+		try
+		{
+			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present thread caught exception ({}); stopping present thread", ex.what());
+		}
+		catch (...)
+		{
+		}
+		stopOnFatalError();
+	}
+	catch (...)
+	{
+		m_deviceLost.store(true, std::memory_order_release);
+		try
+		{
+			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present thread caught unknown exception; stopping present thread");
+		}
+		catch (...)
+		{
+		}
+		stopOnFatalError();
+	}
+}
+
+void VulkanRenderer::DecoupledPresentThreadLoop()
+{
+	auto& st = *m_mainDecoupledPresent;
+
 	while (true)
 	{
 		VkImage srcImage = VK_NULL_HANDLE;
@@ -2320,7 +2569,15 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 
 		const int pIdx = st.presentIdx;
 		VkFence fence = st.presentFences[pIdx];
-		vkWaitForFences(m_logicalDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+		VkResult waitRes = vkWaitForFences(m_logicalDevice, 1, &fence, VK_TRUE, UINT64_MAX);
+		if (waitRes != VK_SUCCESS)
+		{
+			if (waitRes == VK_ERROR_DEVICE_LOST)
+				m_deviceLost.store(true, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkWaitForFences failed ({}); stopping present thread", (sint32)waitRes);
+			releaseSlot();
+			break;
+		}
 		vkResetFences(m_logicalDevice, 1, &fence);
 
 		VkCommandBuffer cmd = st.presentCmdBufs[pIdx];
@@ -2434,13 +2691,29 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 			}
 		}
 
+		VkResult submitRes = VK_SUCCESS;
 		VkResult presentRes = VK_SUCCESS;
 		{
 			std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
-			VkResult submitRes = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, fence);
-			if (submitRes != VK_SUCCESS)
-				UnrecoverableError(fmt::format("Decoupled present vkQueueSubmit failed: {}", (sint32)submitRes).c_str());
-			presentRes = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+			submitRes = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, fence);
+			if (submitRes == VK_SUCCESS)
+				presentRes = vkQueuePresentKHR(m_presentQueue, &presentInfo);
+		}
+
+		if (submitRes != VK_SUCCESS)
+		{
+			if (submitRes == VK_ERROR_DEVICE_LOST)
+				m_deviceLost.store(true, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkQueueSubmit failed ({}); stopping present thread", (sint32)submitRes);
+			releaseSlot();
+			break;
+		}
+		if (presentRes == VK_ERROR_DEVICE_LOST)
+		{
+			m_deviceLost.store(true, std::memory_order_release);
+			cemuLog_log(LogType::Force, "[Vulkan] Decoupled present vkQueuePresentKHR returned VK_ERROR_DEVICE_LOST; stopping present thread");
+			releaseSlot();
+			break;
 		}
 
 		if (presentRes == VK_ERROR_OUT_OF_DATE_KHR || presentRes == VK_SUBOPTIMAL_KHR)
@@ -2583,13 +2856,20 @@ void VulkanRenderer::CreateNullObjects()
 
 void VulkanRenderer::DeleteNullTexture(NullTexture& nullTex)
 {
-	vkDestroySampler(m_logicalDevice, nullTex.sampler, nullptr);
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		if (nullTex.sampler != VK_NULL_HANDLE)
+			vkDestroySampler(m_logicalDevice, nullTex.sampler, nullptr);
+		if (nullTex.view != VK_NULL_HANDLE)
+			vkDestroyImageView(m_logicalDevice, nullTex.view, nullptr);
+		if (nullTex.image != VK_NULL_HANDLE)
+			vkDestroyImage(m_logicalDevice, nullTex.image, nullptr);
+	}
 	nullTex.sampler = VK_NULL_HANDLE;
-	vkDestroyImageView(m_logicalDevice, nullTex.view, nullptr);
 	nullTex.view = VK_NULL_HANDLE;
-	vkDestroyImage(m_logicalDevice, nullTex.image, nullptr);
 	nullTex.image = VK_NULL_HANDLE;
-	memoryManager->imageMemoryFree(nullTex.allocation);
+	if (nullTex.allocation && memoryManager)
+		memoryManager->imageMemoryFree(nullTex.allocation);
 	nullTex.allocation = nullptr;
 }
 
@@ -2661,16 +2941,56 @@ void VulkanRenderer::Initialize()
 
 void VulkanRenderer::Shutdown()
 {
-	ShutdownDecoupledPresent();
-	SubmitCommandBuffer();
-	WaitDeviceIdle();
+	try
+	{
+		ShutdownDecoupledPresent();
+	}
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring ShutdownDecoupledPresent error during shutdown: {}", ex.what());
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring unknown ShutdownDecoupledPresent error during shutdown");
+	}
+
+	if (m_logicalDevice != VK_NULL_HANDLE)
+	{
+		if (m_state.currentCommandBuffer != VK_NULL_HANDLE &&
+			m_cmdBufferRecording &&
+			!m_deviceLost.load(std::memory_order_acquire))
+		{
+			try
+			{
+				SubmitCommandBuffer();
+				WaitDeviceIdle();
+			}
+			catch (const std::exception& ex)
+			{
+				m_deviceLost.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring Vulkan submit/wait error during shutdown: {}", ex.what());
+				WaitDeviceIdle();
+			}
+			catch (...)
+			{
+				m_deviceLost.store(true, std::memory_order_release);
+				cemuLog_log(LogType::Force, "VulkanRenderer::Shutdown: ignoring unknown Vulkan submit/wait error during shutdown");
+				WaitDeviceIdle();
+			}
+		}
+		else
+		{
+			WaitDeviceIdle();
+		}
+	}
 	// stop compilation threads
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
 
-	DeleteFontTextures();
+	if (m_logicalDevice != VK_NULL_HANDLE)
+		DeleteFontTextures();
 	Renderer::Shutdown();
-	if (m_imguiRenderPass != VK_NULL_HANDLE)
+	if (m_logicalDevice != VK_NULL_HANDLE && m_imguiRenderPass != VK_NULL_HANDLE)
 	{
 		vkDestroyRenderPass(m_logicalDevice, m_imguiRenderPass, nullptr);
 		m_imguiRenderPass = VK_NULL_HANDLE;
@@ -2941,7 +3261,8 @@ void VulkanRenderer::InitFirstCommandBuffer()
 	VkCommandBufferBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	VkResult beginRes = vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	m_cmdBufferRecording = (beginRes == VK_SUCCESS);
 
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
 	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
@@ -2970,6 +3291,8 @@ void VulkanRenderer::ProcessFinishedCommandBuffers()
 			// not signaled
 			break;
 		}
+		if (fenceStatus == VK_ERROR_DEVICE_LOST)
+			m_deviceLost.store(true, std::memory_order_release);
 		UnrecoverableError(fmt::format("vkGetFenceStatus returned unexpected error {}", (sint32)fenceStatus).c_str());
 	}
 	if (finishedCmdBuffers)
@@ -2989,6 +3312,8 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 	}
 	else if (result != VK_SUCCESS)
 	{
+		if (result == VK_ERROR_DEVICE_LOST)
+			m_deviceLost.store(true, std::memory_order_release);
 		UnrecoverableError(fmt::format("vkWaitForFences: Returned unhandled error {}", (sint32)result).c_str());
 	}
 	// process
@@ -3001,6 +3326,7 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 
 	occlusionQuery_notifyEndCommandBuffer();
 
+	m_cmdBufferRecording = false;
 	vkEndCommandBuffer(m_state.currentCommandBuffer);
 
 	VkSubmitInfo submitInfo = {};
@@ -3051,7 +3377,11 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 		result = vkQueueSubmit(m_graphicsQueue, 1, &submitInfo, m_cmdBufferFences[m_commandBufferIndex]);
 	}
 	if (result != VK_SUCCESS)
+	{
+		if (result == VK_ERROR_DEVICE_LOST)
+			m_deviceLost.store(true, std::memory_order_release);
 		UnrecoverableError(fmt::format("failed to submit command buffer. Error {}", result).c_str());
+	}
 	m_numSubmittedCmdBuffers++;
 
 	// check if any previously submitted command buffers have finished execution
@@ -3076,7 +3406,8 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	VkCommandBufferBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	VkResult beginRes = vkBeginCommandBuffer(m_state.currentCommandBuffer, &beginInfo);
+	m_cmdBufferRecording = (beginRes == VK_SUCCESS);
 
 	// make sure some states are set for this command buffer
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
@@ -4395,6 +4726,51 @@ void VulkanRenderer::ProcessDestructionQueue()
 	m_spinlockDestructionQueue.unlock();
 }
 
+void VulkanRenderer::DrainDestructionQueueForShutdown() noexcept
+{
+	while (!m_destructionQueue.empty())
+	{
+		const size_t beforeSize = m_destructionQueue.size();
+		try
+		{
+			ProcessDestructionQueue();
+		}
+		catch (const std::exception& ex)
+		{
+			try
+			{
+				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring destruction queue error: {}", ex.what());
+			}
+			catch (...)
+			{
+			}
+			break;
+		}
+		catch (...)
+		{
+			try
+			{
+				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: ignoring unknown destruction queue error");
+			}
+			catch (...)
+			{
+			}
+			break;
+		}
+		if (m_destructionQueue.size() == beforeSize)
+		{
+			try
+			{
+				cemuLog_log(LogType::Force, "VulkanRenderer::~VulkanRenderer: {} object(s) remained in destruction queue with active references; stopping drain", beforeSize);
+			}
+			catch (...)
+			{
+			}
+			break;
+		}
+	}
+}
+
 VkDescriptorSetInfo::~VkDescriptorSetInfo()
 {
 	for (auto& it : list_referencedViews)
@@ -5320,6 +5696,7 @@ VKRObjectDescriptorSet::VKRObjectDescriptorSet()
 VKRObjectDescriptorSet::~VKRObjectDescriptorSet()
 {
 	auto vkr = VulkanRenderer::GetInstance();
-	vkFreeDescriptorSets(vkr->GetLogicalDevice(), vkr->GetDescriptorPool(), 1, &descriptorSet);
+	if (vkr->GetLogicalDevice() != VK_NULL_HANDLE && vkr->GetDescriptorPool() != VK_NULL_HANDLE && descriptorSet != VK_NULL_HANDLE)
+		vkFreeDescriptorSets(vkr->GetLogicalDevice(), vkr->GetDescriptorPool(), 1, &descriptorSet);
 	performanceMonitor.vk.numDescriptorSets.decrement();
 }

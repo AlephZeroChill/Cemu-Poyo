@@ -268,6 +268,7 @@ public:
 	// resource destruction queue
 	void ReleaseDestructibleObject(VKRDestructibleObject* destructibleObject);
 	void ProcessDestructionQueue();
+	void DrainDestructionQueueForShutdown() noexcept;
 
 	FSpinlock m_spinlockDestructionQueue;
 	std::vector<VKRDestructibleObject*> m_destructionQueue;
@@ -450,6 +451,7 @@ private:
 	bool AcquireOffscreenSlot();
 	void PublishOffscreenSlot();
 	void DecoupledPresentThreadFunc();
+	void DecoupledPresentThreadLoop();
 	bool UpdatePresentSwapchain();
 	VkRenderPass GetRenderTargetRenderPass(bool mainWindow) const;
 	VkFramebuffer GetRenderTargetFramebuffer(bool mainWindow) const;
@@ -694,9 +696,9 @@ private:
 	size_t m_commandBufferSyncIndex = 0; // latest buffer that finished execution (updated on submit)
 	size_t m_commandBufferIDOfPrevFrame = 0;
 	std::array<size_t, kCommandBufferPoolSize> m_cmdBufferUniformRingbufIndices {}; // read index in the uniform ringbuffer after the command buffer finishes
-	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences;
-	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers;
-	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores;
+	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences{};
+	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers{};
+	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores{};
 
 	VkSemaphore GetLastSubmittedCmdBufferSemaphore()
 	{
@@ -705,6 +707,8 @@ private:
 
 	uint64 m_numSubmittedCmdBuffers{};
 	uint64 m_countCommandBufferFinished{};
+	bool m_cmdBufferRecording{ false };
+	std::atomic<bool> m_deviceLost{ false };
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
