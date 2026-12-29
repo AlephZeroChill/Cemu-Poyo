@@ -471,7 +471,6 @@ void ImGui_ImplVulkan_DestroyFontsTexture()
 	if(texture != (ImTextureID)nullptr)
 	{
 		ImGui_ImplVulkan_DeleteTexture(texture);
-		delete (ImGuiTexture*)texture;
 		io.Fonts->TexID = nullptr;
 	}
 }
@@ -1316,9 +1315,10 @@ void ImGui_ImplVulkanH_DestroyWindowRenderBuffers(VkDevice device, ImGui_ImplVul
 
 ImTextureID ImGui_ImplVulkan_GenerateTexture(VkCommandBuffer commandBuffer, const std::vector<uint8>& data, const Vector2i& size)
 {
+    ImGuiTexture* texture = nullptr;
     try
     {
-        auto* texture = new ImGuiTexture();
+        texture = new ImGuiTexture();
     	
         VkResult err;
         // Create the Image View:
@@ -1372,9 +1372,9 @@ ImTextureID ImGui_ImplVulkan_GenerateTexture(VkCommandBuffer commandBuffer, cons
             info.magFilter = VK_FILTER_LINEAR;
             info.minFilter = VK_FILTER_LINEAR;
             info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-            info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-            info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             info.minLod = -1000;
             info.maxLod = 1000;
             info.maxAnisotropy = 1.0f;
@@ -1465,6 +1465,7 @@ ImTextureID ImGui_ImplVulkan_GenerateTexture(VkCommandBuffer commandBuffer, cons
     catch (const std::exception & ex)
     {
         cemuLog_log(LogType::Force, "can't generate imgui texture: {}", ex.what());
+        ImGui_ImplVulkan_DeleteTexture((ImTextureID)texture);
         return nullptr;
     }
 }
@@ -1472,14 +1473,27 @@ ImTextureID ImGui_ImplVulkan_GenerateTexture(VkCommandBuffer commandBuffer, cons
 void ImGui_ImplVulkan_DeleteTexture(ImTextureID id)
 {
     auto textureInfo = (ImGuiTexture*)id;
+    if (!textureInfo)
+        return;
 
-    vkFreeDescriptorSets(g_VulkanInitInfo.Device, g_VulkanInitInfo.DescriptorPool, 1, &textureInfo->descriptor_set);
-    vkDestroySampler(g_VulkanInitInfo.Device, textureInfo->sampler, nullptr);
-    vkDestroyImageView(g_VulkanInitInfo.Device, textureInfo->view, nullptr);
-    vkDestroyImage(g_VulkanInitInfo.Device, textureInfo->image, nullptr);
-    vkDestroyBuffer(g_VulkanInitInfo.Device, textureInfo->uploadBuffer, nullptr);
-    vkFreeMemory(g_VulkanInitInfo.Device, textureInfo->memory, nullptr);
-    vkFreeMemory(g_VulkanInitInfo.Device, textureInfo->uploadBufferMemory, nullptr);
+    if (g_VulkanInitInfo.Device != VK_NULL_HANDLE)
+    {
+        if (textureInfo->descriptor_set && g_VulkanInitInfo.DescriptorPool != VK_NULL_HANDLE)
+            vkFreeDescriptorSets(g_VulkanInitInfo.Device, g_VulkanInitInfo.DescriptorPool, 1, &textureInfo->descriptor_set);
+        if (textureInfo->sampler)
+            vkDestroySampler(g_VulkanInitInfo.Device, textureInfo->sampler, g_VulkanInitInfo.Allocator);
+        if (textureInfo->view)
+            vkDestroyImageView(g_VulkanInitInfo.Device, textureInfo->view, g_VulkanInitInfo.Allocator);
+        if (textureInfo->image)
+            vkDestroyImage(g_VulkanInitInfo.Device, textureInfo->image, g_VulkanInitInfo.Allocator);
+        if (textureInfo->uploadBuffer)
+            vkDestroyBuffer(g_VulkanInitInfo.Device, textureInfo->uploadBuffer, g_VulkanInitInfo.Allocator);
+        if (textureInfo->memory)
+            vkFreeMemory(g_VulkanInitInfo.Device, textureInfo->memory, g_VulkanInitInfo.Allocator);
+        if (textureInfo->uploadBufferMemory)
+            vkFreeMemory(g_VulkanInitInfo.Device, textureInfo->uploadBufferMemory, g_VulkanInitInfo.Allocator);
+    }
 
     *textureInfo = {};
+    delete textureInfo;
 }
