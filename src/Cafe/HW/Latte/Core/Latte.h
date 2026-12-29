@@ -157,6 +157,7 @@ void LatteStreamout_InitCache();
 sint32 LatteStreamout_GetRingBufferSize();
 void LatteStreamout_PrepareDrawcall(uint32 count, uint32 instanceCount);
 void LatteStreamout_FinishDrawcall(bool useDirectMemoryMode);
+void LatteStreamout_AbortDrawcall();
 
 // timing
 
