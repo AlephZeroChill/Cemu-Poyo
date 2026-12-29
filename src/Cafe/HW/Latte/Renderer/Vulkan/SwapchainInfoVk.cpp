@@ -233,6 +233,7 @@ void SwapchainInfoVk::UnrecoverableError(const char* errMsg)
 {
 	cemuLog_log(LogType::Force, "Unrecoverable error in Vulkan swapchain");
 	cemuLog_log(LogType::Force, "Msg: {}", errMsg);
+	cemuLog_waitForFlush();
 	throw std::runtime_error(errMsg);
 }
 
