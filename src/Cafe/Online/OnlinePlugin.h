@@ -8,9 +8,11 @@
 #include "input/api/GameCube/GCPadStatus.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace picojson
 {
@@ -91,6 +93,13 @@ namespace OnlinePlugin
 		// Harness IPC dispatch
 		virtual HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 		                                           picojson::object& res, std::string& errOut) = 0;
+
+		// Optional filesystem & save-data observation (default no-ops)
+		virtual bool ShouldSuppressSdMountSource() const { return false; }
+		virtual bool ShouldTrackSaveDataPath(std::string_view /*path*/) const { return false; }
+		virtual void OnSaveDataRead(uint64_t /*filePos*/, const uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteBegin(const void* /*token*/, uint64_t /*filePos*/, uint8_t* /*data*/, size_t /*len*/) {}
+		virtual void OnSaveDataWriteEnd(const void* /*token*/) {}
 	};
 
 	// Registry & dispatch helpers (safe no-ops when no plugin is armed for the current title).
@@ -137,4 +146,10 @@ namespace OnlinePlugin
 
 	HarnessResult HandleHarnessCommand(const std::string& cmd, const picojson::object& args,
 	                                   picojson::object& res, std::string& errOut);
+
+	bool ShouldSuppressSdMountSource();
+	bool ShouldTrackSaveDataPath(std::string_view path);
+	void OnSaveDataRead(uint64_t filePos, const uint8_t* data, size_t len);
+	void OnSaveDataWriteBegin(const void* token, uint64_t filePos, uint8_t* data, size_t len);
+	void OnSaveDataWriteEnd(const void* token);
 } // namespace OnlinePlugin
