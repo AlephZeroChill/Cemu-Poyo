@@ -2308,7 +2308,28 @@ void VulkanRenderer::DecoupledPresentThreadFunc()
 		}
 
 		auto& chainInfo = *m_mainSwapchainInfo;
-		if (!chainInfo.AcquireImage())
+		bool acquired = false;
+		try
+		{
+			acquired = chainInfo.AcquireImage();
+		}
+		catch (const std::exception& ex)
+		{
+			static std::atomic<uint64> s_lastAcquireErrLogNs{0};
+			const uint64 nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+			uint64 prevNs = s_lastAcquireErrLogNs.load(std::memory_order_relaxed);
+			if ((prevNs == 0 || (nowNs >= prevNs && nowNs - prevNs >= 2'000'000'000ULL)) &&
+				s_lastAcquireErrLogNs.compare_exchange_strong(prevNs, nowNs, std::memory_order_relaxed))
+			{
+				cemuLog_log(LogType::Force, "[Vulkan] DecoupledPresent AcquireImage failed ({}); marking swapchain for recreate", ex.what());
+			}
+			chainInfo.m_shouldRecreate = true;
+			releaseSlot();
+			std::this_thread::sleep_for(std::chrono::milliseconds(16));
+			continue;
+		}
+		if (!acquired)
 		{
 			releaseSlot();
 			continue;
