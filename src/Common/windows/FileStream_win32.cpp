@@ -1,8 +1,12 @@
 #include "Common/windows/FileStream_win32.h"
+#include "Common/windows/Win32LongPath.h"
 
 FileStream* FileStream::openFile(std::string_view path)
 {
-	HANDLE hFile = CreateFileW(boost::nowide::widen(path.data(), path.size()).c_str(), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
+	if (path.empty())
+		return nullptr;
+	const std::wstring w = Win32LongPath::Normalize(boost::nowide::widen(path.data(), path.size()));
+	HANDLE hFile = CreateFileW(w.c_str(), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;
 	return new FileStream(hFile);
@@ -10,7 +14,10 @@ FileStream* FileStream::openFile(std::string_view path)
 
 FileStream* FileStream::openFile(const wchar_t* path, bool allowWrite)
 {
-	HANDLE hFile = CreateFileW(path, allowWrite ? (FILE_GENERIC_READ | FILE_GENERIC_WRITE) : FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
+	if (!path || path[0] == L'\0')
+		return nullptr;
+	const std::wstring w = Win32LongPath::Normalize(path);
+	HANDLE hFile = CreateFileW(w.c_str(), allowWrite ? (FILE_GENERIC_READ | FILE_GENERIC_WRITE) : FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;
 	return new FileStream(hFile);
@@ -18,12 +25,15 @@ FileStream* FileStream::openFile(const wchar_t* path, bool allowWrite)
 
 FileStream* FileStream::openFile2(const fs::path& path, bool allowWrite)
 {
-	return openFile(path.generic_wstring().c_str(), allowWrite);
+	return openFile(path.c_str(), allowWrite);
 }
 
 FileStream* FileStream::createFile(const wchar_t* path)
 {
-	HANDLE hFile = CreateFileW(path, FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, 0);
+	if (!path || path[0] == L'\0')
+		return nullptr;
+	const std::wstring w = Win32LongPath::Normalize(path);
+	HANDLE hFile = CreateFileW(w.c_str(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;
 	return new FileStream(hFile);
@@ -31,7 +41,9 @@ FileStream* FileStream::createFile(const wchar_t* path)
 
 FileStream* FileStream::createFile(std::string_view path)
 {
-	auto w = boost::nowide::widen(path.data(), path.size());
+	if (path.empty())
+		return nullptr;
+	const std::wstring w = Win32LongPath::Normalize(boost::nowide::widen(path.data(), path.size()));
 	HANDLE hFile = CreateFileW(w.c_str(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, 0);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return nullptr;
@@ -40,7 +52,7 @@ FileStream* FileStream::createFile(std::string_view path)
 
 FileStream* FileStream::createFile2(const fs::path& path)
 {
-	return createFile(path.generic_wstring().c_str());
+	return createFile(path.c_str());
 }
 
 std::optional<std::vector<uint8>> FileStream::LoadIntoMemory(const fs::path& path)
