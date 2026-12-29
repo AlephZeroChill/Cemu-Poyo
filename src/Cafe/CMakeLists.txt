@@ -575,6 +575,7 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VKRBase.h
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.h
+    HW/Latte/Renderer/Vulkan/VKRUploadBufferFallback.h
     HW/Latte/Renderer/Vulkan/VKRPipelineInfo.cpp
     HW/Latte/Renderer/Vulkan/VsyncDriver.cpp
     HW/Latte/Renderer/Vulkan/VsyncDriver.h
