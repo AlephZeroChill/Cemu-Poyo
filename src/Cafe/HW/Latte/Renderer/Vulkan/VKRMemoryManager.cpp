@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VKRUploadBufferFallback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include <imgui.h>
 
@@ -21,31 +22,147 @@ void VKRSynchronizedRingAllocator::addUploadBufferSyncPoint(AllocatorBuffer_t& b
 	buffer.queue_syncPoints.emplace(cmdBufferId, offset);
 }
 
+bool VKRSynchronizedRingAllocator::reclaimTrailingIdleBuffers()
+{
+	const uint64 currentCmdBufferId = m_vkr->GetCurrentCommandBufferId();
+	bool reclaimedAny = false;
+	while (!m_buffers.empty())
+	{
+		auto& lastBuffer = m_buffers.back();
+		if (!lastBuffer.queue_syncPoints.empty() || lastBuffer.lastSyncpointCmdBufferId == currentCmdBufferId)
+			break;
+		if (lastBuffer.basePtr != nullptr && lastBuffer.vk_mem != VK_NULL_HANDLE)
+			vkUnmapMemory(m_vkr->GetLogicalDevice(), lastBuffer.vk_mem);
+		m_vkrMemMgr->DeleteBuffer(lastBuffer.vk_buffer, lastBuffer.vk_mem);
+		m_buffers.pop_back();
+		reclaimedAny = true;
+	}
+	return reclaimedAny;
+}
+
 void VKRSynchronizedRingAllocator::allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc)
 {
-	// calculate buffer size, should be a multiple of bufferAllocSize that is at least as large as sizeRequiredForAlloc
-	uint32 bufferAllocSize = m_minimumBufferAllocSize;
-	while (bufferAllocSize < sizeRequiredForAlloc)
-		bufferAllocSize += m_minimumBufferAllocSize;
+	VkBufferUsageFlags usage = 0;
+	VkMemoryPropertyFlags properties = 0;
+	const char* bufferTypeName = "staging";
+	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
+	{
+		usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+		properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+		bufferTypeName = "staging";
+	}
+	else if (m_bufferType == VKR_BUFFER_TYPE::INDEX)
+	{
+		usage = VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+		properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		bufferTypeName = "index";
+	}
+	else if (m_bufferType == VKR_BUFFER_TYPE::STRIDE)
+	{
+		usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+		properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		bufferTypeName = "stride";
+	}
+	else
+	{
+		cemu_assert_debug(false);
+		m_vkr->UnrecoverableError("Unknown Vulkan ring allocator buffer type");
+	}
 
 	AllocatorBuffer_t newBuffer{};
-	newBuffer.writeIndex = 0;
-	newBuffer.basePtr = nullptr;
-	if (m_bufferType == VKR_BUFFER_TYPE::STAGING)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
-	else if (m_bufferType == VKR_BUFFER_TYPE::INDEX)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
-	else if (m_bufferType == VKR_BUFFER_TYPE::STRIDE)
-		m_vkrMemMgr->CreateBuffer(bufferAllocSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, newBuffer.vk_buffer, newBuffer.vk_mem);
-	else
-		cemu_assert_debug(false);
+	const char* lastFailPhase = "CreateBuffer";
+	VkResult lastMapResult = VK_SUCCESS;
 
-	void* bufferPtr = nullptr;
-	vkMapMemory(m_vkr->GetLogicalDevice(), newBuffer.vk_mem, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
-	newBuffer.basePtr = (uint8*)bufferPtr;
-	newBuffer.size = bufferAllocSize;
-	newBuffer.index = (uint32)m_buffers.size();
-	m_buffers.push_back(newBuffer);
+	const auto allocResult = VKRUploadBufferFallback::AllocateWithReclaimAndStepDown(
+		sizeRequiredForAlloc,
+		m_minimumBufferAllocSize,
+		[&](uint32 attemptSize) -> bool
+		{
+			AllocatorBuffer_t candidate{};
+			candidate.vk_buffer = VK_NULL_HANDLE;
+			candidate.vk_mem = VK_NULL_HANDLE;
+			candidate.writeIndex = 0;
+			candidate.basePtr = nullptr;
+
+			const bool created = m_vkrMemMgr->CreateBuffer(attemptSize, usage, properties, candidate.vk_buffer, candidate.vk_mem);
+			if (!created || candidate.vk_buffer == VK_NULL_HANDLE || candidate.vk_mem == VK_NULL_HANDLE)
+			{
+				if (candidate.vk_buffer != VK_NULL_HANDLE || candidate.vk_mem != VK_NULL_HANDLE)
+					m_vkrMemMgr->DeleteBuffer(candidate.vk_buffer, candidate.vk_mem);
+				lastFailPhase = "CreateBuffer";
+				return false;
+			}
+
+			void* bufferPtr = nullptr;
+			const VkResult mapResult = vkMapMemory(m_vkr->GetLogicalDevice(), candidate.vk_mem, 0, VK_WHOLE_SIZE, 0, &bufferPtr);
+			if (mapResult != VK_SUCCESS || bufferPtr == nullptr)
+			{
+				if (mapResult == VK_SUCCESS)
+					vkUnmapMemory(m_vkr->GetLogicalDevice(), candidate.vk_mem);
+				m_vkrMemMgr->DeleteBuffer(candidate.vk_buffer, candidate.vk_mem);
+				lastFailPhase = "vkMapMemory";
+				lastMapResult = mapResult;
+				return false;
+			}
+
+			candidate.basePtr = static_cast<uint8*>(bufferPtr);
+			candidate.size = attemptSize;
+			candidate.index = static_cast<uint32>(m_buffers.size());
+			newBuffer = std::move(candidate);
+			return true;
+		},
+		[&]() -> bool
+		{
+			const size_t beforeCount = m_buffers.size();
+			if (reclaimTrailingIdleBuffers())
+			{
+				cemuLog_log(LogType::Force,
+					"VKRSynchronizedRingAllocator ({}): reclaimed {} idle upload buffer(s) before retrying allocation",
+					bufferTypeName, beforeCount - m_buffers.size());
+				return true;
+			}
+			return false;
+		},
+		[&](uint32 failedSize, uint32 nextSize)
+		{
+			if (nextSize > 0)
+			{
+				cemuLog_log(LogType::Force,
+					"VKRSynchronizedRingAllocator ({}): {} failed for {} bytes (required {}, mapResult={}); stepping down to {} bytes",
+					bufferTypeName, lastFailPhase, failedSize, sizeRequiredForAlloc, static_cast<sint32>(lastMapResult), nextSize);
+			}
+			else
+			{
+				cemuLog_log(LogType::Force,
+					"VKRSynchronizedRingAllocator ({}): {} failed at minimum size {} bytes (required {}, mapResult={})",
+					bufferTypeName, lastFailPhase, failedSize, sizeRequiredForAlloc, static_cast<sint32>(lastMapResult));
+			}
+		});
+
+	if (!allocResult.succeeded)
+	{
+		uint32 numBuffers = 0;
+		size_t totalBufferSize = 0;
+		size_t freeBufferSize = 0;
+		GetStats(numBuffers, totalBufferSize, freeBufferSize);
+		cemuLog_log(LogType::Force,
+			"VKRSynchronizedRingAllocator ({}): exhausted upload buffer allocation (required={}, initial={}, min={}, attempts={}, activeBuffers={}, activeBytes={}, lastPhase={}, mapResult={})",
+			bufferTypeName, sizeRequiredForAlloc, allocResult.initialSize, allocResult.minAllocSize,
+			allocResult.attempts, numBuffers, totalBufferSize, lastFailPhase, static_cast<sint32>(lastMapResult));
+		m_vkr->UnrecoverableError(fmt::format(
+			"Out of Vulkan {} memory (needed {} bytes, smallest upload buffer {} bytes failed during {}). "
+			"Close other applications to free system RAM or update your GPU driver.",
+			bufferTypeName, sizeRequiredForAlloc, allocResult.minAllocSize, lastFailPhase).c_str());
+	}
+
+	if (allocResult.steppedDown)
+	{
+		cemuLog_log(LogType::Force,
+			"VKRSynchronizedRingAllocator ({}): allocated stepped-down upload buffer of {} bytes (default {} bytes, required {} bytes)",
+			bufferTypeName, allocResult.allocatedSize, allocResult.initialSize, sizeRequiredForAlloc);
+	}
+
+	m_buffers.push_back(std::move(newBuffer));
 }
 
 VKRSynchronizedRingAllocator::AllocatorReservation_t VKRSynchronizedRingAllocator::AllocateBufferMemory(uint32 size, uint32 alignment)
@@ -323,9 +440,9 @@ uint32 VkTextureChunkedHeap::allocateNewChunk(uint32 chunkIndex, uint32 minimumA
 VKRBuffer* VKRBuffer::Create(VKR_BUFFER_TYPE bufferType, size_t bufferSize, VkMemoryPropertyFlags properties)
 {
 	auto* memMgr = VulkanRenderer::GetInstance()->GetMemoryManager();
-	VkBuffer buffer;
-	VkDeviceMemory bufferMemory;
-	bool allocSuccess;
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VkDeviceMemory bufferMemory = VK_NULL_HANDLE;
+	bool allocSuccess = false;
 	if (bufferType == VKR_BUFFER_TYPE::STAGING)
 		allocSuccess = memMgr->CreateBuffer(bufferSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, properties, buffer, bufferMemory);
 	else if (bufferType == VKR_BUFFER_TYPE::INDEX)
@@ -334,15 +451,27 @@ VKRBuffer* VKRBuffer::Create(VKR_BUFFER_TYPE bufferType, size_t bufferSize, VkMe
 		allocSuccess = memMgr->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, properties, buffer, bufferMemory);
 	else
 		cemu_assert_debug(false);
-	if (!allocSuccess)
+	if (!allocSuccess || buffer == VK_NULL_HANDLE || bufferMemory == VK_NULL_HANDLE)
+	{
+		if (buffer != VK_NULL_HANDLE || bufferMemory != VK_NULL_HANDLE)
+			memMgr->DeleteBuffer(buffer, bufferMemory);
 		return nullptr;
+	}
 
 	VKRBuffer* bufferObj = new VKRBuffer(buffer, bufferMemory);
 	// if host visible, then map buffer
 	void* data = nullptr;
 	if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
 	{
-		vkMapMemory(VulkanRenderer::GetInstance()->GetLogicalDevice(), bufferMemory, 0, bufferSize, 0, &data);
+		const VkResult mapRes = vkMapMemory(VulkanRenderer::GetInstance()->GetLogicalDevice(), bufferMemory, 0, bufferSize, 0, &data);
+		if (mapRes != VK_SUCCESS || data == nullptr)
+		{
+			cemuLog_log(LogType::Force, "VKRBuffer::Create: vkMapMemory failed (result {}, size {})", static_cast<sint32>(mapRes), bufferSize);
+			if (mapRes == VK_SUCCESS)
+				vkUnmapMemory(VulkanRenderer::GetInstance()->GetLogicalDevice(), bufferMemory);
+			delete bufferObj;
+			return nullptr;
+		}
 		bufferObj->m_requiresFlush = !HAS_FLAG(properties, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 	}
 	bufferObj->m_mappedMemory = (uint8*)data;
@@ -460,14 +589,19 @@ size_t VKRMemoryManager::GetTotalMemoryForBufferType(VkBufferUsageFlags usage, V
 
 bool VKRMemoryManager::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory) const
 {
+	buffer = VK_NULL_HANDLE;
+	bufferMemory = VK_NULL_HANDLE;
+
 	VkBufferCreateInfo bufferInfo{};
 	bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	bufferInfo.usage = usage;
 	bufferInfo.size = size;
 	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (vkCreateBuffer(m_vkr->GetLogicalDevice(), &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
+	const VkResult createRes = vkCreateBuffer(m_vkr->GetLogicalDevice(), &bufferInfo, nullptr, &buffer);
+	if (createRes != VK_SUCCESS)
 	{
-		cemuLog_log(LogType::Force, "Failed to create buffer (CreateBuffer)");
+		buffer = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "Failed to create buffer (CreateBuffer, size={}, result={})", static_cast<uint64>(size), static_cast<sint32>(createRes));
 		return false;
 	}
 
@@ -480,17 +614,26 @@ bool VKRMemoryManager::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
 	if (!FindMemoryType(memRequirements.memoryTypeBits, properties, allocInfo.memoryTypeIndex))
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
 		return false;
 	}
-	if (vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &bufferMemory) != VK_SUCCESS)
+	const VkResult allocRes = vkAllocateMemory(m_vkr->GetLogicalDevice(), &allocInfo, nullptr, &bufferMemory);
+	if (allocRes != VK_SUCCESS)
 	{
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "Failed to allocate buffer memory (CreateBuffer, size={}, result={})", static_cast<uint64>(allocInfo.allocationSize), static_cast<sint32>(allocRes));
 		return false;
 	}
-	if (vkBindBufferMemory(m_vkr->GetLogicalDevice(), buffer, bufferMemory, 0) != VK_SUCCESS)
+	const VkResult bindRes = vkBindBufferMemory(m_vkr->GetLogicalDevice(), buffer, bufferMemory, 0);
+	if (bindRes != VK_SUCCESS)
 	{
+		vkFreeMemory(m_vkr->GetLogicalDevice(), bufferMemory, nullptr);
 		vkDestroyBuffer(m_vkr->GetLogicalDevice(), buffer, nullptr);
-		cemuLog_log(LogType::Force, "Failed to bind buffer (CreateBuffer)");
+		buffer = VK_NULL_HANDLE;
+		bufferMemory = VK_NULL_HANDLE;
+		cemuLog_log(LogType::Force, "Failed to bind buffer (CreateBuffer, size={}, result={})", static_cast<uint64>(size), static_cast<sint32>(bindRes));
 		return false;
 	}
 	return true;

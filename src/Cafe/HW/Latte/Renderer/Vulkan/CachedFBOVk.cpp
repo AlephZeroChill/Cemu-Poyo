@@ -114,8 +114,7 @@ void CachedFBOVk::InitDynamicRenderingData()
 
 		m_vkColorAttachments[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 		m_vkColorAttachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-
-		// ignore clearValue
+		m_vkColorAttachments[i].clearValue = {};
 
 		VKRObjectTextureView* cbView = GetColorBufferImageView(i);
 
@@ -151,6 +150,7 @@ void CachedFBOVk::InitDynamicRenderingData()
 	m_vkDepthAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	m_vkDepthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	m_vkDepthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	m_vkDepthAttachment.clearValue = {};
 
 	m_vkStencilAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
 	m_vkStencilAttachment.pNext = nullptr;
@@ -160,6 +160,7 @@ void CachedFBOVk::InitDynamicRenderingData()
 	m_vkStencilAttachment.resolveImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	m_vkStencilAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	m_vkStencilAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	m_vkStencilAttachment.clearValue = {};
 
 	m_vkRenderingInfo.pDepthAttachment = nullptr;
 	m_vkRenderingInfo.pStencilAttachment = nullptr;
@@ -237,4 +238,73 @@ CachedFBOVk::RendertargetSelfDependencyMask CachedFBOVk::CheckForSelfDependency(
 	selfDepInfo.aspectMaskFlags = vertexAspectFlags | geometryAspectFlags | pixelAspectFlags;
 	selfDepInfo.hasNonPixelSelfDependency = (vertexAspectFlags | geometryAspectFlags) != 0;
 	return selfDepInfo;
+}
+
+void CachedFBOVk::PrepareUninitializedAttachments(VulkanRenderer* vkr)
+{
+	if (!vkr)
+		return;
+	for (int i = 0; i < 8; ++i)
+	{
+		LatteTextureView* view = colorBuffer[i].texture;
+		if (!view || !view->baseTexture)
+			continue;
+		auto* texVk = static_cast<LatteTextureVk*>(view->baseTexture);
+		if (texVk->isDepth || texVk->IsCompressedFormat())
+			continue;
+		const uint32 mipCount = texVk->GetLayoutMipCount();
+		const uint32 maxLayer = std::min(texVk->GetLayoutDepthCount(), texVk->GetVkArrayLayerCount());
+		if (mipCount == 0 || maxLayer == 0)
+			continue;
+		const uint32 mip = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstMip)), mipCount - 1u);
+		if (texVk->Is3DTexture())
+		{
+			VkImageSubresource subresource{};
+			subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			subresource.mipLevel = mip;
+			subresource.arrayLayer = 0u;
+			if (texVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+				vkr->ClearColorImageMipToZero(texVk, mip);
+			continue;
+		}
+		const uint32 firstSlice = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
+		const uint32 sliceCount = std::clamp<uint32>(static_cast<uint32>(std::max<sint32>(1, view->numSlice)), 1u, maxLayer - firstSlice);
+		static constexpr VkClearColorValue kZeroColor = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+		for (uint32 layerOffset = 0; layerOffset < sliceCount; ++layerOffset)
+		{
+			const uint32 slice = firstSlice + layerOffset;
+			VkImageSubresource subresource{};
+			subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			subresource.mipLevel = mip;
+			subresource.arrayLayer = slice;
+			if (texVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+				vkr->ClearColorImage(texVk, slice, mip, kZeroColor, texVk->GetDefaultLayout());
+		}
+	}
+	if (depthBuffer.texture && depthBuffer.texture->baseTexture)
+	{
+		LatteTextureView* view = depthBuffer.texture;
+		auto* depthTexVk = static_cast<LatteTextureVk*>(view->baseTexture);
+		if (depthTexVk->isDepth && !depthTexVk->Is3DTexture())
+		{
+			const uint32 mipCount = depthTexVk->GetLayoutMipCount();
+			const uint32 maxLayer = std::min(depthTexVk->GetLayoutDepthCount(), depthTexVk->GetVkArrayLayerCount());
+			if (mipCount > 0 && maxLayer > 0)
+			{
+				const uint32 mip = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstMip)), mipCount - 1u);
+				const uint32 firstSlice = std::min<uint32>(static_cast<uint32>(std::max<sint32>(0, view->firstSlice)), maxLayer - 1u);
+				const uint32 sliceCount = std::clamp<uint32>(static_cast<uint32>(std::max<sint32>(1, view->numSlice)), 1u, maxLayer - firstSlice);
+				for (uint32 layerOffset = 0; layerOffset < sliceCount; ++layerOffset)
+				{
+					const uint32 slice = firstSlice + layerOffset;
+					VkImageSubresource subresource{};
+					subresource.aspectMask = depthTexVk->GetImageAspect();
+					subresource.mipLevel = mip;
+					subresource.arrayLayer = slice;
+					if (depthTexVk->GetImageLayout(subresource) == VK_IMAGE_LAYOUT_UNDEFINED)
+						vkr->texture_clearDepthSlice(depthTexVk, slice, mip, true, depthTexVk->hasStencil, 0.0f, 0);
+				}
+			}
+		}
+	}
 }

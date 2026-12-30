@@ -575,11 +575,13 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VKRBase.h
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.h
+    HW/Latte/Renderer/Vulkan/VKRUploadBufferFallback.h
     HW/Latte/Renderer/Vulkan/VKRPipelineInfo.cpp
     HW/Latte/Renderer/Vulkan/VsyncDriver.cpp
     HW/Latte/Renderer/Vulkan/VsyncDriver.h
     HW/Latte/Renderer/Vulkan/VulkanAPI.cpp
     HW/Latte/Renderer/Vulkan/VulkanAPI.h
+    HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.cpp
