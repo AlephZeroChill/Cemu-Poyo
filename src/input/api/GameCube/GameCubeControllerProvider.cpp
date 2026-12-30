@@ -34,7 +34,43 @@ GameCubeControllerProvider::GameCubeControllerProvider()
 			en.store(true, std::memory_order_relaxed);
 	}
 
-	const int rc = libusb_init(&m_context);
+	int rc = LIBUSB_ERROR_OTHER;
+#ifdef _WIN32
+	// Prefer the UsbDk backend on Windows when installed (matching Dolphin's LibusbUtils),
+	// allowing plug-and-play WUP-028 adapters without requiring Zadig WinUSB replacement.
+	// Transparently falls back to the default WinUSB backend when UsbDk is absent.
+#if defined(LIBUSB_API_VERSION) && LIBUSB_API_VERSION >= 0x0100010A
+	const libusb_init_option usbdkOpt{ LIBUSB_OPTION_USE_USBDK, { 0 } };
+	rc = libusb_init_context(&m_context, &usbdkOpt, 1);
+	if (rc != LIBUSB_SUCCESS || !m_context)
+	{
+		if (m_context)
+		{
+			libusb_exit(m_context);
+			m_context = nullptr;
+		}
+		if (rc != LIBUSB_ERROR_NOT_FOUND && rc != LIBUSB_ERROR_NOT_SUPPORTED)
+		{
+			cemuLog_log(LogType::Force, "[GCAdapter] UsbDk init unavailable ({}), falling back to default libusb backend",
+				libusb_strerror(static_cast<libusb_error>(rc)));
+		}
+		rc = libusb_init(&m_context);
+	}
+#else
+	rc = libusb_init(&m_context);
+	if (rc == LIBUSB_SUCCESS && m_context)
+	{
+		const int usbdkRc = libusb_set_option(m_context, LIBUSB_OPTION_USE_USBDK);
+		if (usbdkRc != LIBUSB_SUCCESS && usbdkRc != LIBUSB_ERROR_NOT_FOUND && usbdkRc != LIBUSB_ERROR_NOT_SUPPORTED)
+		{
+			cemuLog_log(LogType::Force, "[GCAdapter] LIBUSB_OPTION_USE_USBDK returned: {}",
+				libusb_strerror(static_cast<libusb_error>(usbdkRc)));
+		}
+	}
+#endif
+#else
+	rc = libusb_init(&m_context);
+#endif
 	if (rc != LIBUSB_SUCCESS || !m_context)
 	{
 		cemuLog_log(LogType::Force, "[GCAdapter] libusb_init failed: {}", libusb_strerror(static_cast<libusb_error>(rc)));
