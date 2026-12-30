@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanTextureReadback.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CocoaSurface.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h"
 
 #include "Cafe/HW/Latte/Core/LatteTextureLoader.h"
 #if BOOST_OS_WINDOWS
@@ -2768,35 +2769,45 @@ void VulkanRenderer::QueryAvailableFormats()
 	VkFormatProperties fmtProp{};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_D24_UNORM_S8_UINT, &fmtProp);
 	// D24S8
-	if (fmtProp.optimalTilingFeatures != 0) // todo - more restrictive check
+	if (VulkanFormatFeatures::HasRequiredOptimalTilingFeatures(
+			fmtProp.optimalTilingFeatures,
+			VulkanFormatFeatures::kRequiredDepthStencilAttachmentFeatures))
 	{
 		m_supportedFormatInfo.fmt_d24_unorm_s8_uint = true;
 	}
 	// R4G4
 	fmtProp = {};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R4G4_UNORM_PACK8, &fmtProp);
-	if (fmtProp.optimalTilingFeatures != 0)
+	if (VulkanFormatFeatures::HasRequiredOptimalTilingFeatures(
+			fmtProp.optimalTilingFeatures,
+			VulkanFormatFeatures::kRequiredSampledOnlyFeatures))
 	{
 		m_supportedFormatInfo.fmt_r4g4_unorm_pack = true;
 	}
 	// R5G6B5
 	fmtProp = {};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R5G6B5_UNORM_PACK16, &fmtProp);
-	if (fmtProp.optimalTilingFeatures != 0)
+	if (VulkanFormatFeatures::HasRequiredOptimalTilingFeatures(
+			fmtProp.optimalTilingFeatures,
+			VulkanFormatFeatures::kRequiredColorAttachmentFeatures))
 	{
 		m_supportedFormatInfo.fmt_r5g6b5_unorm_pack = true;
 	}
 	// R4G4B4A4
 	fmtProp = {};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_R4G4B4A4_UNORM_PACK16, &fmtProp);
-	if (fmtProp.optimalTilingFeatures != 0)
+	if (VulkanFormatFeatures::HasRequiredOptimalTilingFeatures(
+			fmtProp.optimalTilingFeatures,
+			VulkanFormatFeatures::kRequiredColorAttachmentFeatures))
 	{
 		m_supportedFormatInfo.fmt_r4g4b4a4_unorm_pack = true;
 	}
 	// A1R5G5B5
 	fmtProp = {};
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, VK_FORMAT_A1R5G5B5_UNORM_PACK16, &fmtProp);
-	if (fmtProp.optimalTilingFeatures != 0)
+	if (VulkanFormatFeatures::HasRequiredOptimalTilingFeatures(
+			fmtProp.optimalTilingFeatures,
+			VulkanFormatFeatures::kRequiredColorAttachmentFeatures))
 	{
 		m_supportedFormatInfo.fmt_a1r5g5b5_unorm_pack = true;
 	}
