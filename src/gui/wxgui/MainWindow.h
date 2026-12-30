@@ -12,6 +12,7 @@
 #include "wxgui/LoggingWindow.h"
 #include "wxgui/components/wxGameList.h"
 
+#include <atomic>
 #include <future>
 #include "Cafe/HW/Espresso/Debugger/GDBStub.h"
 #include "Cafe/CafeSystem.h"
@@ -180,6 +181,10 @@ private:
 
 	bool m_menu_visible = false;
 	bool m_game_launched = false;
+
+#if BOOST_OS_WINDOWS
+	std::atomic<bool> m_deviceChangePending{ false };
+#endif
 
 	#ifdef ENABLE_DISCORD_RPC
 	std::unique_ptr<DiscordPresence> m_discord;
