@@ -674,7 +674,9 @@ namespace CafeSystem
 
     void Shutdown()
     {
-        cemu_assert_debug(s_initialized);
+        if (!s_initialized)
+            return;
+        s_initialized = false;
         // if a title is running, shut it down
         if (sSystemRunning)
             ShutdownTitle();
@@ -687,7 +689,6 @@ namespace CafeSystem
 		for(auto it = s_iosuModules.rbegin(); it != s_iosuModules.rend(); ++it)
 			(*it)->SystemExit();
 		cemu_assert_debug(!IOSUStaticData::HasAnyAllocations()); // check for leak
-        s_initialized = false;
     }
 
 	std::string GetInternalVirtualCodeFolder()
