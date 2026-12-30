@@ -371,4 +371,17 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 	add_test(NAME CemuVkrUploadBufferFallback COMMAND CemuVkrUploadBufferFallbackTest)
 endif()
 
+if(CEMU_BUILD_TESTS AND WIN32)
+	add_executable(CemuWin32LongPathTest
+		tests/win32_long_path_test.cpp
+	)
+	target_include_directories(CemuWin32LongPathTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuWin32LongPathTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWin32LongPath COMMAND CemuWin32LongPathTest)
+endif()
+
 add_subdirectory(src)

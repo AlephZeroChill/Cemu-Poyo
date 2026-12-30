@@ -33,6 +33,7 @@ if(WIN32)
 		windows/platform.cpp
 		windows/platform.h
 		windows/FileStream_win32.cpp
+		windows/Win32LongPath.h
 		ExceptionHandler/ExceptionHandler_win32.cpp
 	)
 else()
