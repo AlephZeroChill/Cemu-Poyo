@@ -3,6 +3,10 @@
 #include "input/api/SDL/SDLController.h"
 #include "util/helpers/TempState.h"
 
+#include <chrono>
+#include <string>
+#include <string_view>
+
 #include <SDL3/SDL.h>
 
 struct SDL_JoystickGUIDHash
@@ -37,7 +41,6 @@ SDLControllerProvider::~SDLControllerProvider()
 		std::scoped_lock _l(s_mutex);
 		if (s_initCount.fetch_sub(1) == 1)
 		{
-			cemu_assert_debug(s_running);
 			s_running = false;
 			shutdownSDL = true;
 		}
@@ -122,13 +125,45 @@ void SDLControllerProvider::InitSDL()
 	SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+#if defined(HAS_GAMECUBE) && HAS_GAMECUBE && defined(HAS_LIBUSB)
+	// Avoid SDL3 HIDAPI contending with native libusb WUP-028 (057e:0337) interface claims.
+	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE, "0");
+#ifdef SDL_HINT_HIDAPI_LIBUSB_GAMECUBE
+	SDL_SetHint(SDL_HINT_HIDAPI_LIBUSB_GAMECUBE, "0");
+#endif
+#ifdef SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES
+	{
+		constexpr std::string_view kWup028Entry = "0x057e/0x0337";
+		const char* existing = SDL_GetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES);
+		if (existing && existing[0] != '\0')
+		{
+			std::string merged(existing);
+			if (merged.find(kWup028Entry) == std::string::npos &&
+				merged.find("0x057E/0x0337") == std::string::npos)
+			{
+				merged.push_back(',');
+				merged.append(kWup028Entry);
+			}
+			SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, merged.c_str());
+		}
+		else
+		{
+			SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, kWup028Entry.data());
+		}
+	}
+#endif
+#else
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_GAMECUBE, "1");
+#endif
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SWITCH2, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_JOY_CONS, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STADIA, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
 	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_LUNA, "1");
+#ifdef SDL_HINT_JOYSTICK_HIDAPI_SINPUT
+	SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_SINPUT, "1");
+#endif
 
 	if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD | SDL_INIT_HAPTIC))
 	{
@@ -180,15 +215,16 @@ void SDLControllerProvider::HandleSDLEvent(SDL_Event& event)
 		}
 		case SDL_EVENT_GAMEPAD_ADDED: /**< A new Game controller has been inserted into the system */
 		{
-			std::scoped_lock _l(s_mutex);
 			InputManager::instance().on_device_changed();
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMOVED: /**< An opened Game controller has been removed */
 		{
-			std::scoped_lock _l(s_mutex);
+			{
+				std::scoped_lock _l(s_mutex);
+				s_motion_states.erase(event.gdevice.which);
+			}
 			InputManager::instance().on_device_changed();
-			s_motion_states.erase(event.gdevice.which);
 			break;
 		}
 		case SDL_EVENT_GAMEPAD_REMAPPED: 			/**< The controller mapping was updated */
@@ -292,12 +328,43 @@ void SDLControllerProvider::event_thread()
 	cemu_assert(false);
 #endif
 	SetThreadName("SDL_events");
-	InitSDL();
-	while (s_running.load(std::memory_order_relaxed))
+	bool sdlInitialized = false;
+	try
 	{
-		SDL_Event event{};
-		SDL_WaitEvent(&event);
-		HandleSDLEvent(event);
+		InitSDL();
+		sdlInitialized = true;
+		// Drain initial hotplug enumeration events generated inside InitSDL() without re-entering
+		// InputManager::instance() while its static constructor may still be running on MainThread_UI.
+		SDL_Event initEvt{};
+		while (SDL_PollEvent(&initEvt))
+		{
+			if (initEvt.type == SDL_EVENT_QUIT)
+			{
+				std::scoped_lock _l(s_mutex);
+				s_running = false;
+			}
+		}
+		while (s_running.load(std::memory_order_relaxed))
+		{
+			SDL_Event event{};
+			if (SDL_WaitEvent(&event))
+				HandleSDLEvent(event);
+			else if (s_running.load(std::memory_order_relaxed))
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
 	}
-	ShutdownSDL();
+	catch (const std::exception& ex)
+	{
+		cemuLog_log(LogType::Force, "SDLControllerProvider event_thread exception: {}", ex.what());
+		std::scoped_lock _l(s_mutex);
+		s_running = false;
+	}
+	catch (...)
+	{
+		cemuLog_log(LogType::Force, "SDLControllerProvider event_thread unknown exception");
+		std::scoped_lock _l(s_mutex);
+		s_running = false;
+	}
+	if (sdlInitialized)
+		ShutdownSDL();
 }

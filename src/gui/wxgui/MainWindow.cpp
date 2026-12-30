@@ -438,6 +438,13 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
+	if (m_isClosing)
+	{
+		event.Skip();
+		return;
+	}
+	m_isClosing = true;
+
 	if (m_debugger_window)
 	{
 		m_debugger_window->CleanupForDestroy();
@@ -833,9 +840,16 @@ WXLRESULT MainWindow::MSWWindowProc(WXUINT nMsg, WXWPARAM wParam, WXLPARAM lPara
 {
 	if (nMsg == WM_DEVICECHANGE)
 	{
-		if (wParam == DBT_DEVNODES_CHANGED)
+		if (wParam == DBT_DEVNODES_CHANGED && !IsBeingDeleted())
 		{
-			InputManager::instance().on_device_changed();
+			// Defer and coalesce device-change rescans off WM_DEVICECHANGE so Win32 never blocks
+			// inside WndProc or re-enters InputManager::m_mutex during USB detach storms.
+			if (!m_deviceChangePending.exchange(true, std::memory_order_acq_rel))
+				CallAfter([this]() {
+					m_deviceChangePending.store(false, std::memory_order_release);
+					if (!IsBeingDeleted())
+						InputManager::instance().on_device_changed();
+				});
 		}
 	}
 

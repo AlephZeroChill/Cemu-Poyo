@@ -307,14 +307,12 @@ set(POYO_WERROR OFF CACHE BOOL "" FORCE)
 add_subdirectory("dependencies/poyo" EXCLUDE_FROM_ALL)
 
 if(CEMU_BUILD_TESTS AND WIN32)
-	enable_testing()
 	add_executable(CemuWindowsGuestMemoryTest tests/WindowsGuestMemoryTest.cpp)
 	target_link_libraries(CemuWindowsGuestMemoryTest PRIVATE poyo_mem)
 	add_test(NAME CemuWindowsGuestMemory COMMAND CemuWindowsGuestMemoryTest)
 endif()
 
 if(CEMU_BUILD_TESTS)
-	enable_testing()
 	add_executable(CemuRollbackCodeCaveSpansTest
 		tests/rollback_codecave_spans_test.cpp
 	)
@@ -336,7 +334,6 @@ endif()
 add_subdirectory("dependencies/brawlonline" EXCLUDE_FROM_ALL)
 
 if(CEMU_BUILD_TESTS)
-	enable_testing()
 	add_executable(CemuAudioLatencyTest
 		tests/audio_latency_test.cpp
 	)
@@ -350,6 +347,18 @@ if(CEMU_BUILD_TESTS)
 endif()
 
 if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
+	add_executable(CemuVulkanFormatFeaturesTest
+		tests/vulkan_format_features_test.cpp
+	)
+	target_include_directories(CemuVulkanFormatFeaturesTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanFormatFeaturesTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanFormatFeatures COMMAND CemuVulkanFormatFeaturesTest)
+
 	add_executable(CemuVkrUploadBufferFallbackTest
 		tests/vkr_upload_buffer_fallback_test.cpp
 	)

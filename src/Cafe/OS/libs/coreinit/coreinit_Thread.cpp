@@ -1572,22 +1572,32 @@ namespace coreinit
 				}
 				if (Rollback::IsActive())
 				{
+					// Note: in parallel Core 2 audio mode, g_coreRunQueueThreadCount[2] counts only
+					// non-audio Core 2 threads that still run on the main scheduler thread in 0->1->2
+					// rotation (offloaded audio workers live in g_core2AudioRunQueueCount).
+					const bool parallelCore2 = IsParallelCore2AudioActive();
 					const bool mainIdle = g_coreRunQueueThreadCount[0].isZero() &&
 						g_coreRunQueueThreadCount[1].isZero() &&
 						g_coreRunQueueThreadCount[2].isZero();
+					bool backpressureWait = false;
 					if (mainIdle)
 					{
-						if (!IsParallelCore2AudioActive())
+						if (!parallelCore2)
 						{
 							Rollback::AdvanceIdleToNextEvent(coreinit::Rollback_GetSoonestAlarmTick());
 						}
 						else
 						{
 							const uint32 pendingAx = snd_core::isInitialized() ? snd_core::getPendingQueuedFrames() : 0u;
-							if (pendingAx >= 6u)
+							const bool audioWorkerActive = !g_core2AudioRunQueueCount.isZero() ||
+								g_core2Running.load(std::memory_order_acquire);
+							if (pendingAx >= 6u && audioWorkerActive && sSchedulerActive.load(std::memory_order_relaxed))
 							{
+								// Pure host-wall-clock backpressure while Core 2 drains queued AX frames:
+								// never mutate g_virtualCycles here (wall-clock-dependent advances shift
+								// deterministic VSync/alarm timing asymmetrically across rollback peers).
 								std::this_thread::sleep_for(std::chrono::microseconds(50));
-								Rollback::AdvanceExecutedCycles(180'000ULL);
+								backpressureWait = true;
 							}
 							else
 							{
@@ -1595,7 +1605,8 @@ namespace coreinit
 							}
 						}
 					}
-					Rollback::TickDeterministicEvents();
+					if (!backpressureWait)
+						Rollback::TickDeterministicEvents();
 				}
 				else
 				{
