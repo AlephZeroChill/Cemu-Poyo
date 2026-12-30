@@ -166,3 +166,17 @@ void LatteStreamout_FinishDrawcall(bool useDirectMemoryMode)
 		g_renderer->streamout_rendererFinishDrawcall();
 	}
 }
+
+void LatteStreamout_AbortDrawcall()
+{
+	if (_transformFeedbackIsActive)
+	{
+		_transformFeedbackIsActive = false;
+		activeStreamoutOperation.streamoutWriteMask = 0;
+		for (uint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+		{
+			activeStreamoutOperation.streamoutBufferWrite[i].isActive = false;
+		}
+		g_renderer->streamout_rendererFinishDrawcall();
+	}
+}
