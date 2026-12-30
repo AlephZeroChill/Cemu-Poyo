@@ -113,6 +113,7 @@ LatteTextureVk::LatteTextureVk(class VulkanRenderer* vkRenderer, Latte::E_DIM di
 	// init layout array
 	m_layoutsMips = clampedMipLevels;
 	m_layoutsDepth = std::max(depth, 1u);
+	m_vkArrayLayers = imageInfo.arrayLayers;
 	if (Is3DTexture())
 		m_layouts.resize(m_layoutsMips, VK_IMAGE_LAYOUT_UNDEFINED); // one per mip
 	else
@@ -142,4 +143,9 @@ void LatteTextureVk::AllocateOnHost()
 {
 	auto allocationInfo = VulkanRenderer::GetInstance()->GetMemoryManager()->imageMemoryAllocate(GetImageObj()->m_image);
 	vkObjTex->m_allocation = allocationInfo;
+	// Zero-clear freshly allocated float color textures (e.g. R11_G11_B10_FLOAT / RGBA16F HDR RTs)
+	// and transition all subresources out of VK_IMAGE_LAYOUT_UNDEFINED so recycled VRAM cannot leak
+	// NaN/Inf/65000.0 into HDR/bloom passes on cold load.
+	if (IsFloatColorFormat() && !IsCompressedFormat())
+		m_vkr->ClearAllSubresourcesToZero(this);
 }

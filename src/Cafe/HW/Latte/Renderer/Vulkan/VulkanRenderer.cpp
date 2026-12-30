@@ -36,6 +36,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cmath>
 #include <thread>
 #include <glslang/Public/ShaderLang.h>
 
@@ -4139,6 +4140,76 @@ void VulkanRenderer::ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceInde
 	vkTexture->SetImageLayout(subresourceRange, outputLayout);
 }
 
+void VulkanRenderer::ClearAllSubresourcesToZero(LatteTextureVk* vkTexture)
+{
+	if (!vkTexture || vkTexture->isDepth || vkTexture->IsCompressedFormat() || m_state.currentCommandBuffer == VK_NULL_HANDLE)
+		return;
+	const uint32 mipCount = vkTexture->GetLayoutMipCount();
+	const uint32 layerCount = vkTexture->GetVkArrayLayerCount();
+	if (mipCount == 0 || layerCount == 0)
+		return;
+
+	draw_endRenderPass();
+
+	auto* imageObj = vkTexture->GetImageObj();
+	imageObj->flagForCurrentCommandBuffer();
+
+	VkImageSubresourceRange subresourceRange{};
+	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	subresourceRange.baseMipLevel = 0;
+	subresourceRange.levelCount = mipCount;
+	subresourceRange.baseArrayLayer = 0;
+	subresourceRange.layerCount = layerCount;
+
+	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(
+		imageObj->m_image, subresourceRange, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	static constexpr VkClearColorValue kZeroColor = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+	vkCmdClearColorImage(m_state.currentCommandBuffer, imageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &kZeroColor, 1, &subresourceRange);
+
+	const VkImageLayout targetLayout = vkTexture->GetDefaultLayout();
+	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE>(
+		imageObj->m_image, subresourceRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, targetLayout);
+
+	vkTexture->SetAllImageLayouts(targetLayout);
+}
+
+void VulkanRenderer::ClearColorImageMipToZero(LatteTextureVk* vkTexture, uint32 mipIndex)
+{
+	if (!vkTexture || vkTexture->isDepth || vkTexture->IsCompressedFormat() || m_state.currentCommandBuffer == VK_NULL_HANDLE)
+		return;
+	const uint32 layerCount = vkTexture->Is3DTexture()
+		? 1u
+		: std::min(vkTexture->GetLayoutDepthCount(), vkTexture->GetVkArrayLayerCount());
+	if (mipIndex >= vkTexture->GetLayoutMipCount() || layerCount == 0)
+		return;
+
+	draw_endRenderPass();
+
+	auto* imageObj = vkTexture->GetImageObj();
+	imageObj->flagForCurrentCommandBuffer();
+
+	VkImageSubresourceRange subresourceRange{};
+	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	subresourceRange.baseMipLevel = mipIndex;
+	subresourceRange.levelCount = 1;
+	subresourceRange.baseArrayLayer = 0;
+	subresourceRange.layerCount = layerCount;
+
+	const VkImageLayout inputLayout = vkTexture->GetImageLayout(subresourceRange);
+	barrier_image<SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE, SYNC_OP::ANY_TRANSFER>(
+		imageObj->m_image, subresourceRange, inputLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+	static constexpr VkClearColorValue kZeroColor = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+	vkCmdClearColorImage(m_state.currentCommandBuffer, imageObj->m_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &kZeroColor, 1, &subresourceRange);
+
+	const VkImageLayout targetLayout = vkTexture->GetDefaultLayout();
+	barrier_image<SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER | SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE>(
+		imageObj->m_image, subresourceRange, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, targetLayout);
+
+	vkTexture->SetImageLayout(subresourceRange, targetLayout);
+}
+
 void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground)
 {
 	const bool mainWindow = !padView;
@@ -4434,7 +4505,11 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 	{
 		cemu_assert_unimplemented();
 	}
-	ClearColorImage(vkTexture, sliceIndex, mipIndex, {r, g, b, a}, vkTexture->GetDefaultLayout());
+	auto sanitizeClearChannel = [](float v) noexcept -> float {
+		return std::isfinite(v) ? v : 0.0f;
+	};
+	const VkClearColorValue clearColor = { { sanitizeClearChannel(r), sanitizeClearChannel(g), sanitizeClearChannel(b), sanitizeClearChannel(a) } };
+	ClearColorImage(vkTexture, sliceIndex, mipIndex, clearColor, vkTexture->GetDefaultLayout());
 }
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)

@@ -277,6 +277,8 @@ public:
 	void ClearColorbuffer(bool padView) override;
 	void ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout inputLayout, VkImageLayout outputLayout);
 	void ClearColorImage(LatteTextureVk* vkTexture, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout outputLayout);
+	void ClearAllSubresourcesToZero(LatteTextureVk* vkTexture);
+	void ClearColorImageMipToZero(LatteTextureVk* vkTexture, uint32 mipIndex);
 
 	void DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground) override;
 	void CreateDescriptorPool();
@@ -432,6 +434,7 @@ private:
 
 		// draw sequence
 		bool drawSequenceSkip; // if true, skip draw_execute()
+		bool drawSequenceExecuted{ false }; // true if at least one draw emitted in the current sequence
 	}m_state;
 
 	std::unique_ptr<SwapchainInfoVk> m_mainSwapchainInfo{}, m_padSwapchainInfo{};

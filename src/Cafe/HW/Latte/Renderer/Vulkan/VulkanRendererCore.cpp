@@ -1246,6 +1246,7 @@ void VulkanRenderer::draw_setRenderPass()
 		return;
 	}
 	draw_endRenderPass();
+	fboVk->PrepareUninitializedAttachments(this);
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
@@ -1435,6 +1436,7 @@ bool VulkanRenderer::draw_handleRECTFallback(uint32& count, MPTR& indexDataMPTR,
 void VulkanRenderer::draw_beginSequence()
 {
 	m_state.drawSequenceSkip = false;
+	m_state.drawSequenceExecuted = false;
 
 	bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
 
@@ -1665,6 +1667,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+	m_state.drawSequenceExecuted = true;
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 }
 
@@ -1870,6 +1873,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+	m_state.drawSequenceExecuted = true;
 
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 }
@@ -1954,8 +1958,8 @@ void VulkanRenderer::draw_updateUniformBuffersDirectAccess(LatteDecompilerShader
 void VulkanRenderer::draw_endSequence()
 {
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
-	// post-drawcall logic
-	if (pixelShader)
+	// post-drawcall logic: do not mark render targets updated if the sequence was skipped without drawing
+	if (pixelShader && (!m_state.drawSequenceSkip || m_state.drawSequenceExecuted))
 		LatteRenderTarget_trackUpdates();
 	bool hasReadback = LatteTextureReadback_Update();
 	m_recordedDrawcalls++;
