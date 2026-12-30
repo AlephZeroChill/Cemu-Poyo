@@ -1246,6 +1246,7 @@ void VulkanRenderer::draw_setRenderPass()
 		return;
 	}
 	draw_endRenderPass();
+	fboVk->PrepareUninitializedAttachments(this);
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
@@ -1435,6 +1436,7 @@ bool VulkanRenderer::draw_handleRECTFallback(uint32& count, MPTR& indexDataMPTR,
 void VulkanRenderer::draw_beginSequence()
 {
 	m_state.drawSequenceSkip = false;
+	m_state.drawSequenceExecuted = false;
 
 	bool streamoutEnable = LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0;
 
@@ -1513,10 +1515,12 @@ bool VulkanRenderer::draw_execute_precheck(uint32 instanceCount, uint32& count, 
 		if (count < 3)
 			return true;
 	}
+	if (m_state.drawSequenceSkip)
+		return true;
 	// prepare streamout
 	m_streamoutState.verticesPerInstance = count;
 	LatteStreamout_PrepareDrawcall(count, instanceCount);
-	return m_state.drawSequenceSkip;
+	return false;
 }
 
 void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext)
@@ -1594,7 +1598,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.activeVertexDS = nullptr;
 		m_state.drawSequenceSkip = true;
 		return;
@@ -1665,6 +1670,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+	m_state.drawSequenceExecuted = true;
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 }
 
@@ -1766,7 +1772,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
 	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
 	{
-		// invalid/uninitialized pipeline
+		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
+		LatteStreamout_AbortDrawcall();
 		m_state.drawSequenceSkip = true;
 		return;
 	}
@@ -1870,6 +1877,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 		vkCmdDrawIndexed(m_state.currentCommandBuffer, hostIndexCount, instanceCount, 0, baseVertex, baseInstance);
 	else
 		vkCmdDraw(m_state.currentCommandBuffer, count, instanceCount, baseVertex, baseInstance);
+	m_state.drawSequenceExecuted = true;
 
 	LatteStreamout_FinishDrawcall(m_useHostMemoryForCache);
 }
@@ -1954,8 +1962,8 @@ void VulkanRenderer::draw_updateUniformBuffersDirectAccess(LatteDecompilerShader
 void VulkanRenderer::draw_endSequence()
 {
 	LatteDecompilerShader* pixelShader = LatteSHRC_GetActivePixelShader();
-	// post-drawcall logic
-	if (pixelShader)
+	// post-drawcall logic: do not mark render targets updated if the sequence was skipped without drawing
+	if (pixelShader && (!m_state.drawSequenceSkip || m_state.drawSequenceExecuted))
 		LatteRenderTarget_trackUpdates();
 	bool hasReadback = LatteTextureReadback_Update();
 	m_recordedDrawcalls++;
