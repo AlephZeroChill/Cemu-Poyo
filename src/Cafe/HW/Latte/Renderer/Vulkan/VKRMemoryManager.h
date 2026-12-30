@@ -27,9 +27,9 @@ class VKRBuffer
   private:
 	VKRBuffer(VkBuffer buffer, VkDeviceMemory bufferMem) : m_buffer(buffer), m_bufferMemory(bufferMem) { };
 
-	VkBuffer m_buffer;
-	VkDeviceMemory m_bufferMemory;
-	uint8* m_mappedMemory;
+	VkBuffer m_buffer{VK_NULL_HANDLE};
+	VkDeviceMemory m_bufferMemory{VK_NULL_HANDLE};
+	uint8* m_mappedMemory{nullptr};
 	bool m_requiresFlush{false};
 };
 
@@ -192,6 +192,7 @@ public:
 
 private:
 	void allocateAdditionalUploadBuffer(uint32 sizeRequiredForAlloc);
+	bool reclaimTrailingIdleBuffers();
 	void addUploadBufferSyncPoint(AllocatorBuffer_t& buffer, uint32 offset);
 
 	const class VulkanRenderer* m_vkr;
