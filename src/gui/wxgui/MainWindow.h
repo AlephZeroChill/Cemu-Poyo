@@ -242,6 +242,8 @@ private:
 	wxMenu* m_loggingSubmenu{};
 	wxMenuItem* m_asyncCompile{};
 
+	bool m_isClosing{ false };
+
 wxDECLARE_EVENT_TABLE();
 };
 

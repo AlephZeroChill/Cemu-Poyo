@@ -438,6 +438,13 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
+	if (m_isClosing)
+	{
+		event.Skip();
+		return;
+	}
+	m_isClosing = true;
+
 	if (m_debugger_window)
 	{
 		m_debugger_window->CleanupForDestroy();
