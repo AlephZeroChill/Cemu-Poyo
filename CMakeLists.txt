@@ -358,6 +358,17 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVulkanFormatFeaturesTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVulkanFormatFeatures COMMAND CemuVulkanFormatFeaturesTest)
+
+	add_executable(CemuVkrUploadBufferFallbackTest
+		tests/vkr_upload_buffer_fallback_test.cpp
+	)
+	target_include_directories(CemuVkrUploadBufferFallbackTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuVkrUploadBufferFallbackTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVkrUploadBufferFallback COMMAND CemuVkrUploadBufferFallbackTest)
 endif()
 
 add_subdirectory(src)
