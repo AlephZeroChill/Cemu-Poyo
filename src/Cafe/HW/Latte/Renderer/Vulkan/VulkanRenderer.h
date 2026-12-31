@@ -679,8 +679,12 @@ private:
 
 	NullTexture nullTexture1D{};
 	NullTexture nullTexture2D{};
+	NullTexture nullTexture2DArray{};
+	NullTexture nullTextureCubeArray{};
+	NullTexture nullTexture3D{};
 
-	void CreateNullTexture(NullTexture& nullTex, VkImageType imageType);
+	void CreateNullTexture(NullTexture& nullTex, VkImageType imageType, VkImageViewType viewType);
+	const NullTexture& GetNullTextureForDim(Latte::E_DIM dim) const;
 	void CreateNullObjects();
 	void DeleteNullTexture(NullTexture& nullTex);
 	void DeleteNullObjects();

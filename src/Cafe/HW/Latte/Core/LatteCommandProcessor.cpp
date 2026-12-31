@@ -326,13 +326,16 @@ LatteCMDPtr LatteCP_itStreamoutBufferUpdate(LatteCMDPtr cmd, uint32 nWords)
 template<uint32 registerBaseMode>
 void LatteCP_itSetRegistersGeneric_handleSpecialRanges(uint32 registerStartIndex, uint32 registerEndIndex)
 {
-	if constexpr (registerBaseMode == IT_SET_CONTEXT_REG)
+	if constexpr (registerBaseMode == LATTE_REG_BASE_CONTEXT)
 	{
-		if (registerStartIndex <= mmSQ_VTX_SEMANTIC_CLEAR && registerEndIndex >= mmSQ_VTX_SEMANTIC_CLEAR)
+		if (LatteShader_IsStatelessModeEnabled())
 		{
-			for (uint32 i = 0; i < 32; i++)
+			const bool touchedClear = (registerStartIndex <= mmSQ_VTX_SEMANTIC_CLEAR && registerEndIndex >= mmSQ_VTX_SEMANTIC_CLEAR);
+			const bool touchedVS = (registerStartIndex <= mmSQ_PGM_START_VS && registerEndIndex >= mmSQ_PGM_START_VS);
+			if (touchedClear || touchedVS)
 			{
-				LatteGPUState.contextRegister[mmSQ_VTX_SEMANTIC_0 + i] = 0xFF;
+				for (uint32 i = 0; i < 32; i++)
+					LatteGPUState.contextRegister[mmSQ_VTX_SEMANTIC_0 + i] = 0xFF;
 			}
 		}
 	}
@@ -391,7 +394,8 @@ LatteCMDPtr LatteCP_itSetRegistersGeneric(LatteCMDPtr cmd, uint32 nWords)
 		}
 	}
 	// some register writes trigger special behavior
-	LatteCP_itSetRegistersGeneric_handleSpecialRanges<TRegisterBase>(registerStartIndex, registerEndIndex);
+	if (registerEndIndex > registerStartIndex)
+		LatteCP_itSetRegistersGeneric_handleSpecialRanges<TRegisterBase>(registerStartIndex, registerEndIndex - 1);
 	return cmd;
 }
 

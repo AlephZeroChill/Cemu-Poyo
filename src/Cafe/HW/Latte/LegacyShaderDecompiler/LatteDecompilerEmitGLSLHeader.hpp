@@ -50,26 +50,63 @@ namespace LatteDecompiler
 			uniformCurrentOffset += 16 * cfileSize;
 		}
 		// special uniforms
-		bool hasAnyViewportScaleDisabled =
-			!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
-			!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
-			!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Z_SCALE_ENA();
+		if (decompilerContext->options->stateIndependentMode)
+		{
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex)
+			{
+				uniformCurrentOffset = (uniformCurrentOffset + 15) & ~15;
+				shaderSrc->add("uniform vec4 uf_windowSpaceToClipSpaceTransform;" _CRLF);
+				uniformOffsets.offset_windowSpaceToClipSpaceTransform = uniformCurrentOffset;
+				uniformCurrentOffset += 16;
 
-		if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex && hasAnyViewportScaleDisabled)
-		{
-			// aka GX2 special state 0
-			uniformCurrentOffset = (uniformCurrentOffset + 7)&~7;
-			shaderSrc->add("uniform vec2 uf_windowSpaceToClipSpaceTransform;" _CRLF);
-			uniformOffsets.offset_windowSpaceToClipSpaceTransform = uniformCurrentOffset;
-			uniformCurrentOffset += 8;
+				uniformCurrentOffset = (uniformCurrentOffset + 7) & ~7;
+				shaderSrc->add("uniform vec2 uf_zTransform;" _CRLF);
+				uniformOffsets.offset_zTransform = uniformCurrentOffset;
+				uniformCurrentOffset += 8;
+
+				if (shader->statelessAttrCount > 0)
+				{
+					uint32 numAttrVec4 = (shader->statelessAttrCount + 3) / 4;
+					uniformCurrentOffset = (uniformCurrentOffset + 15) & ~15;
+					shaderSrc->addFmt("uniform uvec4 uf_attrDecodeFlags[{}];" _CRLF, numAttrVec4);
+					uniformOffsets.offset_attrDecodeFlags = uniformCurrentOffset;
+					uniformCurrentOffset += 16 * numAttrVec4;
+				}
+			}
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel && decompilerContext->options->statelessDynamicAlphaTest)
+			{
+				uniformCurrentOffset = (uniformCurrentOffset + 3) & ~3;
+				shaderSrc->add("uniform float uf_alphaTestRef;" _CRLF);
+				uniformOffsets.offset_alphaTestRef = uniformCurrentOffset;
+				uniformCurrentOffset += 4;
+				shaderSrc->add("uniform uint uf_alphaTestFunc;" _CRLF);
+				uniformOffsets.offset_alphaTestFunc = uniformCurrentOffset;
+				uniformCurrentOffset += 4;
+			}
 		}
-		bool alphaTestEnable = decompilerContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE();
-		if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel && alphaTestEnable)
+		else
 		{
-			uniformCurrentOffset = (uniformCurrentOffset + 3)&~3;
-			shaderSrc->add("uniform float uf_alphaTestRef;" _CRLF);
-			uniformOffsets.offset_alphaTestRef = uniformCurrentOffset;
-			uniformCurrentOffset += 4;
+			bool hasAnyViewportScaleDisabled =
+				!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
+				!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
+				!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Z_SCALE_ENA();
+
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex && hasAnyViewportScaleDisabled)
+			{
+				// aka GX2 special state 0
+				uniformCurrentOffset = (uniformCurrentOffset + 7)&~7;
+				shaderSrc->add("uniform vec2 uf_windowSpaceToClipSpaceTransform;" _CRLF);
+				uniformOffsets.offset_windowSpaceToClipSpaceTransform = uniformCurrentOffset;
+				uniformCurrentOffset += 8;
+			}
+			bool alphaTestEnable = decompilerContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE();
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel && alphaTestEnable)
+			{
+				uniformCurrentOffset = (uniformCurrentOffset + 3)&~3;
+				shaderSrc->add("uniform float uf_alphaTestRef;" _CRLF);
+				uniformOffsets.offset_alphaTestRef = uniformCurrentOffset;
+				uniformCurrentOffset += 4;
+			}
 		}
 		if (decompilerContext->analyzer.outputPointSize && decompilerContext->analyzer.writesPointSize == false)
 		{
@@ -148,6 +185,12 @@ namespace LatteDecompiler
 					uniformOffsets.offset_streamoutBufferBase[i] = uniformCurrentOffset;
 					uniformCurrentOffset += 4;
 				}
+			}
+			if (decompilerContext->options->stateIndependentMode)
+			{
+				shaderSrc->add("uniform uint uf_streamoutEnable;" _CRLF);
+				uniformOffsets.offset_streamoutEnable = uniformCurrentOffset;
+				uniformCurrentOffset += 4;
 			}
 		}
 
@@ -286,7 +329,11 @@ namespace LatteDecompiler
 			if (decompilerContext->analyzer.hasStreamoutWrite)
 				src->add("#define XFB_BLOCK_LAYOUT(__bufferIndex, __stride, __location) layout(location = __location, xfb_buffer = __bufferIndex, xfb_stride = __stride, xfb_offset = 0)" _CRLF);
 
-			if (decompilerContext->contextRegistersNew->PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF())
+			if (decompilerContext->options->stateIndependentMode)
+			{
+				src->add("#define SET_POSITION(_v) gl_Position = _v; gl_Position.z = (gl_Position.z + gl_Position.w * uf_zTransform.y) * uf_zTransform.x" _CRLF);
+			}
+			else if (decompilerContext->contextRegistersNew->PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF())
 			{
 				src->add("#define SET_POSITION(_v) gl_Position = _v" _CRLF);
 			}
@@ -377,8 +424,31 @@ namespace LatteDecompiler
 	void _emitVSExports(LatteDecompilerShaderContext* shaderContext)
 	{
 		auto* src = shaderContext->shaderSource;
-		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
 		auto parameterMask = shaderContext->shader->outputParameterMask;
+		if (shaderContext->options->stateIndependentMode)
+		{
+			std::bitset<256> emittedSemantics;
+			for (uint32 i = 0; i < 32; i++)
+			{
+				if ((parameterMask & (1u << i)) == 0)
+					continue;
+				uint32 vsSemanticId = (shaderContext->contextRegisters[mmSPI_VS_OUT_ID_0 + (i / 4)] >> (8 * (i % 4))) & 0xFF;
+				if (vsSemanticId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX || emittedSemantics.test(vsSemanticId))
+					continue;
+				emittedSemantics.set(vsSemanticId);
+				sint8 loc = shaderContext->options->semanticLocationMap ? shaderContext->options->semanticLocationMap->GetOrAssign((uint8)vsSemanticId) : -1;
+				if (loc < 0)
+				{
+					shaderContext->hasError = true;
+					shaderContext->shader->hasError = true;
+					return;
+				}
+				shaderContext->shader->statelessVsExportSemanticMask[vsSemanticId >> 5] |= (1u << (vsSemanticId & 31));
+				src->addFmt("layout(location = {}) out vec4 passParameterSem{};" _CRLF, (sint32)loc, vsSemanticId);
+			}
+			return;
+		}
+		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
 		for (uint32 i = 0; i < 32; i++)
 		{
 			if ((parameterMask&(1 << i)) == 0)
@@ -412,6 +482,38 @@ namespace LatteDecompiler
 	void _emitPSImports(LatteDecompilerShaderContext* shaderContext)
 	{
 		auto* src = shaderContext->shaderSource;
+		if (shaderContext->options->stateIndependentMode)
+		{
+			LatteShaderPSInputTable* psInputTable = shaderContext->analyzer.useLocalPsInputTable ? &shaderContext->analyzer.localPsInputTable : LatteSHRC_GetPSInputTable();
+			std::bitset<256> emittedSemantics;
+			for (sint32 i = 0; i < psInputTable->count; i++)
+			{
+				uint32 semId = psInputTable->import[i].semanticId;
+				if (semId > LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX)
+					continue;
+				if ((shaderContext->options->statelessPsMissingInputMask & (1u << i)) != 0)
+					continue;
+				if ((shaderContext->analyzer.gprUseMask[i / 8] & (1 << (i % 8))) == 0 && !shaderContext->analyzer.usesRelativeGPRRead)
+					continue;
+				if (emittedSemantics.test(semId))
+					continue;
+				emittedSemantics.set(semId);
+				sint8 loc = shaderContext->options->semanticLocationMap ? shaderContext->options->semanticLocationMap->GetOrAssign((uint8)semId) : -1;
+				if (loc < 0)
+				{
+					shaderContext->hasError = true;
+					shaderContext->shader->hasError = true;
+					return;
+				}
+				src->addFmt("layout(location = {}) ", (sint32)loc);
+				if (psInputTable->import[i].isFlat)
+					src->add("flat ");
+				if (psInputTable->import[i].isNoPerspective)
+					src->add("noperspective ");
+				src->addFmt("in vec4 passParameterSem{};" _CRLF, semId);
+			}
+			return;
+		}
 		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
 		for (sint32 i = 0; i < psInputTable->count; i++)
 		{

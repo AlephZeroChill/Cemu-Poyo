@@ -13,6 +13,8 @@
 #include "HW/Latte/Core/Latte.h"
 #include "HW/Latte/Renderer/Renderer.h"
 #include "config/ActiveSettings.h"
+#include "config/CemuConfig.h"
+#include <cstdlib>
 #include "Cafe/GameProfile/GameProfile.h"
 #include "util/containers/flat_hash_map.hpp"
 #include "util/helpers/StateHasher.h"
@@ -49,6 +51,37 @@ using SHRC_CACHE_TYPE = ska::flat_hash_map<uint64, LatteDecompilerShader*>;
 SHRC_CACHE_TYPE sVertexShaders(512);
 SHRC_CACHE_TYPE sGeometryShaders(512);
 SHRC_CACHE_TYPE sPixelShaders(512);
+
+// state-independent (stateless) shader caches & stats (Vulkan opt-in path)
+static SHRC_CACHE_TYPE sStatelessVertexShaders(512);
+static SHRC_CACHE_TYPE sStatelessPixelShaders(512);
+static LatteDecompilerSemanticLocationMap s_semanticLocationMap;
+static uint64 s_statelessDrawCount = 0;
+static uint64 s_statelessFallbackGS = 0;
+static uint64 s_statelessFallbackRect = 0;
+static uint64 s_statelessFallbackError = 0;
+static uint64 s_statelessCompiledVS = 0;
+static uint64 s_statelessCompiledPS = 0;
+
+bool LatteShader_IsStatelessModeEnabled()
+{
+	if (!g_renderer || g_renderer->GetType() != RendererAPI::Vulkan)
+		return false;
+	static const sint32 s_envOverride = []() -> sint32 {
+		const char* v = std::getenv("CEMU_VK_STATELESS_SHADERS");
+		if (!v || !*v)
+			return -1;
+		return (v[0] == '1' || v[0] == 't' || v[0] == 'T') ? 1 : 0;
+	}();
+	if (s_envOverride >= 0)
+		return s_envOverride != 0;
+	return GetConfig().vk_stateless_shaders.GetValue();
+}
+
+LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap()
+{
+	return s_semanticLocationMap;
+}
 
 uint64 _shaderBaseHash_vs;
 uint64 _shaderBaseHash_gs;
@@ -292,6 +325,7 @@ void LatteShader_CreatePSInputTable(LatteShaderPSInputTable* psInputTable, uint3
 			psInputTable->import[f].semanticId = LATTE_ANALYZER_IMPORT_INDEX_SPIPOSITION;
 			psInputTable->import[f].isFlat = false;
 			psInputTable->import[f].isNoPerspective = false;
+			psInputTable->import[f].defaultValue = 0;
 			key += (uint64)0x33;
 		}
 		else
@@ -307,6 +341,7 @@ void LatteShader_CreatePSInputTable(LatteShaderPSInputTable* psInputTable, uint3
 			psInputTable->import[f].semanticId = psSemanticId;
 			psInputTable->import[f].isFlat = (psInputControl&(1 << 10)) != 0;
 			psInputTable->import[f].isNoPerspective = (psInputControl&(1 << 12)) != 0;
+			psInputTable->import[f].defaultValue = defaultValue;
 		}
 	}
 	psInputTable->key = key;
@@ -346,10 +381,10 @@ void LatteShader_CreateRendererShader(LatteDecompilerShader* shader, bool compil
 		gpShaderType = GraphicPack2::GP_SHADER_TYPE::PIXEL;
 	}
 
-	// check if a custom shader is present
+	// check if a custom shader is present (skip for stateless shaders)
 	std::string shaderSrc;
 
-	const std::string* customShaderSrc = GraphicPack2::FindCustomShaderSource(shader->baseHash, shader->auxHash, gpShaderType, g_renderer->GetType() == RendererAPI::Vulkan, g_renderer->GetType() == RendererAPI::Metal);
+	const std::string* customShaderSrc = shader->isStateless ? nullptr : GraphicPack2::FindCustomShaderSource(shader->baseHash, shader->auxHash, gpShaderType, g_renderer->GetType() == RendererAPI::Vulkan, g_renderer->GetType() == RendererAPI::Metal);
 	if (customShaderSrc)
 	{
 		shaderSrc.assign(*customShaderSrc);
@@ -368,8 +403,8 @@ void LatteShader_CreateRendererShader(LatteDecompilerShader* shader, bool compil
 		return;
 	}
 
-	// create shader
-	shader->shader = g_renderer->shader_create(shaderType, shader->baseHash, shader->auxHash, shaderSrc, true, shader->isCustomShader);
+	// create shader (stateless shaders bypass the legacy precompiled SPIR-V disk cache)
+	shader->shader = g_renderer->shader_create(shaderType, shader->baseHash, shader->auxHash, shaderSrc, !shader->isStateless, shader->isCustomShader);
 	if (shader->shader == nullptr)
 		shader->hasError = true;
 	// after renderer shader creation we can throw away any intermediate info
@@ -736,6 +771,12 @@ static void InitUniformLayoutFromDecompiler(
     {
         shader->uniform.loc_streamoutBufferBase[t] = offsets.offset_streamoutBufferBase[t];
     }
+
+    // Stateless mode uniforms
+    shader->uniform.loc_zTransform = offsets.offset_zTransform;
+    shader->uniform.loc_alphaTestFunc = offsets.offset_alphaTestFunc;
+    shader->uniform.loc_streamoutEnable = offsets.offset_streamoutEnable;
+    shader->uniform.loc_attrDecodeFlags = offsets.offset_attrDecodeFlags;
 
     shader->uniform.uniformRangeSize = offsets.offset_endOfBlock;
 }
@@ -1151,6 +1192,146 @@ void LatteSHRC_CleanupShaderStateCache()
 	}
 }
 
+static uint64 LatteSHRC_CalcStatelessVSBaseHash(uint8* vertexShaderPtr, uint32 vertexShaderSize, uint32* contextRegisters)
+{
+	uint64 h1 = 0, h2 = 0;
+	_calculateShaderProgramHash((uint32*)vertexShaderPtr, vertexShaderSize, &hashCacheVS, &h1, &h2);
+	uint64 h = (h1 + h2) ^ 0x57A7E1E550000001ULL;
+	for (uint32 i = 0; i < 32; i++)
+	{
+		h = std::rotl<uint64>(h, 7) ^ (uint64)(contextRegisters[mmSQ_VTX_SEMANTIC_0 + i] & 0xFF);
+	}
+	uint32 numOutParams = ((contextRegisters[mmSPI_VS_OUT_CONFIG] >> 1) & 0x1F) + 1;
+	if (numOutParams > 32)
+		numOutParams = 32;
+	h = std::rotl<uint64>(h, 7) ^ (uint64)numOutParams;
+	for (uint32 i = 0; i < numOutParams; i++)
+	{
+		uint32 sem = (contextRegisters[mmSPI_VS_OUT_ID_0 + (i / 4)] >> (8 * (i % 4))) & 0xFF;
+		h = std::rotl<uint64>(h, 7) ^ (uint64)sem;
+	}
+	return h;
+}
+
+static uint64 LatteSHRC_CalcStatelessVSAuxHash(LatteDecompilerShader* vertexShader, uint32* contextRegisters)
+{
+	uint64 auxHash = 0;
+	if (vertexShader->hasStreamoutBufferWrite)
+	{
+		for (uint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+		{
+			if (!vertexShader->streamoutBufferWriteMask[i])
+				continue;
+			uint32 bufferStride = contextRegisters[mmVGT_STRMOUT_VTX_STRIDE_0 + i * 4];
+			auxHash = std::rotl<uint64>(auxHash, 7);
+			auxHash += (uint64)bufferStride;
+		}
+	}
+	return auxHash;
+}
+
+static uint64 LatteSHRC_CalcStatelessPSBaseHash(uint8* pixelShaderPtr, uint32 pixelShaderSize, uint32* contextRegisters)
+{
+	uint64 h1 = 0, h2 = 0;
+	_calculateShaderProgramHash((uint32*)pixelShaderPtr, pixelShaderSize, &hashCachePS, &h1, &h2);
+	uint64 h = (h1 + h2 + _activePSImportTable.key) ^ 0x57A7E1E550000002ULL;
+	h = std::rotl<uint64>(h, 7) ^ (uint64)contextRegisters[mmCB_SHADER_MASK];
+	h = std::rotl<uint64>(h, 7) ^ (uint64)contextRegisters[mmCB_SHADER_CONTROL];
+	h = std::rotl<uint64>(h, 7) ^ (uint64)(contextRegisters[mmSPI_PS_IN_CONTROL_1] & (0x1FFu << 8));
+	return h;
+}
+
+static LatteDecompilerShader* LatteSHRC_GetOrCreateStatelessVertexShader(uint8* vertexShaderPtr, uint32 vertexShaderSize)
+{
+	uint64 baseHash = LatteSHRC_CalcStatelessVSBaseHash(vertexShaderPtr, vertexShaderSize, LatteGPUState.contextRegister);
+	auto it = sStatelessVertexShaders.find(baseHash);
+	LatteDecompilerShader* vertexShader = nullptr;
+	if (it != sStatelessVertexShaders.end())
+	{
+		uint64 auxHash = LatteSHRC_CalcStatelessVSAuxHash(it->second, LatteGPUState.contextRegister);
+		vertexShader = LatteSHRC_GetFromChain(it->second, baseHash, auxHash);
+	}
+	if (!vertexShader)
+	{
+		LatteDecompilerOptions options;
+		LatteShader_GetDecompilerOptions(options, LatteConst::ShaderType::Vertex, false);
+		options.stateIndependentMode = true;
+		options.semanticLocationMap = &s_semanticLocationMap;
+
+		LatteDecompilerOutput_t decompilerOutput{};
+		LatteDecompiler_DecompileVertexShader(baseHash, LatteGPUState.contextRegister, vertexShaderPtr, vertexShaderSize, nullptr, options, &decompilerOutput);
+		uint64 auxHash = 0;
+		if (decompilerOutput.streamoutBufferWriteMask.any())
+		{
+			for (uint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+			{
+				if (!decompilerOutput.streamoutBufferWriteMask[i])
+					continue;
+				auxHash = std::rotl<uint64>(auxHash, 7);
+				auxHash += (uint64)LatteGPUState.contextRegister[mmVGT_STRMOUT_VTX_STRIDE_0 + i * 4];
+			}
+		}
+		vertexShader = LatteShader_CreateShaderFromDecompilerOutput(decompilerOutput, baseHash, false, auxHash, LatteGPUState.contextRegister);
+		LatteShader_DumpShader(vertexShader->baseHash, vertexShader->auxHash, vertexShader);
+		LatteShader_CreateRendererShader(vertexShader, false);
+		performanceMonitor.numCompiledVS++;
+		s_statelessCompiledVS++;
+
+		auto regIt = sStatelessVertexShaders.find(baseHash);
+		if (regIt == sStatelessVertexShaders.end())
+		{
+			vertexShader->next = nullptr;
+			sStatelessVertexShaders.emplace(baseHash, vertexShader);
+		}
+		else
+		{
+			vertexShader->next = regIt->second->next;
+			regIt->second->next = vertexShader;
+		}
+	}
+	return vertexShader;
+}
+
+static LatteDecompilerShader* LatteSHRC_GetOrCreateStatelessPixelShader(uint8* pixelShaderPtr, uint32 pixelShaderSize, bool dynamicAlphaTest, uint32 missingInputMask)
+{
+	uint64 baseHash = LatteSHRC_CalcStatelessPSBaseHash(pixelShaderPtr, pixelShaderSize, LatteGPUState.contextRegister);
+	uint64 auxHash = (dynamicAlphaTest ? 1ULL : 0ULL) | ((uint64)missingInputMask << 1);
+	auto it = sStatelessPixelShaders.find(baseHash);
+	LatteDecompilerShader* pixelShader = nullptr;
+	if (it != sStatelessPixelShaders.end())
+		pixelShader = LatteSHRC_GetFromChain(it->second, baseHash, auxHash);
+	if (!pixelShader)
+	{
+		LatteDecompilerOptions options;
+		LatteShader_GetDecompilerOptions(options, LatteConst::ShaderType::Pixel, false);
+		options.stateIndependentMode = true;
+		options.statelessDynamicAlphaTest = dynamicAlphaTest;
+		options.statelessPsMissingInputMask = missingInputMask;
+		options.semanticLocationMap = &s_semanticLocationMap;
+
+		LatteDecompilerOutput_t decompilerOutput{};
+		LatteDecompiler_DecompilePixelShader(baseHash, LatteGPUState.contextRegister, pixelShaderPtr, pixelShaderSize, options, &decompilerOutput);
+		pixelShader = LatteShader_CreateShaderFromDecompilerOutput(decompilerOutput, baseHash, false, auxHash, LatteGPUState.contextRegister);
+		LatteShader_DumpShader(pixelShader->baseHash, pixelShader->auxHash, pixelShader);
+		LatteShader_CreateRendererShader(pixelShader, false);
+		performanceMonitor.numCompiledPS++;
+		s_statelessCompiledPS++;
+
+		auto regIt = sStatelessPixelShaders.find(baseHash);
+		if (regIt == sStatelessPixelShaders.end())
+		{
+			pixelShader->next = nullptr;
+			sStatelessPixelShaders.emplace(baseHash, pixelShader);
+		}
+		else
+		{
+			pixelShader->next = regIt->second->next;
+			regIt->second->next = pixelShader;
+		}
+	}
+	return pixelShader;
+}
+
 void LatteSHRC_UpdateActiveShaders()
 {
 	// check if geometry shader is used
@@ -1192,6 +1373,59 @@ void LatteSHRC_UpdateActiveShaders()
 			debug_printf("No vertex shader program set\n");
 			LatteGPUState.activeShaderHasError = true;
 			return;
+		}
+	}
+
+	if (LatteShader_IsStatelessModeEnabled())
+	{
+		auto primitiveType = LatteGPUState.contextNew.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
+		if (geometryShaderUsed)
+		{
+			s_statelessFallbackGS++;
+		}
+		else if (primitiveType == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS)
+		{
+			s_statelessFallbackRect++;
+		}
+		else
+		{
+			LatteShader_UpdatePSInputs(LatteGPUState.contextRegister);
+			LatteFetchShader* fetchShader = LatteSHRC_GetOrCreateFetchShader();
+			LatteDecompilerShader* vertexShader = LatteSHRC_GetOrCreateStatelessVertexShader(
+				(uint8*)memory_getPointerFromPhysicalOffset(vsProgramAddr), vsProgramSize);
+			LatteDecompilerShader* pixelShader = nullptr;
+			bool canUseStateless = vertexShader && !vertexShader->hasError &&
+				!(vertexShader->statelessAttrCount > 0 && (!fetchShader || fetchShader->bufferGroups.empty()));
+			if (canUseStateless && psProgramAddr != 0 && psProgramSize != 0)
+			{
+				uint32 missingInputMask = 0;
+				for (sint32 i = 0; i < _activePSImportTable.count; i++)
+				{
+					uint32 sem = _activePSImportTable.import[i].semanticId;
+					if (sem <= LATTE_ANALYZER_IMPORT_INDEX_PARAM_MAX &&
+						(vertexShader->statelessVsExportSemanticMask[sem >> 5] & (1u << (sem & 31))) == 0)
+					{
+						missingInputMask |= (1u << i);
+					}
+				}
+				bool dynamicAlphaTest = LatteGPUState.contextNew.SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE() != 0;
+				pixelShader = LatteSHRC_GetOrCreateStatelessPixelShader(
+					(uint8*)memory_getPointerFromPhysicalOffset(psProgramAddr), psProgramSize,
+					dynamicAlphaTest, missingInputMask);
+				if (!pixelShader || pixelShader->hasError)
+					canUseStateless = false;
+			}
+			if (canUseStateless)
+			{
+				LatteGPUState.activeShaderHasError = false;
+				_activeFetchShader = fetchShader;
+				_activeVertexShader = vertexShader;
+				_activePixelShader = pixelShader;
+				_activeGeometryShader = nullptr;
+				s_statelessDrawCount++;
+				return;
+			}
+			s_statelessFallbackError++;
 		}
 	}
 	// build a hash from the combined shader state
@@ -1360,6 +1594,37 @@ void LatteSHRC_Init()
 
 void LatteSHRC_UnloadAll()
 {
+	if (s_statelessDrawCount > 0 || s_statelessCompiledVS > 0 || s_statelessCompiledPS > 0)
+	{
+		cemuLog_log(LogType::Force, "StatelessShaders summary: draws={} compiledVS={} compiledPS={} semantics={} fallbackGS={} fallbackRect={} fallbackErr={}",
+			s_statelessDrawCount, s_statelessCompiledVS, s_statelessCompiledPS, s_semanticLocationMap.nextLocation,
+			s_statelessFallbackGS, s_statelessFallbackRect, s_statelessFallbackError);
+	}
+	auto freeStatelessMap = [](SHRC_CACHE_TYPE& cache) {
+		for (auto& kv : cache)
+		{
+			LatteDecompilerShader* cur = kv.second;
+			while (cur)
+			{
+				LatteDecompilerShader* next = cur->next;
+				if (cur->shader)
+					delete cur->shader;
+				delete cur;
+				cur = next;
+			}
+		}
+		cache.clear();
+	};
+	freeStatelessMap(sStatelessVertexShaders);
+	freeStatelessMap(sStatelessPixelShaders);
+	s_semanticLocationMap.Reset();
+	s_statelessDrawCount = 0;
+	s_statelessFallbackGS = 0;
+	s_statelessFallbackRect = 0;
+	s_statelessFallbackError = 0;
+	s_statelessCompiledVS = 0;
+	s_statelessCompiledPS = 0;
+
     while(!sVertexShaders.empty())
         LatteShader_free(sVertexShaders.begin()->second);
     cemu_assert_debug(sVertexShaders.empty());

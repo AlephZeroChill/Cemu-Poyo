@@ -12,8 +12,10 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 
 void LatteShader_UpdatePSInputs(uint32* contextRegisters);
@@ -46,8 +48,14 @@ int main(int argc, char** argv)
 {
 	if (argc < 3)
 	{
-		fprintf(stderr, "usage: %s <corpus.bin> <out_dir>\n", argv[0]);
+		fprintf(stderr, "usage: %s <corpus.bin> <out_dir> [--stateless]\n", argv[0]);
 		return 1;
+	}
+	bool statelessMode = false;
+	for (int i = 3; i < argc; i++)
+	{
+		if (strcmp(argv[i], "--stateless") == 0)
+			statelessMode = true;
 	}
 	const std::string out = argv[2];
 	std::filesystem::create_directories(out);
@@ -120,12 +128,32 @@ int main(int argc, char** argv)
 	TBuiltInResource Res = *GetDefaultResources();
 	Res.maxDrawBuffers = 32;
 	Res.limits.generalUniformIndexing = true;
+	if (statelessMode)
+	{
+		Res.maxVertexOutputVectors = 32;
+		Res.maxFragmentInputVectors = 32;
+		Res.maxVertexOutputComponents = 128;
+		Res.maxFragmentInputComponents = 128;
+		Res.maxVaryingFloats = 128;
+		Res.maxVaryingVectors = 32;
+		Res.maxVaryingComponents = 128;
+	}
+	LatteDecompilerSemanticLocationMap semMap;
+	struct InvGroup { std::string firstGlsl; std::vector<uint32> firstSpv; uint32 count = 0; uint32 glslDiff = 0; uint32 spvDiff = 0; };
+	std::map<std::string, InvGroup> invGroups;
 	uint32 fails = 0;
+	uint32 skippedGs = 0;
 	const uint32 warm = std::min<uint32>(40, n);
 	for (uint32 k = 0; k < n + warm; k++)
 	{
 		const uint32 idx = order[k < warm ? k : k - warm];
 		E& s = S[idx];
+		if (statelessMode && s.gs != 0)
+		{
+			if (k >= warm)
+				skippedGs++;
+			continue;
+		}
 		auto lcr = std::make_unique<LatteContextRegister>();
 		Latte::LoadGPURegisterState(*lcr, s.regs);
 		LatteGPUState.contextNew = *lcr;
@@ -134,19 +162,32 @@ int main(int argc, char** argv)
 		opt.strictMul = true;
 		opt.useTFViaSSBO = true;
 		opt.spirvInstrinsics.hasRoundingModeRTEFloat32 = true;
+		if (statelessMode)
+		{
+			opt.stateIndependentMode = true;
+			opt.semanticLocationMap = &semMap;
+			opt.statelessDynamicAlphaTest = (s.type == 1 && lcr->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE() != 0);
+		}
 		LatteDecompilerOutput_t d{};
 		LatteFetchShader* metaFs = nullptr;
 		double t0 = us();
 		LatteShader_UpdatePSInputs(lcr->GetRawView());
 		if (s.type == 0)
 		{
-			auto h = LatteFetchShader::CalculateCacheHash((uint32*)s.fs.data(), s.fs.size());
-			auto* fs = metaFs = LatteShaderRecompiler_createFetchShader(h, lcr->GetRawView(), (uint32*)s.fs.data(), s.fs.size());
-			LatteDecompiler_DecompileVertexShader(s.base, lcr->GetRawView(), s.prog.data(), s.prog.size(), fs, opt, &d);
+			if (statelessMode)
+			{
+				LatteDecompiler_DecompileVertexShader(0, lcr->GetRawView(), s.prog.data(), s.prog.size(), nullptr, opt, &d);
+			}
+			else
+			{
+				auto h = LatteFetchShader::CalculateCacheHash((uint32*)s.fs.data(), s.fs.size());
+				auto* fs = metaFs = LatteShaderRecompiler_createFetchShader(h, lcr->GetRawView(), (uint32*)s.fs.data(), s.fs.size());
+				LatteDecompiler_DecompileVertexShader(s.base, lcr->GetRawView(), s.prog.data(), s.prog.size(), fs, opt, &d);
+			}
 		}
 		else
 		{
-			LatteDecompiler_DecompilePixelShader(s.base, lcr->GetRawView(), s.prog.data(), s.prog.size(), opt, &d);
+			LatteDecompiler_DecompilePixelShader(statelessMode ? 0 : s.base, lcr->GetRawView(), s.prog.data(), s.prog.size(), opt, &d);
 		}
 		double t1 = us();
 		if (getenv("META"))
@@ -224,6 +265,53 @@ int main(int argc, char** argv)
 		double t7 = us();
 		if (k < warm)
 			continue;
+		if (statelessMode)
+		{
+			// Build guest-only key (program + guest shader header registers + PS dynamicAlphaTest flag)
+			uint32* rv = lcr->GetRawView();
+			std::string gkey;
+			gkey.push_back(s.type ? 'P' : 'V');
+			gkey.append((const char*)s.prog.data(), s.prog.size());
+			auto appendU32 = [&](uint32 v) { gkey.append((const char*)&v, 4); };
+			if (s.type == 0)
+			{
+				for (uint32 i = 0; i < 32; i++)
+					appendU32(rv[mmSQ_VTX_SEMANTIC_0 + i] & 0xFF);
+				uint32 numOut = std::min<uint32>(32, ((rv[mmSPI_VS_OUT_CONFIG] >> 1) & 0x1F) + 1);
+				appendU32(numOut);
+				for (uint32 i = 0; i < numOut; i++)
+					appendU32((rv[mmSPI_VS_OUT_ID_0 + (i / 4)] >> (8 * (i % 4))) & 0xFF);
+				if (d.streamoutBufferWriteMask.any())
+				{
+					for (uint32 i = 0; i < LATTE_NUM_STREAMOUT_BUFFER; i++)
+						if (d.streamoutBufferWriteMask[i])
+							appendU32(rv[mmVGT_STRMOUT_VTX_STRIDE_0 + i * 4]);
+				}
+			}
+			else
+			{
+				appendU32(opt.statelessDynamicAlphaTest ? 1u : 0u);
+				appendU32(rv[mmCB_SHADER_MASK]);
+				appendU32(rv[mmCB_SHADER_CONTROL]);
+				appendU32(rv[mmSPI_PS_IN_CONTROL_0]);
+				appendU32(rv[mmSPI_PS_IN_CONTROL_1] & (0x1FFu << 8));
+				uint32 numIn = std::min<uint32>(32, rv[mmSPI_PS_IN_CONTROL_0] & 0x3F);
+				for (uint32 i = 0; i < numIn; i++)
+					appendU32(rv[mmSPI_PS_INPUT_CNTL_0 + i]);
+			}
+			auto& grp = invGroups[gkey];
+			if (grp.count == 0)
+			{
+				grp.firstGlsl = glsl;
+				grp.firstSpv = b;
+			}
+			else
+			{
+				if (grp.firstGlsl != glsl) grp.glslDiff++;
+				if (grp.firstSpv != b) grp.spvDiff++;
+			}
+			grp.count++;
+		}
 		fprintf(csv, "%u,%c,%016llx,%016llx,%zu,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%zu,%zu,%zu\n", idx, s.type ? 'P' : 'V', (unsigned long long)s.base, (unsigned long long)s.aux, s.prog.size(), t1 - t0, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t7 - t6, glsl.size(), a.size(), b.size());
 		auto w = [&](const char* tag, const void* p, size_t len) {
 			std::ofstream q(fmt::format("{}/{}_{:016x}_{:016x}.{}", out, s.type ? "p" : "v", s.base, s.aux, tag), std::ios::binary);
@@ -234,6 +322,21 @@ int main(int argc, char** argv)
 		w("glsl", glsl.data(), glsl.size());
 	}
 	fclose(csv);
+	if (statelessMode)
+	{
+		uint32 multi = 0, glslOk = 0, spvOk = 0;
+		for (auto& [k, g] : invGroups)
+		{
+			if (g.count > 1)
+			{
+				multi++;
+				if (g.glslDiff == 0) glslOk++;
+				if (g.spvDiff == 0) spvOk++;
+			}
+		}
+		printf("stateless: semantics=%u skipped_gs=%u unique_guest_keys=%zu multi_variant_groups=%u glsl_identical=%u spv_identical=%u\n",
+			semMap.nextLocation, skippedGs, invGroups.size(), multi, glslOk, spvOk);
+	}
 	printf("done, failures %u of %u\n", fails, n);
 	fflush(stdout);
 	_exit(0);

@@ -1108,15 +1108,16 @@ void LatteDecompiler_InitContext(LatteDecompilerShaderContext& dCtx, const Latte
 
 void LatteDecompiler_DecompileVertexShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, struct LatteFetchShader* fetchShader, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
 {
-	cemu_assert_debug(fetchShader);
+	cemu_assert_debug(fetchShader || options.stateIndependentMode);
 	cemu_assert_debug((programSize & 3) == 0);
 	performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
 	// prepare decompiler context
 	LatteDecompilerShaderContext shaderContext = { 0 };
 	LatteDecompiler_InitContext(shaderContext, options, output, LatteConst::ShaderType::Vertex, shaderBaseHash, contextRegisters);
-	shaderContext.fetchShader = fetchShader;
+	shaderContext.fetchShader = options.stateIndependentMode ? nullptr : fetchShader;
 	// prepare shader (deprecated)
 	LatteDecompilerShader* shader = new LatteDecompilerShader(LatteConst::ShaderType::Vertex);
+	shader->isStateless = options.stateIndependentMode;
 	shader->compatibleFetchShader = shaderContext.fetchShader;
 	output->shaderType = LatteConst::ShaderType::Vertex;
 	shaderContext.shader = shader;
@@ -1175,6 +1176,12 @@ void LatteDecompiler_DecompilePixelShader(uint64 shaderBaseHash, uint32* context
 	shaderContext.contextRegisters = contextRegisters;
 	// prepare shader
 	LatteDecompilerShader* shader = new LatteDecompilerShader(LatteConst::ShaderType::Pixel);
+	shader->isStateless = options.stateIndependentMode;
+	if (options.stateIndependentMode)
+	{
+		LatteShader_CreatePSInputTable(&shaderContext.analyzer.localPsInputTable, contextRegisters);
+		shaderContext.analyzer.useLocalPsInputTable = true;
+	}
 	output->shaderType = LatteConst::ShaderType::Pixel;
 	shaderContext.shader = shader;
 	output->shader = shader;

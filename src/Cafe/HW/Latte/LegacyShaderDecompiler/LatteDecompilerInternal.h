@@ -1,4 +1,5 @@
 #pragma once
+#include "Cafe/HW/Latte/Core/LatteShader.h"
 
 struct LatteDecompilerALUInstruction
 {
@@ -231,6 +232,14 @@ struct LatteDecompilerShaderContext
 		std::bitset<LATTE_NUM_MAX_TEX_UNITS> texUnitUsesTexelCoordinates;
 		bool hasCubeMapTexture; // set to true if a cubemap texture is used
 		bool hasGradientLookup; // set to true if texture lookup with custom gradients is used
+		// stateless mode analysis
+		Latte::E_DIM inferredTexDim[LATTE_NUM_MAX_TEX_UNITS]{};
+		bool hasInferredTexDim[LATTE_NUM_MAX_TEX_UNITS]{};
+		bool inferredTexNeedsCubeOr3D[LATTE_NUM_MAX_TEX_UNITS]{};
+		uint8 statelessAttrRegIndex[32]{}; // GPR index (1..32) corresponding to shader->statelessAttrSemantics[k]
+		// local PS input table for stateless mode (avoids global _activePSImportTable)
+		LatteShaderPSInputTable localPsInputTable{};
+		bool useLocalPsInputTable{ false };
 		// misc
 		bool usesRelativeGPRRead; // set if indexed GPR reads are used
 		bool usesRelativeGPRWrite; // set if indexed GPR writes are used

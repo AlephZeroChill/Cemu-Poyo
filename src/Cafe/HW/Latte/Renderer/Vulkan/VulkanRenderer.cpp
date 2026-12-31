@@ -2822,20 +2822,34 @@ void VulkanRenderer::SetHasDefinedRenderTargetImage(bool mainWindow, bool define
 }
 
 
-void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageType)
+void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageType, VkImageViewType viewType)
 {
-	// these are used when the game requests NULL ptr textures
+	// these are used when the game requests NULL ptr textures or binds a dimension mismatch
 	VkImageCreateInfo imageInfo{};
 	imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	uint32 arrayLayers = 1;
 	if (imageType == VK_IMAGE_TYPE_1D)
 	{
 		imageInfo.extent.width = 4;
 		imageInfo.extent.height = 1;
+		imageInfo.extent.depth = 1;
 	}
 	else if (imageType == VK_IMAGE_TYPE_2D)
 	{
 		imageInfo.extent.width = 4;
-		imageInfo.extent.height = 1;
+		imageInfo.extent.height = 4;
+		imageInfo.extent.depth = 1;
+		if (viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || viewType == VK_IMAGE_VIEW_TYPE_CUBE)
+		{
+			imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+			arrayLayers = 6;
+		}
+	}
+	else if (imageType == VK_IMAGE_TYPE_3D)
+	{
+		imageInfo.extent.width = 4;
+		imageInfo.extent.height = 4;
+		imageInfo.extent.depth = 1;
 	}
 	else
 	{
@@ -2845,8 +2859,7 @@ void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageTy
 	imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 	imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-	imageInfo.extent.depth = 1;
-	imageInfo.arrayLayers = 1;
+	imageInfo.arrayLayers = arrayLayers;
 	imageInfo.imageType = imageType;
 	imageInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 	if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &nullTex.image) != VK_SUCCESS)
@@ -2854,25 +2867,19 @@ void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageTy
 	nullTex.allocation = memoryManager->imageMemoryAllocate(nullTex.image);
 
 	VkClearColorValue clrColor{};
-	ClearColorImageRaw(nullTex.image, 0, 0, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+	for (uint32 layer = 0; layer < arrayLayers; layer++)
+		ClearColorImageRaw(nullTex.image, 0, layer, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 	// texture view
 	VkImageViewCreateInfo viewInfo{};
 	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	viewInfo.image = nullTex.image;
-	if (imageType == VK_IMAGE_TYPE_1D)
-		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_1D;
-	else if (imageType == VK_IMAGE_TYPE_2D)
-		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	else
-	{
-		cemu_assert(false);
-	}
+	viewInfo.viewType = viewType;
 	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	viewInfo.subresourceRange.baseMipLevel = 0;
 	viewInfo.subresourceRange.levelCount = 1;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
-	viewInfo.subresourceRange.layerCount = 1;
+	viewInfo.subresourceRange.layerCount = arrayLayers;
 	if (vkCreateImageView(m_logicalDevice, &viewInfo, nullptr, &nullTex.view) != VK_SUCCESS)
 		UnrecoverableError("Failed to create nullTex image view");
 	// sampler
@@ -2894,10 +2901,30 @@ void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageTy
 	vkCreateSampler(m_logicalDevice, &samplerInfo, nullptr, &nullTex.sampler);
 }
 
+const VulkanRenderer::NullTexture& VulkanRenderer::GetNullTextureForDim(Latte::E_DIM dim) const
+{
+	switch (dim)
+	{
+	case Latte::E_DIM::DIM_1D:
+		return nullTexture1D;
+	case Latte::E_DIM::DIM_2D_ARRAY:
+		return nullTexture2DArray;
+	case Latte::E_DIM::DIM_CUBEMAP:
+		return nullTextureCubeArray;
+	case Latte::E_DIM::DIM_3D:
+		return nullTexture3D;
+	default:
+		return nullTexture2D;
+	}
+}
+
 void VulkanRenderer::CreateNullObjects()
 {
-	CreateNullTexture(nullTexture1D, VK_IMAGE_TYPE_1D);
-	CreateNullTexture(nullTexture2D, VK_IMAGE_TYPE_2D);
+	CreateNullTexture(nullTexture1D, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
+	CreateNullTexture(nullTexture2D, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D);
+	CreateNullTexture(nullTexture2DArray, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+	CreateNullTexture(nullTextureCubeArray, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY);
+	CreateNullTexture(nullTexture3D, VK_IMAGE_TYPE_3D, VK_IMAGE_VIEW_TYPE_3D);
 }
 
 void VulkanRenderer::DeleteNullTexture(NullTexture& nullTex)
@@ -2923,6 +2950,9 @@ void VulkanRenderer::DeleteNullObjects()
 {
 	DeleteNullTexture(nullTexture1D);
 	DeleteNullTexture(nullTexture2D);
+	DeleteNullTexture(nullTexture2DArray);
+	DeleteNullTexture(nullTextureCubeArray);
+	DeleteNullTexture(nullTexture3D);
 }
 
 void VulkanRenderer::ImguiInit()

@@ -2,6 +2,8 @@
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "Cafe/HW/Latte/Renderer/RendererShader.h"
 #include <boost/container/static_vector.hpp>
+#include <array>
+#include <mutex>
 
 namespace LatteDecompiler
 {
@@ -146,6 +148,11 @@ struct LatteDecompilerShader
 	uint64 auxHash{0};
 	// vertex shader
 	struct LatteFetchShader* compatibleFetchShader{};
+	// state-independent (stateless) shader metadata
+	bool isStateless{false};
+	uint8 statelessAttrCount{0};
+	uint8 statelessAttrSemantics[32]{};
+	uint32 statelessVsExportSemanticMask[8]{}; // 256-bit mask of semantics exported by VS
 	// error tracking
 	bool hasError{false}; // if set, the shader cannot be used
 	// compact resource lists for optimized access
@@ -205,6 +212,11 @@ struct LatteDecompilerShader
 		float ufCurrentValueFragCoordScale[2];
 		sint32 loc_verticesPerInstance;
 		sint32 loc_streamoutBufferBase[LATTE_NUM_STREAMOUT_BUFFER];
+		// stateless mode uniforms (Vulkan)
+		sint32 loc_zTransform;
+		sint32 loc_alphaTestFunc;
+		sint32 loc_streamoutEnable;
+		sint32 loc_attrDecodeFlags;
 		uint32 uniformRangeSize; // entire size of uniform variable block
 	}uniform{ 0 };
 	// fast access
@@ -234,6 +246,10 @@ struct LatteDecompilerOutputUniformOffsets
 	sint32 offset_texScale[LATTE_NUM_MAX_TEX_UNITS];
 	sint32 offset_verticesPerInstance{-1};
 	sint32 offset_streamoutBufferBase[LATTE_NUM_STREAMOUT_BUFFER]{ -1, -1, -1, -1 };
+	sint32 offset_zTransform{-1};
+	sint32 offset_alphaTestFunc{-1};
+	sint32 offset_streamoutEnable{-1};
+	sint32 offset_attrDecodeFlags{-1};
 	sint32 offset_endOfBlock; // stores size of uniform variable block
 
 	LatteDecompilerOutputUniformOffsets()
@@ -254,6 +270,35 @@ struct LatteDecompilerOutputUniformOffsets
 	}
 };
 
+struct LatteDecompilerSemanticLocationMap
+{
+	static constexpr uint32 MAX_LOCATIONS = 32;
+	std::array<sint8, 256> semanticToLocation{};
+	uint32 nextLocation{ 0 };
+	std::mutex mtx;
+
+	LatteDecompilerSemanticLocationMap() { Reset(); }
+
+	void Reset()
+	{
+		std::lock_guard<std::mutex> lock(mtx);
+		semanticToLocation.fill(-1);
+		nextLocation = 0;
+	}
+
+	sint8 GetOrAssign(uint8 semanticId)
+	{
+		std::lock_guard<std::mutex> lock(mtx);
+		if (semanticToLocation[semanticId] >= 0)
+			return semanticToLocation[semanticId];
+		if (nextLocation >= MAX_LOCATIONS)
+			return -1;
+		sint8 loc = (sint8)nextLocation++;
+		semanticToLocation[semanticId] = loc;
+		return loc;
+	}
+};
+
 struct LatteDecompilerOptions
 {
 	bool usesGeometryShader{ false };
@@ -261,11 +306,19 @@ struct LatteDecompilerOptions
 	bool strictMul{}; // if true, 0*anything=0 rule is emulated
 	// Vulkan-specific
 	bool useTFViaSSBO{ false };
+	// state-independent (stateless) shader generation mode
+	bool stateIndependentMode{ false };
+	bool statelessDynamicAlphaTest{ false }; // PS only: emit dynamic alpha test using uf_alphaTestRef + uf_alphaTestFunc
+	uint32 statelessPsMissingInputMask{ 0 }; // PS only: bit i set when VS does not export PS input i (use GX2 default value)
+	LatteDecompilerSemanticLocationMap* semanticLocationMap{ nullptr };
 	struct
 	{
 		bool hasRoundingModeRTEFloat32{ false };
 	}spirvInstrinsics;
 };
+
+struct LatteParsedFetchShaderAttribute;
+uint32 LatteDecompiler_PackStatelessAttrDecodeFlags(const LatteParsedFetchShaderAttribute* attrib);
 
 struct LatteDecompilerOutput_t
 {

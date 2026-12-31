@@ -15,6 +15,7 @@
 #include "Cafe/HW/MMU/MMU.h"
 #include "imgui/imgui_impl_vulkan.h"
 #include "Cafe/GameProfile/GameProfile.h"
+#include "config/ActiveSettings.h"
 #include "util/helpers/helpers.h"
 
 extern bool hasValidFramebufferAttached;
@@ -59,10 +60,15 @@ uint64 VulkanRenderer::draw_calculateGraphicsPipelineHash(const LatteFetchShader
 	// An alternative would be to use VK_EXT_vertex_input_dynamic_state but it comes with minor overhead
 	// Regardless, the extension is not well supported as of writing this (July 2021, only 10% of GPUs support it on Windows. Nvidia only)
 
-	cemu_assert_debug(vertexShader->compatibleFetchShader->key == fetchShader->key); // fetch shaders must be layout compatible, but may have different offsets
+	cemu_assert_debug(!vertexShader->compatibleFetchShader || vertexShader->compatibleFetchShader->key == fetchShader->key); // fetch shaders must be layout compatible, but may have different offsets
 
 	uint64 stateHash;
 	stateHash = draw_calculateMinimalGraphicsPipelineHash(fetchShader, lcr);
+	if (vertexShader && vertexShader->isStateless && fetchShader)
+	{
+		stateHash = std::rotl<uint64>(stateHash, 11) ^ fetchShader->key;
+		stateHash = std::rotl<uint64>(stateHash, 7) ^ vertexShader->auxHash;
+	}
 	stateHash = (stateHash >> 8) + (stateHash * 0x370531ull) % 0x7F980D3BF9B4639Dull;
 
 	uint32* ctxRegister = lcr.GetRawView();
@@ -258,7 +264,8 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 
 	bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
 	pipelineCompiler->InitFromCurrentGPUState(pipelineInfo, LatteGPUState.contextNew, vkFBO->GetRenderPassObj(), requiresRobustBufferAccess);
-	pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
+	if (!vertexShader->isStateless && (!pixelShader || !pixelShader->isStateless))
+		pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
 
 	// use heuristics based on parameter patterns to determine if the current drawcall is essential (non-skipable)
 	bool allowAsyncCompile = false;
@@ -409,7 +416,15 @@ void VulkanRenderer::uniformData_updateUniformVars(uint32 shaderStageIndex, Latt
 	}
 	if (shader->uniform.loc_alphaTestRef >= 0)
 	{
-		*GET_UNIFORM_DATA_PTR(shader->uniform.loc_alphaTestRef) = LatteGPUState.contextNew.SX_ALPHA_REF.get_ALPHA_TEST_REF();
+		float alphaRef = LatteGPUState.contextNew.SX_ALPHA_REF.get_ALPHA_TEST_REF();
+		if (shader->isStateless && shader->uniform.loc_alphaTestFunc >= 0)
+		{
+			auto alphaTestFunc = LatteGPUState.contextNew.SX_ALPHA_TEST_CONTROL.get_ALPHA_FUNC();
+			if (alphaTestFunc == Latte::E_COMPAREFUNC::GEQUAL && ActiveSettings::AlphaTestBias())
+				alphaRef -= 0.0000001f;
+			*(uint32*)GET_UNIFORM_DATA_PTR(shader->uniform.loc_alphaTestFunc) = (uint32)alphaTestFunc;
+		}
+		*GET_UNIFORM_DATA_PTR(shader->uniform.loc_alphaTestRef) = alphaRef;
 	}
 	if (shader->uniform.loc_pointSize >= 0)
 	{
@@ -445,12 +460,89 @@ void VulkanRenderer::uniformData_updateUniformVars(uint32 shaderStageIndex, Latt
 	}
 	if (shader->uniform.loc_windowSpaceToClipSpaceTransform >= 0)
 	{
-		sint32 viewportWidth;
-		sint32 viewportHeight;
-		LatteRenderTarget_GetCurrentVirtualViewportSize(&viewportWidth, &viewportHeight); // always call after _updateViewport()
 		float* v = GET_UNIFORM_DATA_PTR(shader->uniform.loc_windowSpaceToClipSpaceTransform);
-		v[0] = 2.0f / (float)viewportWidth;
-		v[1] = 2.0f / (float)viewportHeight;
+		if (shader->isStateless)
+		{
+			bool hasAnyViewportScaleDisabled =
+				!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
+				!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
+				!LatteGPUState.contextNew.PA_CL_VTE_CNTL.get_VPORT_Z_SCALE_ENA();
+			if (hasAnyViewportScaleDisabled)
+			{
+				sint32 viewportWidth;
+				sint32 viewportHeight;
+				LatteRenderTarget_GetCurrentVirtualViewportSize(&viewportWidth, &viewportHeight);
+				v[0] = 2.0f / (float)viewportWidth;
+				v[1] = 2.0f / (float)viewportHeight;
+				v[2] = -1.0f;
+				v[3] = -1.0f;
+			}
+			else
+			{
+				v[0] = 1.0f;
+				v[1] = 1.0f;
+				v[2] = 0.0f;
+				v[3] = 0.0f;
+			}
+		}
+		else
+		{
+			sint32 viewportWidth;
+			sint32 viewportHeight;
+			LatteRenderTarget_GetCurrentVirtualViewportSize(&viewportWidth, &viewportHeight); // always call after _updateViewport()
+			v[0] = 2.0f / (float)viewportWidth;
+			v[1] = 2.0f / (float)viewportHeight;
+		}
+	}
+	if (shader->uniform.loc_zTransform >= 0)
+	{
+		float* v = GET_UNIFORM_DATA_PTR(shader->uniform.loc_zTransform);
+		bool halfZ = LatteGPUState.contextNew.PA_CL_CLIP_CNTL.get_DX_CLIP_SPACE_DEF();
+		v[0] = halfZ ? 1.0f : 0.5f;
+		v[1] = halfZ ? 0.0f : 1.0f;
+	}
+	if (shader->uniform.loc_attrDecodeFlags >= 0 && shader->statelessAttrCount > 0)
+	{
+		uint32* dstFlags = (uint32*)GET_UNIFORM_DATA_PTR(shader->uniform.loc_attrDecodeFlags);
+		LatteFetchShader* activeFS = LatteSHRC_GetActiveFetchShader();
+		for (uint32 k = 0; k < shader->statelessAttrCount; k++)
+		{
+			uint8 semId = shader->statelessAttrSemantics[k];
+			const LatteParsedFetchShaderAttribute* foundAttrib = nullptr;
+			if (activeFS)
+			{
+				for (auto& group : activeFS->bufferGroups)
+				{
+					for (sint32 j = 0; j < group.attribCount; j++)
+					{
+						if (group.attrib[j].semanticId == semId)
+						{
+							foundAttrib = &group.attrib[j];
+							break;
+						}
+					}
+					if (foundAttrib)
+						break;
+				}
+				if (!foundAttrib)
+				{
+					for (auto& group : activeFS->bufferGroupsInvalid)
+					{
+						for (sint32 j = 0; j < group.attribCount; j++)
+						{
+							if (group.attrib[j].semanticId == semId)
+							{
+								foundAttrib = &group.attrib[j];
+								break;
+							}
+						}
+						if (foundAttrib)
+							break;
+					}
+				}
+			}
+			dstFlags[k] = LatteDecompiler_PackStatelessAttrDecodeFlags(foundAttrib);
+		}
 	}
 	if (shader->uniform.loc_fragCoordScale >= 0)
 	{
@@ -465,6 +557,10 @@ void VulkanRenderer::uniformData_updateUniformVars(uint32 shaderStageIndex, Latt
 			{
 				*(uint32*)GET_UNIFORM_DATA_PTR(shader->uniform.loc_streamoutBufferBase[b]) = m_streamoutState.buffer[b].ringBufferOffset;
 			}
+		}
+		if (shader->uniform.loc_streamoutEnable >= 0)
+		{
+			*(uint32*)GET_UNIFORM_DATA_PTR(shader->uniform.loc_streamoutEnable) = (LatteGPUState.contextRegister[mmVGT_STRMOUT_EN] != 0) ? 1u : 0u;
 		}
 	}
 	dynamicOffsetInfo.uniformVarBufferOffset[shaderStageIndex] = uniformData_uploadUniformDataBufferGetOffset({(uint8*)uniformBuf, shader->uniform.uniformRangeSize});
@@ -687,43 +783,32 @@ VkDescriptorSetInfo* VulkanRenderer::draw_getOrCreateDescriptorSet(PipelineInfo*
 		auto textureView = m_state.boundTexture[hostTextureUnit];
 		if (!textureView)
 		{
-			if (textureDim == Latte::E_DIM::DIM_1D)
-			{
-				info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				info.imageView = nullTexture1D.view;
-				info.sampler = nullTexture1D.sampler;
-				textureArray.emplace_back(info);
-			}
-			else
-			{
-				info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-				info.imageView = nullTexture2D.view;
-				info.sampler = nullTexture2D.sampler;
-				textureArray.emplace_back(info);
-			}
+			const auto& nullTex = GetNullTextureForDim(textureDim);
+			info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			info.imageView = nullTex.view;
+			info.sampler = nullTex.sampler;
+			textureArray.emplace_back(info);
 			continue;
 		}
 		// safeguard to avoid using mismatching texture dimensions
-		// if we properly support aux hash for vs/gs this should never trigger
-		if (textureDim == Latte::E_DIM::DIM_1D && (textureView->dim != Latte::E_DIM::DIM_1D))
+		bool dimMismatch = false;
+		if (textureDim == Latte::E_DIM::DIM_1D)
+			dimMismatch = (textureView->dim != Latte::E_DIM::DIM_1D);
+		else if (textureDim == Latte::E_DIM::DIM_2D || textureDim == Latte::E_DIM::DIM_2D_MSAA)
+			dimMismatch = (textureView->dim != Latte::E_DIM::DIM_2D && textureView->dim != Latte::E_DIM::DIM_2D_MSAA);
+		else if (textureDim == Latte::E_DIM::DIM_2D_ARRAY)
+			dimMismatch = (textureView->dim != Latte::E_DIM::DIM_2D_ARRAY);
+		else if (textureDim == Latte::E_DIM::DIM_CUBEMAP)
+			dimMismatch = (textureView->dim != Latte::E_DIM::DIM_CUBEMAP);
+		else if (textureDim == Latte::E_DIM::DIM_3D)
+			dimMismatch = (textureView->dim != Latte::E_DIM::DIM_3D);
+		if (dimMismatch)
 		{
-			// should be 1D
+			const auto& nullTex = GetNullTextureForDim(textureDim);
 			info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-			info.imageView = nullTexture1D.view;
-			info.sampler = nullTexture1D.sampler;
+			info.imageView = nullTex.view;
+			info.sampler = nullTex.sampler;
 			textureArray.emplace_back(info);
-			// cemuLog_log(LogType::Force, "Vulkan-Info: Shader 0x{:016x} uses 1D texture but bound texture has mismatching type (dim: 0x{:02x})", shader->baseHash, textureView->gx2Dim);
-			continue;
-		}
-		else if (textureDim == Latte::E_DIM::DIM_2D && (textureView->dim != Latte::E_DIM::DIM_2D && textureView->dim != Latte::E_DIM::DIM_2D_MSAA))
-		{
-			// should be 2D
-			// is GPU7 fine with 2D access to a 2D_ARRAY texture?
-			info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-			info.imageView = nullTexture2D.view;
-			info.sampler = nullTexture2D.sampler;
-			textureArray.emplace_back(info);
-			// cemuLog_log(LogType::Force, "Vulkan-Info: Shader 0x{:016x} uses 2D texture but bound texture has mismatching type (dim: 0x{:02x})", shader->baseHash, textureView->gx2Dim);
 			continue;
 		}
 
@@ -1792,7 +1877,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	m_state.descriptorSetsChanged = false;
 	PipelineInfo* pipeline_info = m_state.activePipelineInfo;
 	// recalculate the part of the pipeline hash that can change during fast draws
-	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(vertexShader->compatibleFetchShader, LatteGPUState.contextNew)) [[unlikely]]
+	LatteFetchShader* activeFetchShader = LatteSHRC_GetActiveFetchShader();
+	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(activeFetchShader, LatteGPUState.contextNew)) [[unlikely]]
 	{
 		// pipeline changed
 		pipeline_info = draw_getOrCreateGraphicsPipeline(count);

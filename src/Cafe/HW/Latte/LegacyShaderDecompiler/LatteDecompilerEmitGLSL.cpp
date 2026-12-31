@@ -19,6 +19,7 @@
 #define _CRLF	"\r\n"
 
 void LatteDecompiler_emitAttributeDecodeGLSL(LatteDecompilerShader* shaderContext, StringBuf* src, LatteParsedFetchShaderAttribute* attrib);
+void LatteDecompiler_emitStatelessAttrDecodeHelperGLSL(StringBuf* src);
 
 /*
  * Variable names:
@@ -3153,24 +3154,35 @@ void _emitExportCode(LatteDecompilerShaderContext* shaderContext, LatteDecompile
 		{
 			// export position
 			// GX2 special state 0 disables rasterizer viewport offset and scaling (probably, exact mechanism is not known). Handle this here
-			bool hasAnyViewportScaleDisabled =
-				!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
-				!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
-				!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Z_SCALE_ENA();
-
-			if (hasAnyViewportScaleDisabled)
+			if (shaderContext->options->stateIndependentMode)
 			{
 				src->add("vec4 finalPos = ");
 				_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, 0);
 				src->add(";" _CRLF);
-				src->add("finalPos.xy = finalPos.xy * uf_windowSpaceToClipSpaceTransform - vec2(1.0,1.0);");
-				src->add("SET_POSITION(finalPos);");
+				src->add("finalPos.xy = finalPos.xy * uf_windowSpaceToClipSpaceTransform.xy + uf_windowSpaceToClipSpaceTransform.zw;" _CRLF);
+				src->add("SET_POSITION(finalPos);" _CRLF);
 			}
 			else
 			{
-				src->add("SET_POSITION(");
-				_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, 0);
-				src->add(");" _CRLF);
+				bool hasAnyViewportScaleDisabled =
+					!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
+					!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
+					!shaderContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Z_SCALE_ENA();
+
+				if (hasAnyViewportScaleDisabled)
+				{
+					src->add("vec4 finalPos = ");
+					_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, 0);
+					src->add(";" _CRLF);
+					src->add("finalPos.xy = finalPos.xy * uf_windowSpaceToClipSpaceTransform - vec2(1.0,1.0);");
+					src->add("SET_POSITION(finalPos);");
+				}
+				else
+				{
+					src->add("SET_POSITION(");
+					_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, 0);
+					src->add(");" _CRLF);
+				}
 			}
 		}
 		else if (cfInstruction->exportType == 1 && cfInstruction->exportArrayBase == GPU7_DECOMPILER_CF_EXPORT_POINT_SIZE )
@@ -3196,7 +3208,9 @@ void _emitExportCode(LatteDecompilerShaderContext* shaderContext, LatteDecompile
 					cemu_assert_unimplemented();
 					break;
 				}
-				uint32 vsSemanticId = _getVertexShaderOutParamSemanticId(shaderContext->contextRegisters, paramIndex);
+				uint32 vsSemanticId = shaderContext->options->stateIndependentMode
+					? ((shaderContext->contextRegisters[mmSPI_VS_OUT_ID_0 + (paramIndex / 4)] >> (8 * (paramIndex % 4))) & 0xFF)
+					: _getVertexShaderOutParamSemanticId(shaderContext->contextRegisters, paramIndex);
 				if (vsSemanticId != 0xFF)
 				{
 					// preserve earlier exports for masked components
@@ -3238,48 +3252,65 @@ void _emitExportCode(LatteDecompilerShaderContext* shaderContext, LatteDecompile
 			{
 				sint32 pixelColorOutputIndex = LatteDecompiler_getColorOutputIndexFromExportIndex(shaderContext, cfInstruction->exportArrayBase+i);
 				// if color output is for target 0, then also handle alpha test
-				bool alphaTestEnable = shaderContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE();
-				auto alphaTestFunc = shaderContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_FUNC();
-				if( pixelColorOutputIndex == 0 && alphaTestEnable && alphaTestFunc == Latte::E_COMPAREFUNC::NEVER )
+				if (shaderContext->options->stateIndependentMode)
 				{
-					// never pass alpha test
-					src->add("discard;" _CRLF);
+					if (pixelColorOutputIndex == 0 && shaderContext->options->statelessDynamicAlphaTest)
+					{
+						src->add("{" _CRLF);
+						src->add("float _aVal = (");
+						_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, i);
+						src->add(").a;" _CRLF);
+						src->add("uint _aBit = (_aVal < uf_alphaTestRef) ? 1u : ((_aVal == uf_alphaTestRef) ? 2u : ((_aVal > uf_alphaTestRef) ? 4u : 8u));" _CRLF);
+						src->add("uint _aMask = uf_alphaTestFunc | (((uf_alphaTestFunc == 5u) || (uf_alphaTestFunc == 7u)) ? 8u : 0u);" _CRLF);
+						src->add("if ((_aBit & _aMask) == 0u) discard;" _CRLF);
+						src->add("}" _CRLF);
+					}
 				}
-				else if( pixelColorOutputIndex == 0 && alphaTestEnable && alphaTestFunc != Latte::E_COMPAREFUNC::ALWAYS)
+				else
 				{
-					src->add("if( ((");
-					_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, i);
-					src->add(").a ");
+					bool alphaTestEnable = shaderContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE();
+					auto alphaTestFunc = shaderContext->contextRegistersNew->SX_ALPHA_TEST_CONTROL.get_ALPHA_FUNC();
+					if( pixelColorOutputIndex == 0 && alphaTestEnable && alphaTestFunc == Latte::E_COMPAREFUNC::NEVER )
+					{
+						// never pass alpha test
+						src->add("discard;" _CRLF);
+					}
+					else if( pixelColorOutputIndex == 0 && alphaTestEnable && alphaTestFunc != Latte::E_COMPAREFUNC::ALWAYS)
+					{
+						src->add("if( ((");
+						_emitExportGPRReadCode(shaderContext, cfInstruction, LATTE_DECOMPILER_DTYPE_FLOAT, i);
+						src->add(").a ");
 
-					switch( alphaTestFunc )
-					{
-					case Latte::E_COMPAREFUNC::LESS:
-						src->add("<");
-						break;
-					case Latte::E_COMPAREFUNC::EQUAL:
-						src->add("==");
-						break;
-					case Latte::E_COMPAREFUNC::LEQUAL:
-						src->add("<=");
-						break;
-					case Latte::E_COMPAREFUNC::GREATER:
-						src->add(">");
-						break;
-					case Latte::E_COMPAREFUNC::NOTEQUAL:
-						src->add("!=");
-						break;
-					case Latte::E_COMPAREFUNC::GEQUAL:
-						src->add(">=");
-						break;
+						switch( alphaTestFunc )
+						{
+						case Latte::E_COMPAREFUNC::LESS:
+							src->add("<");
+							break;
+						case Latte::E_COMPAREFUNC::EQUAL:
+							src->add("==");
+							break;
+						case Latte::E_COMPAREFUNC::LEQUAL:
+							src->add("<=");
+							break;
+						case Latte::E_COMPAREFUNC::GREATER:
+							src->add(">");
+							break;
+						case Latte::E_COMPAREFUNC::NOTEQUAL:
+							src->add("!=");
+							break;
+						case Latte::E_COMPAREFUNC::GEQUAL:
+							src->add(">=");
+							break;
+						}
+						src->add(" uf_alphaTestRef");
+						if (alphaTestFunc == Latte::E_COMPAREFUNC::GEQUAL && ActiveSettings::AlphaTestBias())
+						{
+							// Tekken Tag 2 matches interpolated varying values against >= 1.0, which on nvidia hardware (AMD untested) seems to be very slightly noisy (all 1.0 as input sometimes arrives 1.0, sometimes arrives as 0.999...)
+							// seen for example in Tulip Festival stage
+							src->add("-0.0000001");
+						}
+						src->add(") == false) discard;" _CRLF);
 					}
-					src->add(" uf_alphaTestRef");
-					if (alphaTestFunc == Latte::E_COMPAREFUNC::GEQUAL && ActiveSettings::AlphaTestBias())
-					{
-						// Tekken Tag 2 matches interpolated varying values against >= 1.0, which on nvidia hardware (AMD untested) seems to be very slightly noisy (all 1.0 as input sometimes arrives 1.0, sometimes arrives as 0.999...)
-						// seen for example in Tulip Festival stage
-						src->add("-0.0000001");
-					}
-					src->add(") == false) discard;" _CRLF);
 				}
 				// pixel color output
 				src->addFmt("passPixelColor{} = ", pixelColorOutputIndex);
@@ -3483,6 +3514,8 @@ void _emitStreamWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 
 	if (shaderContext->shaderType == LatteConst::ShaderType::Vertex)
 	{
+		if (shaderContext->options->stateIndependentMode)
+			src->add("if (uf_streamoutEnable != 0u) {" _CRLF);
 		uint32 arraySize = cfInstruction->memWriteArraySize + 1;
 
 		for (sint32 i = 0; i < (sint32)arraySize; i++)
@@ -3510,6 +3543,8 @@ void _emitStreamWriteCode(LatteDecompilerShaderContext* shaderContext, LatteDeco
 
 			src->add(";" _CRLF);
 		}
+		if (shaderContext->options->stateIndependentMode)
+			src->add("}" _CRLF);
 	}
 	else
 		cemu_assert_debug(false);
@@ -3730,6 +3765,11 @@ void LatteDecompiler_emitClauseCode(LatteDecompilerShaderContext* shaderContext,
 
 void LatteDecompiler_emitGLSLHelperFunctions(LatteDecompilerShaderContext* shaderContext, StringBuf* fCStr_shaderSource)
 {
+	if (shaderContext->options->stateIndependentMode && shaderContext->shaderType == LatteConst::ShaderType::Vertex && shaderContext->shader->statelessAttrCount > 0)
+	{
+		LatteDecompiler_emitStatelessAttrDecodeHelperGLSL(fCStr_shaderSource);
+	}
+
 	if( shaderContext->analyzer.hasRedcCUBE )
 	{
 		fCStr_shaderSource->add(
@@ -4019,23 +4059,41 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 				cemu_assert_unimplemented();
 		}
 
-		LatteFetchShader* parsedFetchShader = shaderContext->fetchShader;
-		for(auto& bufferGroup : parsedFetchShader->bufferGroups)
+		if (shaderContext->options->stateIndependentMode)
 		{
-			for(sint32 i=0; i<bufferGroup.attribCount; i++)
-				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+			static const char s_chanChar[4] = { 'x', 'y', 'z', 'w' };
+			for (uint32 k = 0; k < shader->statelessAttrCount; k++)
+			{
+				uint32 semId = shader->statelessAttrSemantics[k];
+				uint32 regIdx = shaderContext->analyzer.statelessAttrRegIndex[k];
+				if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT)
+					src->addFmt("{} = ivec4(decodeAttrStateless(attrDataSem{}, uf_attrDecodeFlags[{}].{}));" _CRLF,
+						_getRegisterVarName(shaderContext, regIdx), semId, k >> 2, s_chanChar[k & 3]);
+				else
+					src->addFmt("{} = uintBitsToFloat(decodeAttrStateless(attrDataSem{}, uf_attrDecodeFlags[{}].{}));" _CRLF,
+						_getRegisterVarName(shaderContext, regIdx), semId, k >> 2, s_chanChar[k & 3]);
+			}
 		}
-		for (auto& bufferGroup : parsedFetchShader->bufferGroupsInvalid)
+		else
 		{
-			// these attributes point to non-existent buffers
-			// todo - figure out how the hardware actually handles this, currently we assume the input values are zero
-			for (sint32 i = 0; i < bufferGroup.attribCount; i++)
-				LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+			LatteFetchShader* parsedFetchShader = shaderContext->fetchShader;
+			for(auto& bufferGroup : parsedFetchShader->bufferGroups)
+			{
+				for(sint32 i=0; i<bufferGroup.attribCount; i++)
+					LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+			}
+			for (auto& bufferGroup : parsedFetchShader->bufferGroupsInvalid)
+			{
+				// these attributes point to non-existent buffers
+				// todo - figure out how the hardware actually handles this, currently we assume the input values are zero
+				for (sint32 i = 0; i < bufferGroup.attribCount; i++)
+					LatteDecompiler_emitAttributeImport(shaderContext, bufferGroup.attrib[i]);
+			}
 		}
 	}
 	else if (shader->shaderType == LatteConst::ShaderType::Pixel)
 	{
-		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
+		LatteShaderPSInputTable* psInputTable = shaderContext->analyzer.useLocalPsInputTable ? &shaderContext->analyzer.localPsInputTable : LatteSHRC_GetPSInputTable();
 
 		uint32 psControl0 = shaderContext->contextRegisters[mmSPI_PS_IN_CONTROL_0];
 		uint32 psControl1 = shaderContext->contextRegisters[mmSPI_PS_IN_CONTROL_1];
@@ -4078,7 +4136,23 @@ void LatteDecompiler_emitGLSLShader(LatteDecompilerShaderContext* shaderContext,
 				continue;
 			}
 
-			if (shaderContext->options->usesGeometryShader)
+			if (shaderContext->options->stateIndependentMode && (shaderContext->options->statelessPsMissingInputMask & (1u << i)) != 0)
+			{
+				static const char* s_defaultValStr[4] = {
+					"vec4(0.0,0.0,0.0,0.0)",
+					"vec4(0.0,0.0,0.0,1.0)",
+					"vec4(1.0,1.0,1.0,0.0)",
+					"vec4(1.0,1.0,1.0,1.0)"
+				};
+				const char* defVal = s_defaultValStr[psInputTable->import[i].defaultValue & 3];
+				if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT)
+					src->addFmt("{} = floatBitsToInt({});" _CRLF, _getRegisterVarName(shaderContext, gprIndex), defVal);
+				else if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_FLOAT)
+					src->addFmt("{} = {};" _CRLF, _getRegisterVarName(shaderContext, gprIndex), defVal);
+				else
+					cemu_assert_unimplemented();
+			}
+			else if (shaderContext->options->usesGeometryShader)
 			{
 				// import from geometry shader
 				if (shaderContext->typeTracker.defaultDataType == LATTE_DECOMPILER_DTYPE_SIGNED_INT)

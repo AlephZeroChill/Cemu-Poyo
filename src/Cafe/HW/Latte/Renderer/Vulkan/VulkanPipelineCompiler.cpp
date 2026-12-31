@@ -368,6 +368,7 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 {
 	vertexInputAttributeDescription.reserve(16);
 	vertexInputBindingDescription.reserve(fetchShader->bufferGroups.size());
+	uint32 boundLocationsMask = 0;
 
 	for (auto& bufferGroup : fetchShader->bufferGroups)
 	{
@@ -388,6 +389,8 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			entry.binding = attr.attributeBufferIndex;
 			entry.format = GetVertexFormat(attr.format);
 			vertexInputAttributeDescription.emplace_back(entry);
+			if (semanticId < 32)
+				boundLocationsMask |= (1u << semanticId);
 
 			if (fetchType.has_value())
 				cemu_assert_debug(fetchType == attr.fetchType);
@@ -434,6 +437,24 @@ void PipelineCompiler::InitVertexInputState(const LatteContextRegister& latteReg
 			}
 			else
 				m_vertexInputBindingDivisors.push_back({bufferIndex, instanceDivisor});
+		}
+	}
+
+	if (vertexShader && vertexShader->isStateless && !vertexInputBindingDescription.empty())
+	{
+		for (uint32 k = 0; k < vertexShader->statelessAttrCount; k++)
+		{
+			sint32 loc = vertexShader->resourceMapping.attributeMapping[vertexShader->statelessAttrSemantics[k]];
+			if (loc >= 0 && loc < 32 && (boundLocationsMask & (1u << loc)) == 0)
+			{
+				VkVertexInputAttributeDescription dummy{};
+				dummy.location = (uint32)loc;
+				dummy.binding = vertexInputBindingDescription[0].binding;
+				dummy.format = VK_FORMAT_R8_UINT;
+				dummy.offset = 0;
+				vertexInputAttributeDescription.emplace_back(dummy);
+				boundLocationsMask |= (1u << loc);
+			}
 		}
 	}
 

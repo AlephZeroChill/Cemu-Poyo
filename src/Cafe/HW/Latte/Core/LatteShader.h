@@ -5,6 +5,9 @@
 void LatteSHRC_Init();
 void LatteSHRC_UnloadAll();
 
+bool LatteShader_IsStatelessModeEnabled();
+LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap();
+
 void LatteSHRC_ResetCachedShaderHash();
 LatteFetchShader* LatteSHRC_GetOrCreateFetchShader();
 
@@ -30,6 +33,7 @@ struct LatteShaderPSInputTable
 		uint32 semanticId;
 		bool isFlat;
 		bool isNoPerspective;
+		uint8 defaultValue; // 0=(0,0,0,0), 1=(0,0,0,1), 2=(1,1,1,0), 3=(1,1,1,1)
 	};
 	psImport_t import[GPU7_PS_MAX_INPUTS]{}; // GPR is index
 	sint32 count;

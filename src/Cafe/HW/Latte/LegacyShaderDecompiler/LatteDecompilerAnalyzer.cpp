@@ -335,6 +335,43 @@ void LatteDecompiler_analyzeTEXClause(LatteDecompilerShaderContext* shaderContex
 			{
 				shaderContext->analyzer.texUnitUsesTexelCoordinates.set(texInstruction.textureFetch.textureIndex);
 			}
+			if (shaderContext->options->stateIndependentMode)
+			{
+				const sint32 unit = texInstruction.textureFetch.textureIndex;
+				Latte::E_DIM inferred = Latte::E_DIM::DIM_2D;
+				bool needsCubeOr3D = false;
+				if (useTexelCoords)
+				{
+					inferred = (texInstruction.textureFetch.srcSel[1] >= 4) ? Latte::E_DIM::DIM_1D : Latte::E_DIM::DIM_2D;
+				}
+				else if (texInstruction.opcode == GPU7_TEX_INST_SAMPLE_C_L)
+				{
+					inferred = texInstruction.textureFetch.unnormalized[2] ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D;
+				}
+				else if (texInstruction.textureFetch.srcSel[2] >= 4)
+				{
+					inferred = Latte::E_DIM::DIM_2D;
+				}
+				else if (texInstruction.textureFetch.unnormalized[2])
+				{
+					inferred = Latte::E_DIM::DIM_2D_ARRAY;
+				}
+				else
+				{
+					needsCubeOr3D = true;
+				}
+				if (needsCubeOr3D)
+				{
+					shaderContext->analyzer.inferredTexNeedsCubeOr3D[unit] = true;
+					shaderContext->analyzer.hasInferredTexDim[unit] = true;
+				}
+				else if (!shaderContext->analyzer.hasInferredTexDim[unit] ||
+					(!shaderContext->analyzer.inferredTexNeedsCubeOr3D[unit] && shaderContext->analyzer.inferredTexDim[unit] == Latte::E_DIM::DIM_2D && inferred != Latte::E_DIM::DIM_2D))
+				{
+					shaderContext->analyzer.inferredTexDim[unit] = inferred;
+					shaderContext->analyzer.hasInferredTexDim[unit] = true;
+				}
+			}
 		}
 		else if( texInstruction.opcode == GPU7_TEX_INST_GET_COMP_TEX_LOD || texInstruction.opcode == GPU7_TEX_INST_GET_TEXTURE_RESINFO )
 		{
@@ -556,6 +593,20 @@ namespace LatteDecompiler
 		else if (decompilerContext->shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CFILE)
 			decompilerContext->hasUniformVarBlock = true;
 
+		if (decompilerContext->options->stateIndependentMode)
+		{
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Vertex)
+				decompilerContext->hasUniformVarBlock = true; // uf_windowSpaceToClipSpaceTransform, uf_zTransform, uf_pointSize, uf_attrDecodeFlags
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel && decompilerContext->options->statelessDynamicAlphaTest)
+				decompilerContext->hasUniformVarBlock = true; // uf_alphaTestRef, uf_alphaTestFunc
+			if (decompilerContext->shaderType == LatteConst::ShaderType::Pixel && decompilerContext->analyzer.hasFragCoordAccess)
+				decompilerContext->hasUniformVarBlock = true; // uf_fragCoordScale
+			if (decompilerContext->analyzer.useSSBOForStreamout &&
+				(decompilerContext->shaderType == LatteConst::ShaderType::Vertex && !decompilerContext->options->usesGeometryShader))
+				decompilerContext->hasUniformVarBlock = true;
+			return;
+		}
+
 		bool hasAnyViewportScaleDisabled =
 			!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_X_SCALE_ENA() ||
 			!decompilerContext->contextRegistersNew->PA_CL_VTE_CNTL.get_VPORT_Y_SCALE_ENA() ||
@@ -709,18 +760,28 @@ namespace LatteDecompiler
 void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteDecompilerShader* shader)
 {
 	// analyze render state
-	shaderContext->analyzer.isPointsPrimitive = shaderContext->contextRegistersNew->VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE() == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS;
-	shaderContext->analyzer.hasStreamoutEnable = shaderContext->contextRegisters[mmVGT_STRMOUT_EN] != 0; // set if the shader is used for transform feedback operations
-	if (shaderContext->shaderType == LatteConst::ShaderType::Vertex && !shaderContext->options->usesGeometryShader)
-		shaderContext->analyzer.outputPointSize = shaderContext->analyzer.isPointsPrimitive;
-	else if (shaderContext->shaderType == LatteConst::ShaderType::Geometry)
+	if (shaderContext->options->stateIndependentMode)
 	{
-		uint32 gsOutPrimType = shaderContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
-		if (gsOutPrimType == 0) // points
+		shaderContext->analyzer.isPointsPrimitive = false;
+		shaderContext->analyzer.hasStreamoutEnable = false; // enabled after CF scan if shader has streamout writes
+		if (shaderContext->shaderType == LatteConst::ShaderType::Vertex && !shaderContext->options->usesGeometryShader)
 			shaderContext->analyzer.outputPointSize = true;
 	}
+	else
+	{
+		shaderContext->analyzer.isPointsPrimitive = shaderContext->contextRegistersNew->VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE() == Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS;
+		shaderContext->analyzer.hasStreamoutEnable = shaderContext->contextRegisters[mmVGT_STRMOUT_EN] != 0; // set if the shader is used for transform feedback operations
+		if (shaderContext->shaderType == LatteConst::ShaderType::Vertex && !shaderContext->options->usesGeometryShader)
+			shaderContext->analyzer.outputPointSize = shaderContext->analyzer.isPointsPrimitive;
+		else if (shaderContext->shaderType == LatteConst::ShaderType::Geometry)
+		{
+			uint32 gsOutPrimType = shaderContext->contextRegisters[mmVGT_GS_OUT_PRIM_TYPE];
+			if (gsOutPrimType == 0) // points
+				shaderContext->analyzer.outputPointSize = true;
+		}
+	}
 	// analyze input attributes for vertex/geometry shader
-	if (shader->shaderType == LatteConst::ShaderType::Vertex || shader->shaderType == LatteConst::ShaderType::Geometry)
+	if (!shaderContext->options->stateIndependentMode && (shader->shaderType == LatteConst::ShaderType::Vertex || shader->shaderType == LatteConst::ShaderType::Geometry))
 	{
 		if(shaderContext->fetchShader)
 		{
@@ -831,6 +892,32 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 	{
 		LatteDecompiler_analyzeSubroutine(shaderContext, subroutineAddr);
 	}
+	// stateless mode post-CF analysis: streamout enable and VS attribute discovery from SQ_VTX_SEMANTIC_0..31
+	if (shaderContext->options->stateIndependentMode && shader->shaderType == LatteConst::ShaderType::Vertex)
+	{
+		if (shaderContext->analyzer.hasStreamoutWrite)
+			shaderContext->analyzer.hasStreamoutEnable = true;
+
+		std::bitset<256> seenSemantics;
+		shader->statelessAttrCount = 0;
+		for (uint32 f = 0; f < 32; f++)
+		{
+			uint32 semId = shaderContext->contextRegisters[mmSQ_VTX_SEMANTIC_0 + f];
+			if (semId >= 0x80 || seenSemantics.test(semId))
+				continue;
+			seenSemantics.set(semId);
+			uint32 regIdx = f + 1; // R0 is vertexID/instanceID, R1..R32 are attributes
+			if (shaderContext->analyzer.usesRelativeGPRRead)
+				shaderContext->analyzer.gprUseMask[regIdx / 8] |= (1 << (regIdx % 8));
+			if ((shaderContext->analyzer.gprUseMask[regIdx / 8] & (1 << (regIdx % 8))) != 0)
+			{
+				shaderContext->analyzer.inputAttributSemanticMask[semId] = true;
+				uint8 idx = shader->statelessAttrCount++;
+				shader->statelessAttrSemantics[idx] = (uint8)semId;
+				shaderContext->analyzer.statelessAttrRegIndex[idx] = (uint8)regIdx;
+			}
+		}
+	}
 	// decide which uniform mode to use
 	bool hasAnyDynamicBufferAccess = false;
 	bool hasAnyBufferAccess = false;
@@ -885,6 +972,19 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 			shader->textureUnitDim[i] = (Latte::E_DIM)0xFF;
 			continue;
 		}
+		if (shaderContext->options->stateIndependentMode)
+		{
+			Latte::E_DIM dim = Latte::E_DIM::DIM_2D;
+			if (shaderContext->analyzer.inferredTexNeedsCubeOr3D[i])
+				dim = shaderContext->analyzer.hasRedcCUBE ? Latte::E_DIM::DIM_CUBEMAP : Latte::E_DIM::DIM_3D;
+			else if (shaderContext->analyzer.hasInferredTexDim[i])
+				dim = shaderContext->analyzer.inferredTexDim[i];
+			shader->textureUnitDim[i] = dim;
+			if (dim == Latte::E_DIM::DIM_CUBEMAP)
+				shaderContext->analyzer.hasCubeMapTexture = true;
+			shader->textureIsIntegerFormat[i] = false;
+			continue;
+		}
 		auto& texUnit = texRegs[i];
 		auto dim = texUnit.word0.get_DIM();
 		shader->textureUnitDim[i] = dim;
@@ -903,8 +1003,8 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 		}
 		shader->textureRenderTargetIndex[i] = 255;
 	}
-	// check if textures are used as render targets
-	if (shader->shaderType == LatteConst::ShaderType::Pixel)
+	// check if textures are used as render targets (not used in stateless Vulkan mode)
+	if (shader->shaderType == LatteConst::ShaderType::Pixel && !shaderContext->options->stateIndependentMode)
 	{
 		struct {
 		    sint32 index;
@@ -1024,7 +1124,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 	else if (shaderContext->analyzer.usesRelativeGPRRead && shader->shaderType == LatteConst::ShaderType::Pixel)
 	{
 		// mark pixel shader inputs as used if there is any relative GPR access
-		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
+		LatteShaderPSInputTable* psInputTable = shaderContext->analyzer.useLocalPsInputTable ? &shaderContext->analyzer.localPsInputTable : LatteSHRC_GetPSInputTable();
 		for (sint32 i = 0; i < psInputTable->count; i++)
 		{
 			shaderContext->analyzer.gprUseMask[i / 8] |= (1 << (i % 8));
@@ -1033,7 +1133,7 @@ void LatteDecompiler_analyze(LatteDecompilerShaderContext* shaderContext, LatteD
 	// check if shader accesses frag coord
 	if (shader->shaderType == LatteConst::ShaderType::Pixel)
 	{
-		LatteShaderPSInputTable* psInputTable = LatteSHRC_GetPSInputTable();
+		LatteShaderPSInputTable* psInputTable = shaderContext->analyzer.useLocalPsInputTable ? &shaderContext->analyzer.localPsInputTable : LatteSHRC_GetPSInputTable();
 		for (sint32 i = 0; i < psInputTable->count; i++)
 		{
 			sint32 gprIndex = i;
