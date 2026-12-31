@@ -581,7 +581,9 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VsyncDriver.h
     HW/Latte/Renderer/Vulkan/VulkanAPI.cpp
     HW/Latte/Renderer/Vulkan/VulkanAPI.h
+    HW/Latte/Renderer/Vulkan/VulkanDeviceConfig.h
     HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h
+    HW/Latte/Renderer/Vulkan/VulkanGpuSelectionPolicy.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.cpp

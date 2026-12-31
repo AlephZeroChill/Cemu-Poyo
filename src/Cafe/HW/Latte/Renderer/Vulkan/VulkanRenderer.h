@@ -489,6 +489,8 @@ private:
 			bool nv_fill_rectangle = false; // NV_fill_rectangle
 			bool pipeline_feedback = false;
 			bool pipeline_creation_cache_control = false; // VK_EXT_pipeline_creation_cache_control
+			bool pipeline_creation_cache_control_ext = false; // raw VK_EXT_pipeline_creation_cache_control extension availability
+			bool enable_pipeline_creation_cache_control_ext = false; // include extension name in VkDeviceCreateInfo (Vulkan < 1.3)
 			bool custom_border_color = false; // VK_EXT_custom_border_color
 			bool custom_border_color_without_format = false; // VK_EXT_custom_border_color (specifically customBorderColorWithoutFormat)
 			bool cubic_filter = false; // VK_EXT_FILTER_CUBIC_EXTENSION_NAME
@@ -504,6 +506,12 @@ private:
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
 		}deviceExtensions;
+
+		VkDriverId driverId{ static_cast<VkDriverId>(0) };
+		uint32_t instanceApiVersion{ VK_API_VERSION_1_1 };
+		uint32_t deviceApiVersion{ VK_API_VERSION_1_1 };
+		uint32_t vendorId{ 0 };
+		uint32_t deviceId{ 0 };
 
 		struct
 		{

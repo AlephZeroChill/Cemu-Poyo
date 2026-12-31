@@ -1801,12 +1801,16 @@ void GeneralSettings2::HandleGraphicsApiSelection()
 				m_graphic_device->SetSelection(0);
 
 				const auto& config = GetConfig();
-				for(size_t i = 0; i < devices.size(); ++i)
+				const decltype(config.vk_graphic_device_uuid) zeroUuid{};
+				if (config.vk_graphic_device_uuid != zeroUuid)
 				{
-					if(config.vk_graphic_device_uuid == devices[i].uuid)
+					for(size_t i = 0; i < devices.size(); ++i)
 					{
-						m_graphic_device->SetSelection(i);
-						break;
+						if(config.vk_graphic_device_uuid == devices[i].uuid)
+						{
+							m_graphic_device->SetSelection(i);
+							break;
+						}
 					}
 				}
 			}
