@@ -77,6 +77,25 @@ if(ENABLE_VULKAN)
 			${SHADER_HARNESS_VULKAN_LIB}
 			Threads::Threads
 		)
+
+		add_executable(CemuShaderOracle
+			oracle.cpp
+		)
+		set_target_properties(CemuShaderOracle PROPERTIES
+			OUTPUT_NAME "shader_oracle"
+		)
+		target_include_directories(CemuShaderOracle BEFORE PRIVATE
+			${CMAKE_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+		)
+		if(MSVC)
+			set_property(TARGET CemuShaderOracle PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+		endif()
+		target_link_libraries(CemuShaderOracle PRIVATE
+			${SHADER_HARNESS_VULKAN_LIB}
+			${_shader_harness_glslang_target}
+			glslang::glslang-default-resource-limits
+			Threads::Threads
+		)
 	else()
 		message(WARNING "Vulkan loader library not found; skipping CemuShaderDrvBench")
 	endif()

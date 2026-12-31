@@ -56,6 +56,7 @@ int main(int argc, char** argv)
 	}
 	bool statelessMode = false;
 	bool directSpirvMode = false;
+	bool auditAbiMode = false;
 	for (int i = 3; i < argc; i++)
 	{
 		if (strcmp(argv[i], "--stateless") == 0)
@@ -64,6 +65,11 @@ int main(int argc, char** argv)
 		{
 			statelessMode = true;
 			directSpirvMode = true;
+		}
+		else if (strcmp(argv[i], "--audit-abi") == 0)
+		{
+			statelessMode = true;
+			auditAbiMode = true;
 		}
 	}
 	const std::string out = argv[2];
@@ -168,7 +174,7 @@ int main(int argc, char** argv)
 	FnValidate fnValidate = nullptr;
 	FnDestroyDiag fnDestroyDiag = nullptr;
 #if !defined(_WIN32)
-	if (directSpirvMode)
+	if (directSpirvMode || auditAbiMode)
 	{
 		spvToolsLib = dlopen("libSPIRV-Tools-shared.so", RTLD_LAZY);
 		if (spvToolsLib)
@@ -181,6 +187,204 @@ int main(int argc, char** argv)
 		}
 	}
 #endif
+	if (auditAbiMode)
+	{
+		std::filesystem::create_directories(out + "/ref");
+		std::filesystem::create_directories(out + "/new");
+		std::filesystem::create_directories(out + "/glsl");
+		FILE* mf = fopen((out + "/oracle_meta.tsv").c_str(), "w");
+		fprintf(mf, "name\ttype\tufBind\tufSize\tlocWS\tlocZ\tlocAttr\tattrCnt\tlocAlphaRef\tlocAlphaFunc\tlocPtSz\tlocFragCoord\tlocVpi\tlocSb0\tlocSb1\tlocSb2\tlocSb3\tlocSbEn\toutMask\n");
+		uint32 checked = 0, abiMismatches = 0, valFails = 0, fallbackCnt = 0, glslFails = 0;
+		for (uint32 idx = 0; idx < n; idx++)
+		{
+			E& s = S[idx];
+			if (s.gs != 0)
+				continue;
+			auto lcr = std::make_unique<LatteContextRegister>();
+			Latte::LoadGPURegisterState(*lcr, s.regs);
+			LatteGPUState.contextNew = *lcr;
+			LatteDecompilerOptions optRef{};
+			optRef.usesGeometryShader = false;
+			optRef.strictMul = true;
+			optRef.useTFViaSSBO = true;
+			optRef.spirvInstrinsics.hasRoundingModeRTEFloat32 = true;
+			optRef.stateIndependentMode = true;
+			optRef.semanticLocationMap = &semMap;
+			optRef.statelessDynamicAlphaTest = (s.type == 1 && lcr->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE() != 0);
+			optRef.useDirectSpirv = false;
+
+			LatteDecompilerOptions optNew = optRef;
+			optNew.useDirectSpirv = true;
+
+			LatteDecompilerOutput_t dRef{}, dNew{};
+			LatteShader_UpdatePSInputs(lcr->GetRawView());
+			if (s.type == 0)
+			{
+				LatteDecompiler_DecompileVertexShader(0, lcr->GetRawView(), s.prog.data(), s.prog.size(), nullptr, optRef, &dRef);
+				LatteDecompiler_DecompileVertexShader(0, lcr->GetRawView(), s.prog.data(), s.prog.size(), nullptr, optNew, &dNew);
+			}
+			else
+			{
+				LatteDecompiler_DecompilePixelShader(0, lcr->GetRawView(), s.prog.data(), s.prog.size(), optRef, &dRef);
+				LatteDecompiler_DecompilePixelShader(0, lcr->GetRawView(), s.prog.data(), s.prog.size(), optNew, &dNew);
+			}
+			if (!dRef.shader || dRef.shader->hasError || !dRef.shader->strBuf_shaderSource)
+			{
+				glslFails++;
+				continue;
+			}
+			if (!dNew.shader || dNew.shader->hasError || dNew.shader->spirvBinary.empty())
+			{
+				fallbackCnt++;
+				continue;
+			}
+			checked++;
+			const auto* a = dRef.shader;
+			const auto* b = dNew.shader;
+			const auto& oa = dRef.uniformOffsetsVK;
+			const auto& ob = dNew.uniformOffsetsVK;
+			const auto& ra = dRef.resourceMappingVK;
+			const auto& rb = dNew.resourceMappingVK;
+			std::string diffs;
+			auto chk = [&](const char* fld, sint64 va, sint64 vb) {
+				if (va != vb)
+					diffs += fmt::format(" {}({}!={})", fld, va, vb);
+			};
+			chk("uniformMode", a->uniformMode, b->uniformMode);
+			chk("offset_endOfBlock", oa.offset_endOfBlock, ob.offset_endOfBlock);
+			chk("offset_remapped", oa.offset_remapped, ob.offset_remapped);
+			chk("offset_uniformRegister", oa.offset_uniformRegister, ob.offset_uniformRegister);
+			chk("count_uniformRegister", oa.count_uniformRegister, ob.count_uniformRegister);
+			chk("offset_ws", oa.offset_windowSpaceToClipSpaceTransform, ob.offset_windowSpaceToClipSpaceTransform);
+			chk("offset_z", oa.offset_zTransform, ob.offset_zTransform);
+			chk("offset_attr", oa.offset_attrDecodeFlags, ob.offset_attrDecodeFlags);
+			chk("offset_alphaRef", oa.offset_alphaTestRef, ob.offset_alphaTestRef);
+			chk("offset_alphaFunc", oa.offset_alphaTestFunc, ob.offset_alphaTestFunc);
+			chk("offset_ptSz", oa.offset_pointSize, ob.offset_pointSize);
+			chk("offset_fragCoord", oa.offset_fragCoordScale, ob.offset_fragCoordScale);
+			chk("offset_vpi", oa.offset_verticesPerInstance, ob.offset_verticesPerInstance);
+			chk("offset_sbEn", oa.offset_streamoutEnable, ob.offset_streamoutEnable);
+			for (int i = 0; i < 4; i++)
+				chk("offset_sb", oa.offset_streamoutBufferBase[i], ob.offset_streamoutBufferBase[i]);
+			for (int i = 0; i < LATTE_NUM_MAX_TEX_UNITS; i++)
+			{
+				chk("offset_texScale", oa.offset_texScale[i], ob.offset_texScale[i]);
+				chk("offset_fbFetch", oa.offset_framebufferFetchSize[i], ob.offset_framebufferFetchSize[i]);
+			}
+			chk("ufBind", ra.uniformVarsBufferBindingPoint, rb.uniformVarsBufferBindingPoint);
+			chk("tfBind", ra.tfStorageBindingPoint, rb.tfStorageBindingPoint);
+			for (int i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
+				chk("ubBind", ra.uniformBuffersBindingPoint[i], rb.uniformBuffersBindingPoint[i]);
+			for (int i = 0; i < LATTE_NUM_MAX_TEX_UNITS; i++)
+			{
+				chk("texBind", ra.textureUnitToBindingPoint[i], rb.textureUnitToBindingPoint[i]);
+				chk("texDim", (sint64)a->textureUnitDim[i], (sint64)b->textureUnitDim[i]);
+			}
+			chk("attrCnt", a->statelessAttrCount, b->statelessAttrCount);
+			for (uint32 i = 0; i < std::min(a->statelessAttrCount, b->statelessAttrCount); i++)
+				chk("attrSem", a->statelessAttrSemantics[i], b->statelessAttrSemantics[i]);
+			chk("outMask", a->pixelColorOutputMask, b->pixelColorOutputMask);
+			chk("remappedCnt", (sint64)a->list_remappedUniformEntries.size(), (sint64)b->list_remappedUniformEntries.size());
+			for (size_t i = 0; i < std::min(a->list_remappedUniformEntries.size(), b->list_remappedUniformEntries.size()); i++)
+			{
+				chk("remapIdx", a->list_remappedUniformEntries[i].index, b->list_remappedUniformEntries[i].index);
+				chk("remapBuf", a->list_remappedUniformEntries[i].kcacheBankId, b->list_remappedUniformEntries[i].kcacheBankId);
+			}
+
+			std::string name = fmt::format("{}_{:016x}_{:016x}", s.type ? "p" : "v", s.base, s.aux);
+			if (!diffs.empty())
+			{
+				abiMismatches++;
+				if (abiMismatches <= 25)
+					printf("ABI MISMATCH #%u %s:%s\n", abiMismatches, name.c_str(), diffs.c_str());
+			}
+			if (spvToolsCtx && fnValidate)
+			{
+				SpvDiagnostic* diag = nullptr;
+				if (fnValidate(spvToolsCtx, b->spirvBinary.data(), b->spirvBinary.size(), &diag) != 0)
+				{
+					valFails++;
+					if (valFails <= 10)
+						printf("SPIRV-VAL FAIL #%u %s: %s\n", valFails, name.c_str(), diag && diag->error ? diag->error : "unknown");
+				}
+				if (diag)
+					fnDestroyDiag(diag);
+			}
+
+			// Compile GLSL reference to SPIR-V (unoptimized, matching Cemu runtime)
+			std::string glsl(a->strBuf_shaderSource->c_str());
+			const EShLanguage st = s.type == 0 ? EShLangVertex : EShLangFragment;
+			glslang::TShader sh(st);
+			const char* cstr = glsl.c_str();
+			sh.setStrings(&cstr, 1);
+			sh.setEnvInput(glslang::EShSourceGlsl, st, glslang::EShClientVulkan, 100);
+			sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_1);
+			sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_3);
+			std::string pre;
+			glslang::TShader::ForbidIncluder inc;
+			EShMessages msg = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
+			if (!sh.preprocess(&Res, 450, ENoProfile, false, false, msg, &pre, inc))
+			{
+				glslFails++;
+				continue;
+			}
+			const char* pc = pre.c_str();
+			sh.setStrings(&pc, 1);
+			if (!sh.parse(&Res, 100, false, msg))
+			{
+				glslFails++;
+				continue;
+			}
+			glslang::TProgram pr;
+			pr.addShader(&sh);
+			if (!pr.link(msg) || !pr.mapIO())
+			{
+				glslFails++;
+				continue;
+			}
+			std::vector<uint32> refSpv;
+			spv::SpvBuildLogger lg;
+			glslang::SpvOptions o1;
+			o1.disableOptimizer = true;
+			o1.validate = false;
+			glslang::GlslangToSpv(*pr.getIntermediate(st), refSpv, &lg, &o1);
+
+			{
+				std::ofstream q(out + "/glsl/" + name + ".glsl", std::ios::binary);
+				q.write(glsl.data(), glsl.size());
+			}
+			{
+				std::ofstream q(out + "/ref/" + name + ".spv", std::ios::binary);
+				q.write((const char*)refSpv.data(), refSpv.size() * 4);
+			}
+			{
+				std::ofstream q(out + "/new/" + name + ".spv", std::ios::binary);
+				q.write((const char*)b->spirvBinary.data(), b->spirvBinary.size() * 4);
+			}
+			fprintf(mf, "%s\t%u\t%d\t%u\t%d\t%d\t%d\t%u\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%u\n",
+				name.c_str(), s.type, ra.uniformVarsBufferBindingPoint, oa.offset_endOfBlock,
+				oa.offset_windowSpaceToClipSpaceTransform,
+				oa.offset_zTransform,
+				oa.offset_attrDecodeFlags,
+				a->statelessAttrCount,
+				oa.offset_alphaTestRef,
+				oa.offset_alphaTestFunc,
+				oa.offset_pointSize,
+				oa.offset_fragCoordScale,
+				oa.offset_verticesPerInstance,
+				oa.offset_streamoutBufferBase[0],
+				oa.offset_streamoutBufferBase[1],
+				oa.offset_streamoutBufferBase[2],
+				oa.offset_streamoutBufferBase[3],
+				oa.offset_streamoutEnable,
+				a->pixelColorOutputMask);
+		}
+		fclose(mf);
+		printf("ABI audit complete: checked=%u abi_mismatches=%u val_fails=%u fallbacks=%u glsl_fails=%u semantics=%u\n",
+			checked, abiMismatches, valFails, fallbackCnt, glslFails, semMap.nextLocation);
+		fflush(stdout);
+		_exit((abiMismatches || valFails) ? 2 : 0);
+	}
 	const uint32 warm = std::min<uint32>(40, n);
 	for (uint32 k = 0; k < n + warm; k++)
 	{
@@ -254,7 +458,7 @@ int main(int argc, char** argv)
 			fails++;
 			continue;
 		}
-		if (directSpirvMode)
+		if (directSpirvMode || auditAbiMode)
 		{
 			if (k < warm)
 				continue;
@@ -400,7 +604,7 @@ int main(int argc, char** argv)
 		w("glsl", glsl.data(), glsl.size());
 	}
 	fclose(csv);
-	if (directSpirvMode)
+	if (directSpirvMode || auditAbiMode)
 	{
 		printf("direct_spirv: ok=%u fallback=%u avg_us=%.1f spirv_val[ok=%u fail=%u] semantics=%u\n",
 			directSpirvOk, directSpirvFallback,
