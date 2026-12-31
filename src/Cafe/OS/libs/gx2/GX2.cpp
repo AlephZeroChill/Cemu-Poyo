@@ -145,8 +145,12 @@ void gx2Export_GX2CopyColorBufferToScanBuffer(PPCInterpreter_t* hCPU)
 
 	GX2ColorBuffer* colorBuffer = (GX2ColorBuffer*)memory_getPointerFromVirtualOffset(hCPU->gpr[3]);
 
+	const uint32 colorBufferPaddr = memory_virtualToPhysical(colorBuffer->surface.imagePtr);
+	if (FrameTelemetry::Enabled() && colorBufferPaddr != MPTR_NULL) [[unlikely]]
+		FrameTelemetry::OnScanBufferTarget(colorBufferPaddr);
+
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_HLE_COPY_COLORBUFFER_TO_SCANBUFFER, 9));
-	gx2WriteGather_submitU32AsBE(memory_virtualToPhysical(colorBuffer->surface.imagePtr));
+	gx2WriteGather_submitU32AsBE(colorBufferPaddr);
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.width);
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.height);
 	gx2WriteGather_submitU32AsBE((uint32)colorBuffer->surface.pitch);

@@ -74,7 +74,11 @@ void LatteQueryObjectVk::beginFragment()
 void LatteQueryObjectVk::begin()
 {
 	m_vkQueryEnded = false;
-	m_hasActiveQuery = true;
+	if (!m_hasActiveQuery)
+	{
+		m_hasActiveQuery = true;
+		m_rendererVk->m_occlusionQueries.activeQueryCount++;
+	}
 	beginFragment();
 }
 
@@ -131,7 +135,12 @@ void LatteQueryObjectVk::end()
 	if(m_hasActiveFragment)
 		endFragment();
 	m_vkQueryEnded = true;
-	m_hasActiveQuery = false;
+	if (m_hasActiveQuery)
+	{
+		m_hasActiveQuery = false;
+		if (m_rendererVk->m_occlusionQueries.activeQueryCount > 0)
+			m_rendererVk->m_occlusionQueries.activeQueryCount--;
+	}
 	m_finishCommandBuffer = m_rendererVk->GetCurrentCommandBufferId();
 	m_rendererVk->m_occlusionQueries.m_lastCommandBuffer = m_finishCommandBuffer;
 	m_rendererVk->RequestSubmitSoon(); // make sure the current command buffer gets submitted soon
@@ -179,6 +188,12 @@ LatteQueryObject* VulkanRenderer::occlusionQuery_create()
 void VulkanRenderer::occlusionQuery_destroy(LatteQueryObject* queryObj)
 {
 	LatteQueryObjectVk* queryObjVk = static_cast<LatteQueryObjectVk*>(queryObj);
+	if (queryObjVk->m_hasActiveQuery)
+	{
+		queryObjVk->m_hasActiveQuery = false;
+		if (m_occlusionQueries.activeQueryCount > 0)
+			m_occlusionQueries.activeQueryCount--;
+	}
 	m_occlusionQueries.list_currentlyActiveQueries.erase(std::remove(m_occlusionQueries.list_currentlyActiveQueries.begin(), m_occlusionQueries.list_currentlyActiveQueries.end(), queryObj), m_occlusionQueries.list_currentlyActiveQueries.end());
 	m_occlusionQueries.list_cachedQueries.emplace_back(queryObjVk);
 	for (auto& it : queryObjVk->list_queryFragments)

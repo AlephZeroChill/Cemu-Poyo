@@ -5,6 +5,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/RendererShaderVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h"
 
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -1596,7 +1597,35 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	m_state.activePipelineInfo = pipeline_info;
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	const bool pipelineSkipped = (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
+	if (FrameTelemetry::Enabled()) [[unlikely]]
+	{
+		const bool gsUsed = LatteGPUState.contextNew.VGT_GS_MODE.get_MODE() != Latte::LATTE_VGT_GS_MODE::E_MODE::OFF;
+		const uint32 vsAddr = gsUsed ? (LatteGPUState.contextRegister[mmSQ_PGM_START_ES] << 8) : (LatteGPUState.contextRegister[mmSQ_PGM_START_VS] << 8);
+		const uint32 vsSize = gsUsed ? (LatteGPUState.contextRegister[mmSQ_PGM_START_ES + 1] << 3) : (LatteGPUState.contextRegister[mmSQ_PGM_START_VS + 1] << 3);
+		const uint32 psAddr = LatteGPUState.contextRegister[mmSQ_PGM_START_PS] << 8;
+		const uint32 psSize = LatteGPUState.contextRegister[mmSQ_PGM_START_PS + 1] << 3;
+		const uint32 gsAddr = gsUsed ? (LatteGPUState.contextRegister[mmSQ_PGM_START_GS] << 8) : 0;
+		const uint32 gsSize = gsUsed ? (LatteGPUState.contextRegister[mmSQ_PGM_START_GS + 1] << 3) : 0;
+		uint32 fboColor0Paddr = 0;
+		bool hasDepth = false;
+		if (m_state.activeFBO)
+		{
+			hasDepth = m_state.activeFBO->hasDepthBuffer();
+			if (m_state.activeFBO->colorBuffer[0].texture && m_state.activeFBO->colorBuffer[0].texture->baseTexture)
+				fboColor0Paddr = m_state.activeFBO->colorBuffer[0].texture->baseTexture->physAddress;
+		}
+		const bool occQueryActive = HasActiveOcclusionQuery();
+		if (occQueryActive)
+			FrameTelemetry::OnDrawOcclusionQuery(pipelineSkipped);
+		if (vertexShader && vsAddr != 0 && vsSize != 0)
+			FrameTelemetry::OnShaderDraw('V', vsAddr, vsSize, memory_getPointerFromPhysicalOffset(vsAddr), vertexShader->baseHash, vertexShader->auxHash, count, fboColor0Paddr, hasDepth, pipelineSkipped, occQueryActive);
+		if (pixelShader && psAddr != 0 && psSize != 0)
+			FrameTelemetry::OnShaderDraw('P', psAddr, psSize, memory_getPointerFromPhysicalOffset(psAddr), pixelShader->baseHash, pixelShader->auxHash, count, fboColor0Paddr, hasDepth, pipelineSkipped, occQueryActive);
+		if (geometryShader && gsAddr != 0 && gsSize != 0)
+			FrameTelemetry::OnShaderDraw('G', gsAddr, gsSize, memory_getPointerFromPhysicalOffset(gsAddr), geometryShader->baseHash, geometryShader->auxHash, count, fboColor0Paddr, hasDepth, pipelineSkipped, occQueryActive);
+	}
+	if (pipelineSkipped)
 	{
 		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
 		LatteStreamout_AbortDrawcall();
@@ -1770,7 +1799,10 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	}
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	if (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	const bool pipelineSkipped = (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
+	if (FrameTelemetry::Enabled() && HasActiveOcclusionQuery()) [[unlikely]]
+		FrameTelemetry::OnDrawOcclusionQuery(pipelineSkipped);
+	if (pipelineSkipped)
 	{
 		// invalid/uninitialized pipeline: unwind active streamout cleanly before skipping
 		LatteStreamout_AbortDrawcall();

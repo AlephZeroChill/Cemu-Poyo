@@ -1,5 +1,6 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Latte/Core/LatteDraw.h"
 #include "Cafe/HW/Latte/Core/LatteShader.h"
@@ -1008,6 +1009,8 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	{
 		return;
 	}
+	if (FrameTelemetry::Enabled() && texView->baseTexture) [[unlikely]]
+		FrameTelemetry::OnScanBufferTarget(texView->baseTexture->physAddress);
 
 	auto getVPADScreenActive = [](size_t n) -> std::pair<bool, bool> {
 		auto controller = InputManager::instance().get_vpad_controller(n);

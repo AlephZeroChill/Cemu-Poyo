@@ -5,7 +5,9 @@
 #include "Cafe/HW/Latte/ISA/LatteReg.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "GX2.h"
+#include "GX2_Command.h"
 #include "GX2_Shader.h"
 
 void gx2Export_GX2SetPixelShader(PPCInterpreter_t* hCPU)
@@ -38,6 +40,13 @@ void gx2Export_GX2SetPixelShader(PPCInterpreter_t* hCPU)
 	{
 		shaderProgramAddr = pixelShader->rBuffer.GetVirtualAddr();
 		shaderProgramSize = pixelShader->rBuffer.GetSize();
+	}
+
+	if (FrameTelemetry::Enabled() && shaderProgramAddr != MPTR_NULL && shaderProgramSize != 0) [[unlikely]]
+	{
+		FrameTelemetry::OnShaderBound('P', hCPU->gpr[3],
+			shaderProgramAddr, memory_virtualToPhysical(shaderProgramAddr), shaderProgramSize,
+			memory_getPointerFromVirtualOffset(shaderProgramAddr), GX2::GX2GetDisplayListWriteStatus());
 	}
 
 	gx2WriteGather_submit(
@@ -112,6 +121,13 @@ void gx2Export_GX2SetGeometryShader(PPCInterpreter_t* hCPU)
 	{
 		shaderProgramAddr = geometryShader->rBuffer.GetVirtualAddr();
 		shaderProgramSize = geometryShader->rBuffer.GetSize();
+	}
+
+	if (FrameTelemetry::Enabled() && shaderProgramAddr != MPTR_NULL && shaderProgramSize != 0) [[unlikely]]
+	{
+		FrameTelemetry::OnShaderBound('G', hCPU->gpr[3],
+			shaderProgramAddr, memory_virtualToPhysical(shaderProgramAddr), shaderProgramSize,
+			memory_getPointerFromVirtualOffset(shaderProgramAddr), GX2::GX2GetDisplayListWriteStatus());
 	}
 
 	gx2WriteGather_submitU32AsBE(pm4HeaderType3(IT_SET_CONTEXT_REG, 6));

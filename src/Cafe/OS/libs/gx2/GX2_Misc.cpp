@@ -4,6 +4,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "config/ActiveSettings.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "Cafe/HW/Latte/Core/FrameTelemetry.h"
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 #include "GX2_Command.h"
@@ -320,6 +321,8 @@ namespace GX2
 	    coherCntl |= Latte::E_COHER_CNTL::ENGINE_ME;
 
 	    uint32 physicalAddr = memory_virtualToPhysical(invalidationAddr);
+	    if (HAS_FLAG(invalidationFlags, GX2InvalidationFlag::GPU_SHADER) && FrameTelemetry::Enabled()) [[unlikely]]
+	        FrameTelemetry::OnShaderInvalidate(invalidationAddr, physicalAddr, invalidationSize, static_cast<uint32>(invalidationFlags));
 	    uint32 sizeUnits = (invalidationSize == 0xFFFFFFFFu) ? 0x00FFFFFFu : ((invalidationSize + 0xFF) >> 8);
 
 	    GX2ReserveCmdSpace(5);

@@ -625,6 +625,7 @@ private:
 	void occlusionQuery_updateState() override;
 	void occlusionQuery_notifyEndCommandBuffer();
 	void occlusionQuery_notifyBeginCommandBuffer();
+	bool HasActiveOcclusionQuery() const { return m_occlusionQueries.activeQueryCount > 0; }
 
 private:
 	std::vector<const char*> m_layerNames;
@@ -755,6 +756,7 @@ private:
 		VkDeviceMemory memoryQueryResults;
 		uint64* ptrQueryResults;
 		std::vector<uint16> list_availableQueryIndices;
+		uint32 activeQueryCount{};
 	}m_occlusionQueries;
 
 	// barrier
