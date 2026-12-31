@@ -369,6 +369,18 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVkrUploadBufferFallbackTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVkrUploadBufferFallback COMMAND CemuVkrUploadBufferFallbackTest)
+
+	add_executable(CemuVulkanPipelineCacheFeedbackTest
+		tests/vulkan_pipeline_cache_feedback_test.cpp
+	)
+	target_include_directories(CemuVulkanPipelineCacheFeedbackTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+		${CMAKE_CURRENT_SOURCE_DIR}/dependencies/Vulkan-Headers/include
+	)
+	if(MSVC)
+		set_property(TARGET CemuVulkanPipelineCacheFeedbackTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVulkanPipelineCacheFeedback COMMAND CemuVulkanPipelineCacheFeedbackTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND WIN32)
