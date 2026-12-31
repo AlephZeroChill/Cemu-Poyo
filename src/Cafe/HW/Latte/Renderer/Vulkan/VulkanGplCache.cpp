@@ -182,10 +182,10 @@ VulkanGplCache::VulkanGplCache(VulkanRenderer* renderer)
 	if (vkCreateDescriptorSetLayout(m_renderer->GetLogicalDevice(), &emptyCi, nullptr, &m_emptyDsl) != VK_SUCCESS)
 		m_renderer->UnrecoverableError("VulkanGplCache: Failed to create empty descriptor set layout");
 
-	uint32 numThreads = std::clamp<uint32>(std::thread::hardware_concurrency() / 2, 2, 6);
+	uint32 numThreads = std::clamp<uint32>(std::thread::hardware_concurrency() / 2, 2, 8);
 	if (m_renderer->GetDisableMultithreadedCompilation())
 		numThreads = 1;
-	uint32 urgentOnlyWorkers = (numThreads >= 4) ? 2u : ((numThreads >= 2) ? 1u : 0u);
+	uint32 urgentOnlyWorkers = (numThreads >= 2) ? 1u : 0u;
 	m_workers.reserve(numThreads);
 	for (uint32 i = 0; i < numThreads; i++)
 	{
@@ -1164,6 +1164,20 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 		if (allowAsyncCompile)
 		{
 			m_asyncSkipped.fetch_add(1, std::memory_order_relaxed);
+			uint32 curFrame = m_frameIndex.load(std::memory_order_relaxed);
+			auto recSkip = [&](StageLibrary* lib, StageLibrary::State st) {
+				if (st == StageLibrary::State::Ready)
+					return;
+				lib->skipDrawCount++;
+				if (lib->lastSkipFrame != curFrame)
+				{
+					lib->lastSkipFrame = curFrame;
+					lib->skipFrameCount++;
+				}
+			};
+			recSkip(vsLib, vsState);
+			if (pixelShader)
+				recSkip(psLib, psState);
 			return nullptr;
 		}
 		m_syncWaits.fetch_add(1, std::memory_order_relaxed);
@@ -1249,11 +1263,46 @@ void VulkanGplCache::LogStats(bool force)
 
 	uint64 spirvDirect = 0, spirvFallback = 0;
 	LatteShader_GetDirectSpirvCounts(spirvDirect, spirvFallback);
+
+	uint32 vsMissStages = 0, vsMissGt1 = 0, vsMissMaxF = 0, vsMissP50F = 0, vsMissP95F = 0;
+	uint32 psMissStages = 0, psMissGt1 = 0, psMissMaxF = 0;
+	{
+		std::vector<uint32> vsF;
+		std::lock_guard<std::mutex> lock(m_stageMtx);
+		for (const auto& [k, lib] : m_vsLibs)
+		{
+			if (lib->skipFrameCount > 0)
+			{
+				vsMissStages++;
+				if (lib->skipFrameCount > 1) vsMissGt1++;
+				if (lib->skipFrameCount > vsMissMaxF) vsMissMaxF = lib->skipFrameCount;
+				vsF.push_back(lib->skipFrameCount);
+			}
+		}
+		for (const auto& [k, lib] : m_psLibs)
+		{
+			if (lib->skipFrameCount > 0)
+			{
+				psMissStages++;
+				if (lib->skipFrameCount > 1) psMissGt1++;
+				if (lib->skipFrameCount > psMissMaxF) psMissMaxF = lib->skipFrameCount;
+			}
+		}
+		if (!vsF.empty())
+		{
+			std::sort(vsF.begin(), vsF.end());
+			vsMissP50F = vsF[vsF.size() / 2];
+			vsMissP95F = vsF[(vsF.size() * 95) / 100];
+		}
+	}
+
 	cemuLog_log(LogType::Force,
-		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] spirv[dir={} fb={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
+		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} missVS[st={} >1f={} p50={} p95={} max={}] missPS[st={} >1f={} max={}] precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] spirv[dir={} fb={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
 		vsC, vsAvgMs, psC, psAvgMs, viC, viAvgUs, foC, foAvgUs, linked, lnkAvgUs,
 		m_asyncSkipped.load(std::memory_order_relaxed),
 		m_syncWaits.load(std::memory_order_relaxed),
+		vsMissStages, vsMissGt1, vsMissP50F, vsMissP95F, vsMissMaxF,
+		psMissStages, psMissGt1, psMissMaxF,
 		m_precompQueuedVS.load(std::memory_order_relaxed),
 		m_precompQueuedPS.load(std::memory_order_relaxed),
 		m_firstDrawPrecompReady.load(std::memory_order_relaxed),

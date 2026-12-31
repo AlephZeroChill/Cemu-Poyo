@@ -87,6 +87,7 @@ public:
 	void QueueStagePrecompile(LatteDecompilerShader* shader, bool zClipEnable, GplCompilePriority priority);
 
 	void RecordPathChoice(GplPathReason reason);
+	void OnFrameEnd() { m_frameIndex.fetch_add(1, std::memory_order_relaxed); }
 	void LogStats(bool force = false);
 
 private:
@@ -112,6 +113,9 @@ private:
 		bool robustBufferAccess{ false };
 		bool createdByPrecompile{ false };
 		bool seenByDraw{ false };
+		uint32 skipDrawCount{ 0 };
+		uint32 skipFrameCount{ 0 };
+		uint32 lastSkipFrame{ 0xFFFFFFFFu };
 		RendererShaderVk* vkShader{ nullptr };
 		uint64 debugBaseHash{ 0 };
 		uint64 debugAuxHash{ 0 };
@@ -254,5 +258,6 @@ private:
 	std::atomic<uint64> m_firstDrawPrecompReady{ 0 };
 	std::atomic<uint64> m_firstDrawPrecompInFlight{ 0 };
 	std::atomic<uint64> m_firstDrawNotPrecomp{ 0 };
+	std::atomic<uint32> m_frameIndex{ 0 };
 	uint64 m_lastLoggedTotal{ 0 };
 };

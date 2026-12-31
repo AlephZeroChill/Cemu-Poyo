@@ -509,11 +509,10 @@ namespace LatteSpirv
 				return ir.EmitRaw(inst);
 			}
 
-			// Branch-free stateless attribute decode lowered directly into Scalar SSA!
-			// Identical bit-for-bit to decodeAttrStateless() in LatteDecompilerEmitGLSLAttrDecoder.cpp.
+			// Stateless vertex attribute decode is emitted once in vectorized SPIR-V (single non-unrolled
+			// loop for N>=2) at the top of main(), so ScalarSsaIR only references decoded channels.
 			void EmitStatelessAttrDecode(uint32_t attrSlotIdx, uint32_t regIdx)
 			{
-				SsaId raw[4];
 				for (uint32_t c = 0; c < 4; c++)
 				{
 					IrInst li{};
@@ -521,139 +520,7 @@ namespace LatteSpirv
 					li.type = ValType::U32;
 					li.imm0 = attrSlotIdx;
 					li.imm1 = c;
-					raw[c] = ir.EmitRaw(li);
-				}
-				SsaId flags = LoadUfScalar(UfMemberKind::AttrDecodeFlags, attrSlotIdx >> 2, attrSlotIdx & 3u);
-
-				SsaId u0 = ir.ConstU32(0), u1 = ir.ConstU32(1), u2 = ir.ConstU32(2), u3 = ir.ConstU32(3);
-				SsaId u4 = ir.ConstU32(4), u5 = ir.ConstU32(5), u6 = ir.ConstU32(6), u7 = ir.ConstU32(7);
-				SsaId u8 = ir.ConstU32(8), u16 = ir.ConstU32(16), u24 = ir.ConstU32(24);
-				SsaId uFF = ir.ConstU32(0xFFu), uFF00 = ir.ConstU32(0xFF00u), uFF0000 = ir.ConstU32(0xFF0000u);
-
-				SsaId endian = ir.EmitBinary(IrOp::BitAnd, ValType::U32, flags, u3);
-				SsaId mode = ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, u2), u7);
-				SsaId isSigned = ir.EmitBinary(IrOp::INe, ValType::Bool,
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, u5), u1), u0);
-				SsaId is16bit = ir.EmitBinary(IrOp::INe, ValType::Bool,
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, u6), u1), u0);
-				SsaId isScaled = ir.EmitBinary(IrOp::INe, ValType::Bool,
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, u7), u1), u0);
-				SsaId isIntOne = ir.EmitBinary(IrOp::INe, ValType::Bool,
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, u8), u1), u0);
-				SsaId oneVal = ir.EmitSelect(isIntOne, u1, ir.ConstU32(0x3f800000u));
-				SsaId validMask = ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, flags, ir.ConstU32(9)), ir.ConstU32(0xFu));
-
-				SsaId endIs0 = ir.EmitBinary(IrOp::IEq, ValType::Bool, endian, u0);
-				SsaId endIs1 = ir.EmitBinary(IrOp::IEq, ValType::Bool, endian, u1);
-				SsaId endIs2 = ir.EmitBinary(IrOp::IEq, ValType::Bool, endian, u2);
-
-				SsaId v[4];
-				for (int c = 0; c < 4; c++)
-				{
-					SsaId r = raw[c];
-					SsaId v16 = ir.EmitBinary(IrOp::BitOr, ValType::U32,
-						ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, r, u8), uFF),
-						ir.EmitBinary(IrOp::Shl, ValType::U32, ir.EmitBinary(IrOp::BitAnd, ValType::U32, r, uFF), u8));
-					SsaId v32 = ir.EmitBinary(IrOp::BitOr, ValType::U32,
-						ir.EmitBinary(IrOp::BitOr, ValType::U32,
-							ir.EmitBinary(IrOp::LShr, ValType::U32, r, u24),
-							ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, r, u8), uFF00)),
-						ir.EmitBinary(IrOp::BitOr, ValType::U32,
-							ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::Shl, ValType::U32, r, u8), uFF0000),
-							ir.EmitBinary(IrOp::Shl, ValType::U32, r, u24)));
-					SsaId t23 = ir.EmitSelect(endIs2, v32, raw[3 - c]);
-					SsaId t123 = ir.EmitSelect(endIs1, v16, t23);
-					v[c] = ir.EmitSelect(endIs0, r, t123);
-				}
-
-				// mode == 1: half float unpack
-				SsaId pack01 = ir.EmitBinary(IrOp::BitOr, ValType::U32, v[0], ir.EmitBinary(IrOp::Shl, ValType::U32, v[1], u16));
-				SsaId pack23 = ir.EmitBinary(IrOp::BitOr, ValType::U32, v[2], ir.EmitBinary(IrOp::Shl, ValType::U32, v[3], u16));
-				SsaId rHalf[4] = {
-					ir.AsU32(ir.EmitUnary(IrOp::UnpackHalf2x16Lo, ValType::F32, pack01)),
-					ir.AsU32(ir.EmitUnary(IrOp::UnpackHalf2x16Hi, ValType::F32, pack01)),
-					ir.AsU32(ir.EmitUnary(IrOp::UnpackHalf2x16Lo, ValType::F32, pack23)),
-					ir.AsU32(ir.EmitUnary(IrOp::UnpackHalf2x16Hi, ValType::F32, pack23)),
-				};
-
-				SsaId mIs0 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u0);
-				SsaId mIs1 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u1);
-				SsaId mIs2 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u2);
-				SsaId mIs3 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u3);
-				SsaId mIs4 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u4);
-				SsaId mIs5 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u5);
-				SsaId mIs6 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u6);
-				SsaId mIs7 = ir.EmitBinary(IrOp::IEq, ValType::Bool, mode, u7);
-
-				SsaId use16 = ir.EmitBinary(IrOp::LogOr, ValType::Bool,
-					ir.EmitBinary(IrOp::LogOr, ValType::Bool, mIs4, mIs5),
-					ir.EmitBinary(IrOp::LogAnd, ValType::Bool, mIs7, is16bit));
-				SsaId useSigned = ir.EmitBinary(IrOp::LogOr, ValType::Bool,
-					ir.EmitBinary(IrOp::LogOr, ValType::Bool, mIs3, mIs5),
-					ir.EmitBinary(IrOp::LogAnd, ValType::Bool, mIs7, isSigned));
-				SsaId extWidth = ir.EmitSelect(use16, u16, u8);
-				SsaId isIntRaw = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, mIs7, ir.EmitUnary(IrOp::LogNot, ValType::Bool, isScaled));
-
-				SsaId divScale = ir.EmitSelect(mIs2, ir.ConstF32(255.0f),
-					ir.EmitSelect(mIs3, ir.ConstF32(127.0f),
-						ir.EmitSelect(mIs4, ir.ConstF32(65535.0f),
-							ir.EmitSelect(mIs5, ir.ConstF32(32767.0f), ir.ConstF32(1.0f)))));
-				SsaId negOne = ir.ConstF32(-1.0f);
-
-				// mode == 6: 2_10_10_10 packed
-				SsaId u3FF = ir.ConstU32(0x3FFu);
-				SsaId p10[4] = {
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, v[0], u3FF),
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, v[0], ir.ConstU32(10)), u3FF),
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, v[0], ir.ConstU32(20)), u3FF),
-					ir.EmitBinary(IrOp::BitAnd, ValType::U32, ir.EmitBinary(IrOp::LShr, ValType::U32, v[0], ir.ConstU32(30)), u3),
-				};
-				SsaId rP10[4];
-				for (int c = 0; c < 3; c++)
-				{
-					SsaId p10s = ir.EmitTernary(IrOp::BitFieldSExtract, ValType::I32, ir.AsI32(p10[c]), u0, ir.ConstU32(10));
-					SsaId sf = ir.EmitBinary(IrOp::FMax, ValType::F32,
-						ir.EmitBinary(IrOp::FDiv, ValType::F32, ir.EmitUnary(IrOp::I32ToF32, ValType::F32, p10s), ir.ConstF32(511.0f)), negOne);
-					SsaId uf = ir.EmitBinary(IrOp::FDiv, ValType::F32, ir.EmitUnary(IrOp::U32ToF32, ValType::F32, p10[c]), ir.ConstF32(1023.0f));
-					rP10[c] = ir.AsU32(ir.EmitSelect(isSigned, sf, uf));
-				}
-				rP10[3] = ir.AsU32(ir.EmitBinary(IrOp::FMul, ValType::F32,
-					ir.EmitUnary(IrOp::U32ToF32, ValType::F32, p10[3]), ir.ConstF32(1.0f / 3.0f)));
-
-				SsaId d[4];
-				for (int c = 0; c < 4; c++)
-				{
-					SsaId sExt = ir.EmitTernary(IrOp::BitFieldSExtract, ValType::I32, ir.AsI32(v[c]), u0, extWidth);
-					SsaId iVal = ir.EmitSelect(useSigned, sExt, ir.AsI32(v[c]));
-					SsaId fVal = ir.EmitSelect(useSigned,
-						ir.EmitUnary(IrOp::I32ToF32, ValType::F32, sExt),
-						ir.EmitUnary(IrOp::U32ToF32, ValType::F32, v[c]));
-					SsaId fNorm = ir.EmitSelect(mIs7, fVal,
-						ir.EmitBinary(IrOp::FMax, ValType::F32, ir.EmitBinary(IrOp::FDiv, ValType::F32, fVal, divScale), negOne));
-					SsaId rIntScale = ir.EmitSelect(isIntRaw, ir.AsU32(iVal), ir.AsU32(fNorm));
-
-					SsaId dc = ir.EmitSelect(mIs0, v[c],
-						ir.EmitSelect(mIs1, rHalf[c],
-							ir.EmitSelect(mIs6, rP10[c], rIntScale)));
-					SsaId bitValid = ir.EmitBinary(IrOp::INe, ValType::Bool,
-						ir.EmitBinary(IrOp::BitAnd, ValType::U32, validMask, ir.ConstU32(1u << c)), u0);
-					d[c] = ir.EmitSelect(bitValid, dc, u0);
-				}
-
-				auto pickChan = [&](uint32_t shift) -> SsaId {
-					SsaId sel = ir.EmitBinary(IrOp::BitAnd, ValType::U32,
-						ir.EmitBinary(IrOp::LShr, ValType::U32, flags, ir.ConstU32(shift)), u7);
-					SsaId v01 = ir.EmitSelect(ir.EmitBinary(IrOp::IEq, ValType::Bool, sel, u0), d[0], d[1]);
-					SsaId v23 = ir.EmitSelect(ir.EmitBinary(IrOp::IEq, ValType::Bool, sel, u2), d[2], d[3]);
-					SsaId v03 = ir.EmitSelect(ir.EmitBinary(IrOp::ULt, ValType::Bool, sel, u2), v01, v23);
-					SsaId v45 = ir.EmitSelect(ir.EmitBinary(IrOp::IEq, ValType::Bool, sel, u4), u0, oneVal);
-					return ir.EmitSelect(ir.EmitBinary(IrOp::ULt, ValType::Bool, sel, u4), v03, v45);
-				};
-
-				for (uint32_t c = 0; c < 4; c++)
-				{
-					SsaId resU = pickChan(13u + c * 3u);
-					WriteGpr(regIdx, c, ir.AsF32(resU));
+					WriteGpr(regIdx, c, ir.AsF32(ir.EmitRaw(li)));
 				}
 			}
 
@@ -2376,7 +2243,218 @@ namespace LatteSpirv
 				}
 
 				// 7. Emit main() body
+				SpvId attrArrVar = 0, attrLoopIdxVar = 0;
+				const uint32_t numAttrs = isVS ? shader->statelessAttrCount : 0u;
+				if (numAttrs >= 2)
+				{
+					SpvId tAttrArr = spv.TypeArray(tUVec4, numAttrs, 0);
+					attrArrVar = spv.AddLocalVariable(tAttrArr);
+					attrLoopIdxVar = spv.AddLocalVariable(tU32, spv.ConstU32(0u));
+				}
+
 				spv.BeginMainFunction();
+
+				// Vectorized single-loop stateless vertex attribute decode (emitted once per VS!)
+				std::vector<SpvId> decodedAttrVec(numAttrs, 0);
+				if (numAttrs > 0)
+				{
+					SpvId tBVec4 = spv.TypeVec(tBool, 4);
+					SpvId u0 = spv.ConstU32(0u), u1 = spv.ConstU32(1u), u2 = spv.ConstU32(2u), u3 = spv.ConstU32(3u);
+					SpvId u4 = spv.ConstU32(4u), u5 = spv.ConstU32(5u), u6 = spv.ConstU32(6u), u7 = spv.ConstU32(7u);
+					SpvId u8 = spv.ConstU32(8u), u16 = spv.ConstU32(16u);
+					SpvId uvec0 = spv.ConstComposite(tUVec4, { u0, u0, u0, u0 });
+					SpvId uvec8 = spv.ConstComposite(tUVec4, { u8, u8, u8, u8 });
+					SpvId uvec24 = spv.ConstComposite(tUVec4, { spv.ConstU32(24u), spv.ConstU32(24u), spv.ConstU32(24u), spv.ConstU32(24u) });
+					SpvId uvecFF = spv.ConstComposite(tUVec4, { spv.ConstU32(0xFFu), spv.ConstU32(0xFFu), spv.ConstU32(0xFFu), spv.ConstU32(0xFFu) });
+					SpvId uvecFF00 = spv.ConstComposite(tUVec4, { spv.ConstU32(0xFF00u), spv.ConstU32(0xFF00u), spv.ConstU32(0xFF00u), spv.ConstU32(0xFF00u) });
+					SpvId uvecFF0000 = spv.ConstComposite(tUVec4, { spv.ConstU32(0xFF0000u), spv.ConstU32(0xFF0000u), spv.ConstU32(0xFF0000u), spv.ConstU32(0xFF0000u) });
+					SpvId uvecP10Sh = spv.ConstComposite(tUVec4, { u0, spv.ConstU32(10u), spv.ConstU32(20u), spv.ConstU32(30u) });
+					SpvId uvecP10Mk = spv.ConstComposite(tUVec4, { spv.ConstU32(0x3FFu), spv.ConstU32(0x3FFu), spv.ConstU32(0x3FFu), u3 });
+					SpvId uvecVmBits = spv.ConstComposite(tUVec4, { u1, u2, u4, u8 });
+					SpvId fvecNeg1 = spv.ConstComposite(tVec4, { spv.ConstF32(-1.0f), spv.ConstF32(-1.0f), spv.ConstF32(-1.0f), spv.ConstF32(-1.0f) });
+					SpvId fvec511 = spv.ConstComposite(tVec4, { spv.ConstF32(511.0f), spv.ConstF32(511.0f), spv.ConstF32(511.0f), spv.ConstF32(511.0f) });
+					SpvId fvec1023 = spv.ConstComposite(tVec4, { spv.ConstF32(1023.0f), spv.ConstF32(1023.0f), spv.ConstF32(1023.0f), spv.ConstF32(1023.0f) });
+
+					auto splatB = [&](SpvId b) { return spv.EmitOpRes(spv::OpCompositeConstruct, tBVec4, { b, b, b, b }); };
+					auto splatU = [&](SpvId u) { return spv.EmitOpRes(spv::OpCompositeConstruct, tUVec4, { u, u, u, u }); };
+					auto splatF = [&](SpvId f) { return spv.EmitOpRes(spv::OpCompositeConstruct, tVec4, { f, f, f, f }); };
+
+					auto emitDecodeVec4 = [&](SpvId raw, SpvId flags) -> SpvId {
+						SpvId endian = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { flags, u3 });
+						SpvId mode = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, u2 }), u7 });
+						SpvId isSigned = spv.EmitOpRes(spv::OpINotEqual, tBool, { spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, u5 }), u1 }), u0 });
+						SpvId is16bit = spv.EmitOpRes(spv::OpINotEqual, tBool, { spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, u6 }), u1 }), u0 });
+						SpvId isScaled = spv.EmitOpRes(spv::OpINotEqual, tBool, { spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, u7 }), u1 }), u0 });
+						SpvId isIntOne = spv.EmitOpRes(spv::OpINotEqual, tBool, { spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, u8 }), u1 }), u0 });
+						SpvId oneVal = spv.EmitOpRes(spv::OpSelect, tU32, { isIntOne, u1, spv.ConstU32(0x3f800000u) });
+						SpvId validMask = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, spv.ConstU32(9u) }), spv.ConstU32(0xFu) });
+
+						// Endian swap (vectorized uvec4)
+						SpvId v16 = spv.EmitOpRes(spv::OpBitwiseOr, tUVec4, {
+							spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { spv.EmitOpRes(spv::OpShiftRightLogical, tUVec4, { raw, uvec8 }), uvecFF }),
+							spv.EmitOpRes(spv::OpShiftLeftLogical, tUVec4, { spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { raw, uvecFF }), uvec8 })
+						});
+						SpvId v32 = spv.EmitOpRes(spv::OpBitwiseOr, tUVec4, {
+							spv.EmitOpRes(spv::OpBitwiseOr, tUVec4, {
+								spv.EmitOpRes(spv::OpShiftRightLogical, tUVec4, { raw, uvec24 }),
+								spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { spv.EmitOpRes(spv::OpShiftRightLogical, tUVec4, { raw, uvec8 }), uvecFF00 })
+							}),
+							spv.EmitOpRes(spv::OpBitwiseOr, tUVec4, {
+								spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { spv.EmitOpRes(spv::OpShiftLeftLogical, tUVec4, { raw, uvec8 }), uvecFF0000 }),
+								spv.EmitOpRes(spv::OpShiftLeftLogical, tUVec4, { raw, uvec24 })
+							})
+						});
+						SpvId vWzyx = spv.EmitOpRes(spv::OpVectorShuffle, tUVec4, { raw, raw, 3u, 2u, 1u, 0u });
+						SpvId e0 = splatB(spv.EmitOpRes(spv::OpIEqual, tBool, { endian, u0 }));
+						SpvId e1 = splatB(spv.EmitOpRes(spv::OpIEqual, tBool, { endian, u1 }));
+						SpvId e2 = splatB(spv.EmitOpRes(spv::OpIEqual, tBool, { endian, u2 }));
+						SpvId v = spv.EmitOpRes(spv::OpSelect, tUVec4, { e0, raw,
+							spv.EmitOpRes(spv::OpSelect, tUVec4, { e1, v16,
+								spv.EmitOpRes(spv::OpSelect, tUVec4, { e2, v32, vWzyx }) }) });
+
+						// mode == 1: half-float unpack
+						SpvId vx = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { v, 0u });
+						SpvId vy = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { v, 1u });
+						SpvId vz = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { v, 2u });
+						SpvId vw = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { v, 3u });
+						SpvId pack01 = spv.EmitOpRes(spv::OpBitwiseOr, tU32, { vx, spv.EmitOpRes(spv::OpShiftLeftLogical, tU32, { vy, u16 }) });
+						SpvId pack23 = spv.EmitOpRes(spv::OpBitwiseOr, tU32, { vz, spv.EmitOpRes(spv::OpShiftLeftLogical, tU32, { vw, u16 }) });
+						SpvId h01 = spv.EmitGlslExt(tVec2, GlslStd450::UnpackHalf2x16, { pack01 });
+						SpvId h23 = spv.EmitGlslExt(tVec2, GlslStd450::UnpackHalf2x16, { pack23 });
+						SpvId rHalf = spv.EmitOpRes(spv::OpBitcast, tUVec4, { spv.EmitOpRes(spv::OpVectorShuffle, tVec4, { h01, h23, 0u, 1u, 2u, 3u }) });
+
+						// mode == 6: 2_10_10_10 packed (vectorized!)
+						SpvId vx4 = splatU(vx);
+						SpvId p10 = spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { spv.EmitOpRes(spv::OpShiftRightLogical, tUVec4, { vx4, uvecP10Sh }), uvecP10Mk });
+						SpvId p10s = spv.EmitOpRes(spv::OpBitFieldSExtract, tIVec4, { spv.EmitOpRes(spv::OpBitcast, tIVec4, { p10 }), u0, spv.ConstU32(10u) });
+						SpvId p10sf = spv.EmitGlslExt(tVec4, GlslStd450::FMax, {
+							spv.EmitOpRes(spv::OpFDiv, tVec4, { spv.EmitOpRes(spv::OpConvertSToF, tVec4, { p10s }), fvec511 }), fvecNeg1 });
+						SpvId p10uf = spv.EmitOpRes(spv::OpFDiv, tVec4, { spv.EmitOpRes(spv::OpConvertUToF, tVec4, { p10 }), fvec1023 });
+						SpvId p10xyz = spv.EmitOpRes(spv::OpSelect, tVec4, { splatB(isSigned), p10sf, p10uf });
+						SpvId p10wU = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { p10, 3u });
+						SpvId p10w = spv.EmitOpRes(spv::OpFMul, tF32, { spv.EmitOpRes(spv::OpConvertUToF, tF32, { p10wU }), spv.ConstF32(1.0f / 3.0f) });
+						SpvId rP10 = spv.EmitOpRes(spv::OpBitcast, tUVec4, { spv.EmitOpRes(spv::OpCompositeInsert, tVec4, { p10w, p10xyz, 3u }) });
+
+						// modes 2, 3, 4, 5, 7 (vectorized!)
+						SpvId m0 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u0 });
+						SpvId m1 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u1 });
+						SpvId m2 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u2 });
+						SpvId m3 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u3 });
+						SpvId m4 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u4 });
+						SpvId m5 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u5 });
+						SpvId m6 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u6 });
+						SpvId m7 = spv.EmitOpRes(spv::OpIEqual, tBool, { mode, u7 });
+
+						SpvId use16 = spv.EmitOpRes(spv::OpLogicalOr, tBool, {
+							spv.EmitOpRes(spv::OpLogicalOr, tBool, { m4, m5 }),
+							spv.EmitOpRes(spv::OpLogicalAnd, tBool, { m7, is16bit })
+						});
+						SpvId useSigned = spv.EmitOpRes(spv::OpLogicalOr, tBool, {
+							spv.EmitOpRes(spv::OpLogicalOr, tBool, { m3, m5 }),
+							spv.EmitOpRes(spv::OpLogicalAnd, tBool, { m7, isSigned })
+						});
+						SpvId useSigned4 = splatB(useSigned);
+						SpvId extWidth = spv.EmitOpRes(spv::OpSelect, tU32, { use16, u16, u8 });
+						SpvId isIntRaw = spv.EmitOpRes(spv::OpLogicalAnd, tBool, { m7, spv.EmitOpRes(spv::OpLogicalNot, tBool, { isScaled }) });
+
+						SpvId divScale = spv.EmitOpRes(spv::OpSelect, tF32, { m2, spv.ConstF32(255.0f),
+							spv.EmitOpRes(spv::OpSelect, tF32, { m3, spv.ConstF32(127.0f),
+								spv.EmitOpRes(spv::OpSelect, tF32, { m4, spv.ConstF32(65535.0f),
+									spv.EmitOpRes(spv::OpSelect, tF32, { m5, spv.ConstF32(32767.0f), spv.ConstF32(1.0f) }) }) }) });
+						SpvId vI = spv.EmitOpRes(spv::OpBitcast, tIVec4, { v });
+						SpvId sExt = spv.EmitOpRes(spv::OpBitFieldSExtract, tIVec4, { vI, u0, extWidth });
+						SpvId iVal = spv.EmitOpRes(spv::OpSelect, tIVec4, { useSigned4, sExt, vI });
+						SpvId fVal = spv.EmitOpRes(spv::OpSelect, tVec4, { useSigned4,
+							spv.EmitOpRes(spv::OpConvertSToF, tVec4, { sExt }),
+							spv.EmitOpRes(spv::OpConvertUToF, tVec4, { v }) });
+						SpvId fNorm = spv.EmitOpRes(spv::OpSelect, tVec4, { splatB(m7), fVal,
+							spv.EmitGlslExt(tVec4, GlslStd450::FMax, { spv.EmitOpRes(spv::OpFDiv, tVec4, { fVal, splatF(divScale) }), fvecNeg1 }) });
+						SpvId rIntScale = spv.EmitOpRes(spv::OpSelect, tUVec4, { splatB(isIntRaw),
+							spv.EmitOpRes(spv::OpBitcast, tUVec4, { iVal }),
+							spv.EmitOpRes(spv::OpBitcast, tUVec4, { fNorm }) });
+
+						SpvId d0 = spv.EmitOpRes(spv::OpSelect, tUVec4, { splatB(m0), v,
+							spv.EmitOpRes(spv::OpSelect, tUVec4, { splatB(m1), rHalf,
+								spv.EmitOpRes(spv::OpSelect, tUVec4, { splatB(m6), rP10, rIntScale }) }) });
+						SpvId vmOk = spv.EmitOpRes(spv::OpINotEqual, tBVec4, {
+							spv.EmitOpRes(spv::OpBitwiseAnd, tUVec4, { splatU(validMask), uvecVmBits }), uvec0 });
+						SpvId d = spv.EmitOpRes(spv::OpSelect, tUVec4, { vmOk, d0, uvec0 });
+
+						// Swizzle output channels via OpVectorExtractDynamic (safeSel in 0..3)
+						SpvId outC[4];
+						for (uint32_t c = 0; c < 4; c++)
+						{
+							SpvId sel = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, {
+								spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { flags, spv.ConstU32(13u + c * 3u) }), u7 });
+							SpvId safeSel = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { sel, u3 });
+							SpvId v03 = spv.EmitOpRes(spv::OpVectorExtractDynamic, tU32, { d, safeSel });
+							SpvId v45 = spv.EmitOpRes(spv::OpSelect, tU32, { spv.EmitOpRes(spv::OpIEqual, tBool, { sel, u4 }), u0, oneVal });
+							outC[c] = spv.EmitOpRes(spv::OpSelect, tU32, { spv.EmitOpRes(spv::OpULessThan, tBool, { sel, u4 }), v03, v45 });
+						}
+						return spv.EmitOpRes(spv::OpCompositeConstruct, tUVec4, { outC[0], outC[1], outC[2], outC[3] });
+					};
+
+					const auto& attrUfM = ufMembers[static_cast<size_t>(UfMemberKind::AttrDecodeFlags)];
+					SpvId ptrUfUVec4 = spv.TypePointer(spv::StorageClassUniform, tUVec4);
+					SpvId ptrUfU32 = spv.TypePointer(spv::StorageClassUniform, tU32);
+					SpvId attrMemberConst = spv.ConstI32(attrUfM.memberIndex);
+
+					if (numAttrs == 1)
+					{
+						SpvId raw0 = spv.EmitOpRes(spv::OpLoad, tUVec4, { attrVars[0] });
+						SpvId fPtr = spv.EmitOpRes(spv::OpAccessChain, ptrUfU32, { ufBlockVar, attrMemberConst, spv.ConstI32(0), u0 });
+						SpvId flg0 = spv.EmitOpRes(spv::OpLoad, tU32, { fPtr });
+						decodedAttrVec[0] = emitDecodeVec4(raw0, flg0);
+					}
+					else
+					{
+						SpvId ptrFnUVec4 = spv.TypePointer(spv::StorageClassFunction, tUVec4);
+						for (uint32_t k = 0; k < numAttrs; k++)
+						{
+							SpvId rawK = spv.EmitOpRes(spv::OpLoad, tUVec4, { attrVars[k] });
+							SpvId dstPtr = spv.EmitOpRes(spv::OpAccessChain, ptrFnUVec4, { attrArrVar, spv.ConstU32(k) });
+							spv.EmitOp(spv::OpStore, { dstPtr, rawK });
+						}
+
+						// Runtime-opaque bound == numAttrs (bit 31 of uf_attrDecodeFlags[0].x is always 0)
+						// Prevents driver NIR/ACO from unrolling the loop N times while preserving zero ABI change.
+						SpvId f0Ptr = spv.EmitOpRes(spv::OpAccessChain, ptrUfU32, { ufBlockVar, attrMemberConst, spv.ConstI32(0), u0 });
+						SpvId f0 = spv.EmitOpRes(spv::OpLoad, tU32, { f0Ptr });
+						SpvId limit = spv.EmitOpRes(spv::OpIAdd, tU32, { spv.ConstU32(numAttrs), spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { f0, spv.ConstU32(31u) }) });
+
+						SpvId hdrLbl = spv.AllocId(), bodyLbl = spv.AllocId(), contLbl = spv.AllocId(), mergeLbl = spv.AllocId();
+						spv.EmitBranch(hdrLbl);
+						spv.EmitLabel(hdrLbl);
+						SpvId curIdx = spv.EmitOpRes(spv::OpLoad, tU32, { attrLoopIdxVar });
+						SpvId cond = spv.EmitOpRes(spv::OpULessThan, tBool, { curIdx, limit });
+						spv.EmitLoopMerge(mergeLbl, contLbl, spv::LoopControlDontUnrollMask);
+						spv.EmitBranchConditional(cond, bodyLbl, mergeLbl);
+
+						spv.EmitLabel(bodyLbl);
+						SpvId elemPtr = spv.EmitOpRes(spv::OpAccessChain, ptrFnUVec4, { attrArrVar, curIdx });
+						SpvId rawCur = spv.EmitOpRes(spv::OpLoad, tUVec4, { elemPtr });
+						SpvId vecIdx = spv.EmitOpRes(spv::OpShiftRightLogical, tU32, { curIdx, u2 });
+						SpvId compIdx = spv.EmitOpRes(spv::OpBitwiseAnd, tU32, { curIdx, u3 });
+						SpvId fVecPtr = spv.EmitOpRes(spv::OpAccessChain, ptrUfUVec4, { ufBlockVar, attrMemberConst, vecIdx });
+						SpvId fVec = spv.EmitOpRes(spv::OpLoad, tUVec4, { fVecPtr });
+						SpvId flgCur = spv.EmitOpRes(spv::OpVectorExtractDynamic, tU32, { fVec, compIdx });
+						SpvId decCur = emitDecodeVec4(rawCur, flgCur);
+						spv.EmitOp(spv::OpStore, { elemPtr, decCur });
+						spv.EmitBranch(contLbl);
+
+						spv.EmitLabel(contLbl);
+						SpvId nextIdx = spv.EmitOpRes(spv::OpIAdd, tU32, { curIdx, u1 });
+						spv.EmitOp(spv::OpStore, { attrLoopIdxVar, nextIdx });
+						spv.EmitBranch(hdrLbl);
+
+						spv.EmitLabel(mergeLbl);
+						for (uint32_t k = 0; k < numAttrs; k++)
+						{
+							SpvId decKPtr = spv.EmitOpRes(spv::OpAccessChain, ptrFnUVec4, { attrArrVar, spv.ConstU32(k) });
+							decodedAttrVec[k] = spv.EmitOpRes(spv::OpLoad, tUVec4, { decKPtr });
+						}
+					}
+				}
 
 				const auto& insts = ir.Insts();
 				std::vector<SpvId> ssaToSpv(insts.size(), 0);
@@ -2534,12 +2612,8 @@ namespace LatteSpirv
 						ssaToSpv[idx] = spv.EmitOpRes(spv::OpLoad, tBool, { varFrontFacing });
 						break;
 					case IrOp::LoadVertexAttr:
-					{
-						SpvId ptrT = spv.TypePointer(spv::StorageClassInput, tU32);
-						SpvId ptr = spv.EmitOpRes(spv::OpAccessChain, ptrT, { attrVars[ins.imm0], spv.ConstU32(ins.imm1) });
-						ssaToSpv[idx] = spv.EmitOpRes(spv::OpLoad, tU32, { ptr });
+						ssaToSpv[idx] = spv.EmitOpRes(spv::OpCompositeExtract, tU32, { decodedAttrVec[ins.imm0], ins.imm1 });
 						break;
-					}
 					case IrOp::LoadPsVarying:
 					{
 						SpvId ptrT = spv.TypePointer(spv::StorageClassInput, tF32);

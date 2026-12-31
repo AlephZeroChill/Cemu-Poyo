@@ -96,7 +96,7 @@ namespace LatteSpirv
 
 		// Terminators & structured merge
 		void EmitSelectionMerge(SpvId mergeLabel);
-		void EmitLoopMerge(SpvId mergeLabel, SpvId continueLabel);
+		void EmitLoopMerge(SpvId mergeLabel, SpvId continueLabel, uint32_t loopControl = 0);
 		void EmitBranch(SpvId targetLabel);
 		void EmitBranchConditional(SpvId cond, SpvId trueLabel, SpvId falseLabel);
 		void EmitKill();

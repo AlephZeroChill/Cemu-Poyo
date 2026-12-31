@@ -4629,8 +4629,12 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 	if(swapTV)
 	{
 		VulkanBenchmarkPrintResults();
-		if (m_gplCache && (++m_gplStatsFrameCounter % 300) == 0)
-			m_gplCache->LogStats(false);
+		if (m_gplCache)
+		{
+			m_gplCache->OnFrameEnd();
+			if ((++m_gplStatsFrameCounter % 300) == 0)
+				m_gplCache->LogStats(false);
+		}
 	}
 }
 

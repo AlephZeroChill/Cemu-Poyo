@@ -398,11 +398,11 @@ namespace LatteSpirv
 		PushOp(m_body, spv::OpSelectionMerge, { mergeLabel, spv::SelectionControlMaskNone });
 	}
 
-	void SpirvBuilder::EmitLoopMerge(SpvId mergeLabel, SpvId continueLabel)
+	void SpirvBuilder::EmitLoopMerge(SpvId mergeLabel, SpvId continueLabel, uint32_t loopControl)
 	{
 		if (m_blockTerminated)
 			return;
-		PushOp(m_body, spv::OpLoopMerge, { mergeLabel, continueLabel, spv::LoopControlMaskNone });
+		PushOp(m_body, spv::OpLoopMerge, { mergeLabel, continueLabel, loopControl });
 	}
 
 	void SpirvBuilder::EmitBranch(SpvId targetLabel)
