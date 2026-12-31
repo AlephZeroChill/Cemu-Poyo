@@ -369,6 +369,31 @@ if(CEMU_BUILD_TESTS AND ENABLE_VULKAN)
 		set_property(TARGET CemuVkrUploadBufferFallbackTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 	endif()
 	add_test(NAME CemuVkrUploadBufferFallback COMMAND CemuVkrUploadBufferFallbackTest)
+
+	add_executable(CemuVkrDeferredImguiDeleteTest
+		tests/vkr_deferred_imgui_delete_test.cpp
+	)
+	target_include_directories(CemuVkrDeferredImguiDeleteTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuVkrDeferredImguiDeleteTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuVkrDeferredImguiDelete COMMAND CemuVkrDeferredImguiDeleteTest)
+endif()
+
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuStringBufTest
+		tests/stringbuf_test.cpp
+	)
+	target_include_directories(CemuStringBufTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	target_link_libraries(CemuStringBufTest PRIVATE fmt::fmt)
+	if(MSVC)
+		set_property(TARGET CemuStringBufTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuStringBuf COMMAND CemuStringBufTest)
 endif()
 
 if(CEMU_BUILD_TESTS AND WIN32)

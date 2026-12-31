@@ -266,15 +266,31 @@ public:
 	void* TextureUploadBufferAcquire(uint32 size)
 	{
 		if (m_textureUploadBuffer.size() < size)
-			m_textureUploadBuffer.resize(size);
+		{
+			try
+			{
+				m_textureUploadBuffer.resize(size);
+			}
+			catch (const std::bad_alloc&)
+			{
+				cemuLog_log(LogType::Force, "[Vulkan] TextureUploadBufferAcquire failed: out of memory requesting {} bytes", size);
+				std::vector<uint8>().swap(m_textureUploadBuffer);
+				return nullptr;
+			}
+		}
 
 		return m_textureUploadBuffer.data();
 	}
 
 	void TextureUploadBufferRelease(uint8* mem)
 	{
+		if (!mem)
+			return;
 		cemu_assert_debug(m_textureUploadBuffer.data() == mem);
 		m_textureUploadBuffer.clear();
+		// Release oversized transient decode capacity (>16 MiB) back to the OS.
+		if (m_textureUploadBuffer.capacity() > 16u * 1024u * 1024u)
+			std::vector<uint8>().swap(m_textureUploadBuffer);
 	}
 
 	VKRSynchronizedRingAllocator& getStagingAllocator() { return m_stagingBuffer; }; // allocator for texture/attribute/uniform uploads

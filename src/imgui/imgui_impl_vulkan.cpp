@@ -442,6 +442,8 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
                     scissor.extent.height = (uint32_t)(clip_rect.w - clip_rect.y);
                     vkCmdSetScissor(command_buffer, 0, 1, &scissor);
 
+                    if (!pcmd->TextureId)
+                        continue;
                     VkDescriptorSet desc_set[1] = { ((ImGuiTexture*)pcmd->TextureId)->descriptor_set };
                     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, g_PipelineLayout, 0, 1, desc_set, 0, NULL);
 
@@ -483,12 +485,24 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
     ImGui_ImplVulkan_InitInfo* v = &g_VulkanInitInfo;
     ImGuiIO& io = ImGui::GetIO();
 
-    unsigned char* pixels;
-    int width, height;
+    unsigned char* pixels = nullptr;
+    int width = 0, height = 0;
     io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
-    size_t upload_size = width*height*4*sizeof(char);
+    if (!pixels || width <= 0 || height <= 0)
+    {
+        cemuLog_log(LogType::Force, "[ImGuiVulkan] Font atlas pixel data unavailable ({}x{}); skipping overlay texture upload", width, height);
+        return false;
+    }
+    const size_t upload_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
 
-    VkResult err;
+    auto failCleanup = [&](const char* stage, VkResult failErr) -> bool {
+        cemuLog_log(LogType::Force, "[ImGuiVulkan] CreateFontsTexture failed at {} (err={}, {}x{}, {:.1f} MiB)",
+            stage, static_cast<int>(failErr), width, height, static_cast<double>(upload_size) / (1024.0 * 1024.0));
+        ImGui_ImplVulkan_DestroyFontsTexture();
+        return false;
+    };
+
+    VkResult err = VK_SUCCESS;
 
     // Create the Image:
     {
@@ -508,16 +522,25 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         err = vkCreateImage(v->Device, &info, v->Allocator, &g_FontImage);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkCreateImage", err);
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(v->Device, g_FontImage, &req);
+        const uint32_t memType = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
+        if (memType == 0xFFFFFFFFu)
+            return failCleanup("FindImageMemoryType", VK_ERROR_OUT_OF_DEVICE_MEMORY);
         VkMemoryAllocateInfo alloc_info = {};
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = req.size;
-        alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
+        alloc_info.memoryTypeIndex = memType;
         err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &g_FontMemory);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkAllocateMemory(image)", err);
         err = vkBindImageMemory(v->Device, g_FontImage, g_FontMemory, 0);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkBindImageMemory", err);
     }
 
     // Create the Image View:
@@ -532,23 +555,9 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
         info.subresourceRange.layerCount = 1;
         err = vkCreateImageView(v->Device, &info, v->Allocator, &g_FontView);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkCreateImageView", err);
     }
-
-    //// Update the Descriptor Set:
-    //{
-    //    VkDescriptorImageInfo desc_image[1] = {};
-    //    desc_image[0].sampler = g_FontSampler;
-    //    desc_image[0].imageView = g_FontView;
-    //    desc_image[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    //    VkWriteDescriptorSet write_desc[1] = {};
-    //    write_desc[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    //    write_desc[0].dstSet = g_DescriptorSet;
-    //    write_desc[0].descriptorCount = 1;
-    //    write_desc[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    //    write_desc[0].pImageInfo = desc_image;
-    //    vkUpdateDescriptorSets(v->Device, 1, write_desc, 0, NULL);
-    //}
-    VkDescriptorSet font_descriptor_set = (VkDescriptorSet)ImGui_ImplVulkan_AddTexture(g_FontSampler, g_FontView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // Create the Upload Buffer:
     {
@@ -559,25 +568,36 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         err = vkCreateBuffer(v->Device, &buffer_info, v->Allocator, &g_UploadBuffer);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkCreateBuffer", err);
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(v->Device, g_UploadBuffer, &req);
         g_BufferMemoryAlignment = (g_BufferMemoryAlignment > req.alignment) ? g_BufferMemoryAlignment : req.alignment;
+        const uint32_t memType = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
+        if (memType == 0xFFFFFFFFu)
+            return failCleanup("FindUploadMemoryType", VK_ERROR_OUT_OF_HOST_MEMORY);
         VkMemoryAllocateInfo alloc_info = {};
         alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         alloc_info.allocationSize = req.size;
-        alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
+        alloc_info.memoryTypeIndex = memType;
         err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &g_UploadBufferMemory);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkAllocateMemory(upload)", err);
         err = vkBindBufferMemory(v->Device, g_UploadBuffer, g_UploadBufferMemory, 0);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkBindBufferMemory", err);
     }
 
     // Upload to Buffer:
     {
-		cemu_assert_debug(upload_size != 0);
+        cemu_assert_debug(upload_size != 0);
         char* map = NULL;
         err = vkMapMemory(v->Device, g_UploadBufferMemory, 0, upload_size, 0, (void**)(&map));
         check_vk_result(err);
+        if (err != VK_SUCCESS || !map)
+            return failCleanup("vkMapMemory", err);
         memcpy(map, pixels, upload_size);
         VkMappedMemoryRange range[1] = {};
         range[0].sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
@@ -586,7 +606,23 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
         err = vkFlushMappedMemoryRanges(v->Device, 1, range);
         check_vk_result(err);
         vkUnmapMemory(v->Device, g_UploadBufferMemory);
+        if (err != VK_SUCCESS)
+            return failCleanup("vkFlushMappedMemoryRanges", err);
     }
+
+    // Allocate descriptor set and wrapper BEFORE recording GPU copy commands so any
+    // failure can destroy Vulkan objects immediately without referencing them in command_buffer.
+    VkDescriptorSet font_descriptor_set = (VkDescriptorSet)ImGui_ImplVulkan_AddTexture(g_FontSampler, g_FontView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (font_descriptor_set == VK_NULL_HANDLE)
+        return failCleanup("ImGui_ImplVulkan_AddTexture", VK_ERROR_OUT_OF_POOL_MEMORY);
+
+    ImGuiTexture* texture = new (std::nothrow) ImGuiTexture();
+    if (!texture)
+    {
+        vkFreeDescriptorSets(v->Device, v->DescriptorPool, 1, &font_descriptor_set);
+        return failCleanup("new ImGuiTexture", VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    texture->descriptor_set = font_descriptor_set;
 
     // Copy to Image:
     {
@@ -626,13 +662,10 @@ bool ImGui_ImplVulkan_CreateFontsTexture(VkCommandBuffer command_buffer)
         vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, use_barrier);
     }
 
-    // Store our identifier
-    //io.Fonts->TexID = (ImTextureID)(intptr_t)g_FontImage;
-
-	auto texture = new ImGuiTexture();
-    texture->descriptor_set = font_descriptor_set;
+    // Store our identifier and release CPU-side font pixel buffers now that the upload buffer owns a copy.
     io.Fonts->TexID = (ImTextureID)texture;
-	
+    io.Fonts->ClearTexData();
+
     return true;
 }
 
@@ -839,6 +872,11 @@ void    ImGui_ImplVulkan_DestroyFontUploadObjects()
     }
 }
 
+bool    ImGui_ImplVulkan_HasFontUploadObjects()
+{
+    return g_UploadBuffer != VK_NULL_HANDLE || g_UploadBufferMemory != VK_NULL_HANDLE;
+}
+
 void    ImGui_ImplVulkan_DestroyDeviceObjects()
 {
     ImGui_ImplVulkan_InitInfo* v = &g_VulkanInitInfo;
@@ -880,7 +918,7 @@ bool    ImGui_ImplVulkan_Init(ImGui_ImplVulkan_InitInfo* info, VkRenderPass rend
 ImTextureID ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image_view, VkImageLayout image_layout) {
     VkResult err;
 
-    VkDescriptorSet descriptor_set;
+    VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     // Create Descriptor Set:
     {
         VkDescriptorSetAllocateInfo alloc_info = {};
@@ -890,6 +928,8 @@ ImTextureID ImGui_ImplVulkan_AddTexture(VkSampler sampler, VkImageView image_vie
         alloc_info.pSetLayouts = &g_DescriptorSetLayout;
         err = vkAllocateDescriptorSets(g_VulkanInitInfo.Device, &alloc_info, &descriptor_set);
         check_vk_result(err);
+        if (err != VK_SUCCESS)
+            return (ImTextureID)nullptr;
     }
 
     // Update the Descriptor Set:
