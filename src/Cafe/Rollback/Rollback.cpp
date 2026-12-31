@@ -1240,6 +1240,18 @@ namespace Rollback
 			g_nextAxCycle = nowCycles + kAxPeriodCycles;
 			g_active.store(true, std::memory_order_seq_cst);
 		}
+		struct ScopedRestoreActive
+		{
+			bool restore = false;
+			~ScopedRestoreActive()
+			{
+				if (restore)
+				{
+					PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
+					g_active.store(false, std::memory_order_seq_cst);
+				}
+			}
+		} restoreActiveGuard{ !wasActive };
 
 		TCL::Rollback_WaitGpuIdle();
 		RollbackGameOpt::OnRollbackArmed();
@@ -1258,13 +1270,29 @@ namespace Rollback
 		g_baseHle.decStart = ppcMainThreadDECCycleStart;
 		g_baseHle.decValue = ppcMainThreadDECCycleValue;
 		g_baseHle.cyclesSince2000Timer = ppcCyclesSince2000TimerClock;
-		CaptureHleBlobs(g_baseHle);
-
-		const bool ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
-		if (!wasActive)
+		bool ok = false;
+		try
+		{
+			CaptureHleBlobs(g_baseHle);
+			ok = g_baseRam.Capture(memory_base, CollectWritableSpans());
+		}
+		catch (const std::bad_alloc& e)
+		{
+			g_baseHle = FrameSnapshot{};
+			cemuLog_log(LogType::Force, "[RollbackBase] CaptureBaseSnapshot failed: out of memory ({})", e.what());
+			ok = false;
+		}
+		catch (const std::exception& e)
+		{
+			g_baseHle = FrameSnapshot{};
+			cemuLog_log(LogType::Force, "[RollbackBase] CaptureBaseSnapshot failed with exception: {}", e.what());
+			ok = false;
+		}
+		if (restoreActiveGuard.restore)
 		{
 			PPCTimer_syncFromVirtualCycles(g_virtualCycles.load(std::memory_order_acquire));
 			g_active.store(false, std::memory_order_seq_cst);
+			restoreActiveGuard.restore = false;
 		}
 		if (!ok)
 			return false;
@@ -1307,8 +1335,21 @@ namespace Rollback
 
 		size_t restoredPages = 0;
 		size_t zeroedPages = 0;
-		if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
+		try
+		{
+			if (!g_baseRam.Restore(memory_base, &restoredPages, &zeroedPages))
+				return false;
+		}
+		catch (const std::bad_alloc& e)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] RestoreBaseSnapshot failed: out of memory ({})", e.what());
 			return false;
+		}
+		catch (const std::exception& e)
+		{
+			cemuLog_log(LogType::Force, "[RollbackBase] RestoreBaseSnapshot failed with exception: {}", e.what());
+			return false;
+		}
 
 		g_simFrame = 0;
 		g_simFrameAtomic.store(0, std::memory_order_release);
@@ -1354,7 +1395,22 @@ namespace Rollback
 		}
 		coreinit::SetSingleThreadSchedulerBypass(!coreinit::__CemuIsMulticoreMode());
 
-		if (g_cow.Init(memory_base, CollectWritableSpans()) == 0)
+		size_t cowPages = 0;
+		try
+		{
+			cowPages = g_cow.Init(memory_base, CollectWritableSpans());
+		}
+		catch (const std::bad_alloc& e)
+		{
+			cemuLog_log(LogType::Force, "[Rollback] EngageGameplayMatchRollback CoW init failed: out of memory ({})", e.what());
+			cowPages = 0;
+		}
+		catch (const std::exception& e)
+		{
+			cemuLog_log(LogType::Force, "[Rollback] EngageGameplayMatchRollback CoW init failed: {}", e.what());
+			cowPages = 0;
+		}
+		if (cowPages == 0)
 			return false;
 
 		g_simFrame = 0;

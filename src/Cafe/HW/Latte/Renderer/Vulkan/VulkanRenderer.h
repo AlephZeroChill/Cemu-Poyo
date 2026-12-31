@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VKRDeferredImguiDelete.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
 #include "util/math/vector2.h"
@@ -464,6 +465,7 @@ private:
 	void SetHasDefinedRenderTargetImage(bool mainWindow, bool defined);
 
 	VkRenderPass m_imguiRenderPass = VK_NULL_HANDLE;
+	uint64 m_imguiFontUploadCmdBufId = 0;
 
 	VkDescriptorPool m_descriptorPool;
 
@@ -562,6 +564,7 @@ private:
 	ImTextureID GenerateTexture(const std::vector<uint8>& data, const Vector2i& size) override;
 	void DeleteTexture(ImTextureID id) override;
 	void DeleteFontTextures() override;
+	void ProcessDeferredImguiTextureDeletes(bool forceDrainAfterIdle = false) noexcept;
 	bool BeginFrame(bool mainWindow) override;
 
 	bool UseTFViaSSBO() const override
@@ -710,6 +713,7 @@ private:
 
 	uint64 m_numSubmittedCmdBuffers{};
 	uint64 m_countCommandBufferFinished{};
+	std::vector<VKRDeferredImguiDelete::Entry> m_deferredImguiTextureDeletes;
 	bool m_cmdBufferRecording{ false };
 	std::atomic<bool> m_deviceLost{ false };
 

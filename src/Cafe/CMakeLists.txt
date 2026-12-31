@@ -573,6 +573,7 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h
     HW/Latte/Renderer/Vulkan/TextureReadbackVk.cpp
     HW/Latte/Renderer/Vulkan/VKRBase.h
+    HW/Latte/Renderer/Vulkan/VKRDeferredImguiDelete.h
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.cpp
     HW/Latte/Renderer/Vulkan/VKRMemoryManager.h
     HW/Latte/Renderer/Vulkan/VKRUploadBufferFallback.h

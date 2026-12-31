@@ -1,14 +1,22 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+
 class StringBuf
 {
 public:
 	StringBuf(uint32 bufferSize)
 	{
-		this->str = (uint8*)malloc(bufferSize + 4);
-		this->allocated = true;
+		const size_t allocSize = static_cast<size_t>(bufferSize) + 4u;
+		this->str = (uint8*)malloc(allocSize);
+		this->allocated = (this->str != nullptr);
 		this->length = 0;
-		this->limit = bufferSize;
+		this->limit = this->str ? bufferSize : 0u;
+		if (this->str)
+			this->str[0] = '\0';
 	}
 
 	~StringBuf()
@@ -17,45 +25,71 @@ public:
 			free(this->str);
 	}
 
+	bool isValid() const
+	{
+		return this->str != nullptr;
+	}
+
 	template<typename TFmt, typename ... TArgs>
 	void addFmt(const TFmt& format, TArgs&&... args)
 	{
-		auto r = fmt::vformat_to_n((char*)(this->str + this->length), (size_t)(this->limit - this->length), fmt::detail::to_string_view(format), fmt::make_format_args(args...));
+		if (!this->str)
+			return;
+		const auto sv = fmt::detail::to_string_view(format);
+		auto fmtArgs = fmt::make_format_args(args...);
+		const size_t avail = (this->limit > this->length) ? static_cast<size_t>(this->limit - this->length) : 0u;
+		auto r = fmt::vformat_to_n((char*)(this->str + this->length), avail, sv, fmtArgs);
+		if (r.size >= avail)
+		{
+			const size_t needed = static_cast<size_t>(this->length) + r.size + 1u;
+			if (!ensureCapacity(needed))
+			{
+				const size_t written = (avail > 0u) ? std::min<size_t>(r.size, avail - 1u) : 0u;
+				this->length += (uint32)written;
+				this->str[this->length] = '\0';
+				return;
+			}
+			const size_t newAvail = static_cast<size_t>(this->limit - this->length);
+			r = fmt::vformat_to_n((char*)(this->str + this->length), newAvail, sv, fmtArgs);
+		}
 		this->length += (uint32)r.size;
+		this->str[this->length] = '\0';
 	}
 
 	void add(const char* appendedStr)
 	{
-		const char* outputStart = (char*)(this->str + this->length);
-		char* output = (char*)outputStart;
-		const char* outputEnd = (char*)(this->str + this->limit - 1);
-		while (output < outputEnd)
-		{
-			char c = *appendedStr;
-			if (c == '\0')
-				break;
-			*output = c;
-			appendedStr++;
-			output++;
-		}
-		this->length += (uint32)(output - outputStart);
-		*output = '\0';
+		if (!this->str || !appendedStr)
+			return;
+		const size_t copyLen = std::strlen(appendedStr);
+		if (copyLen == 0u)
+			return;
+		add(std::string_view(appendedStr, copyLen));
 	}
 
 	void add(std::string_view appendedStr)
 	{
-		size_t copyLen = appendedStr.size();
-		if (this->length + copyLen + 1 >= this->limit)
-			_reserve(std::max<uint32>(this->length + copyLen + 64, this->limit + this->limit / 2));
+		if (!this->str)
+			return;
+		const size_t copyLen = appendedStr.size();
+		if (copyLen == 0u)
+			return;
+		const size_t needed = static_cast<size_t>(this->length) + copyLen + 1u;
+		if (needed > this->limit)
+		{
+			if (!ensureCapacity(needed))
+				return;
+		}
 		char* outputStart = (char*)(this->str + this->length);
-		std::copy(appendedStr.data(), appendedStr.data() + copyLen, outputStart);
-		length += copyLen;
+		std::memcpy(outputStart, appendedStr.data(), copyLen);
+		this->length += (uint32)copyLen;
 		outputStart[copyLen] = '\0';
 	}
 
 	void reset()
 	{
 		length = 0;
+		if (this->str)
+			this->str[0] = '\0';
 	}
 
 	uint32 getLen() const
@@ -65,25 +99,49 @@ public:
 
 	const char* c_str() const
 	{
+		if (!this->str)
+			return "";
 		str[length] = '\0';
 		return (const char*)str;
 	}
 
 	void shrink_to_fit()
 	{
-		if (!this->allocated)
+		if (!this->allocated || !this->str)
 			return;
-		uint32 newLimit = this->length;
-		this->str = (uint8*)realloc(this->str, newLimit + 4);
+		const uint32 newLimit = this->length;
+		uint8* resized = (uint8*)realloc(this->str, static_cast<size_t>(newLimit) + 4u);
+		if (!resized)
+			return;
+		this->str = resized;
 		this->limit = newLimit;
+		this->str[this->length] = '\0';
 	}
 
 private:
-	void _reserve(uint32 newLimit)
+	bool ensureCapacity(size_t needed)
+	{
+		if (needed <= this->limit)
+			return true;
+		if (!this->allocated)
+			return false;
+		constexpr size_t kMaxLimit = static_cast<size_t>(std::numeric_limits<uint32>::max() - 8u);
+		if (needed > kMaxLimit)
+			return false;
+		const size_t grown = std::max<size_t>(needed + 64u, static_cast<size_t>(this->limit) + static_cast<size_t>(this->limit) / 2u);
+		const uint32 newLimit = static_cast<uint32>(std::min<size_t>(grown, kMaxLimit));
+		return _reserve(newLimit);
+	}
+
+	bool _reserve(uint32 newLimit)
 	{
 		cemu_assert_debug(newLimit > length);
-		this->str = (uint8*)realloc(this->str, newLimit + 4);
+		uint8* resized = (uint8*)realloc(this->str, static_cast<size_t>(newLimit) + 4u);
+		if (!resized)
+			return false;
+		this->str = resized;
 		this->limit = newLimit;
+		return true;
 	}
 
 	uint8*	str;
