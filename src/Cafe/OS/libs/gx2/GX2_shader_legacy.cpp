@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Core/LattePM4.h"
 
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "GX2.h"
 #include "GX2_Command.h"
 #include "GX2_Shader.h"
@@ -47,6 +48,11 @@ void gx2Export_GX2SetPixelShader(PPCInterpreter_t* hCPU)
 		FrameTelemetry::OnShaderBound('P', hCPU->gpr[3],
 			shaderProgramAddr, memory_virtualToPhysical(shaderProgramAddr), shaderProgramSize,
 			memory_getPointerFromVirtualOffset(shaderProgramAddr), GX2::GX2GetDisplayListWriteStatus());
+	}
+
+	if (shaderProgramAddr != MPTR_NULL && shaderProgramSize != 0)
+	{
+		LatteShader_PrecompilePixelShader(pixelShader, (const uint8*)memory_getPointerFromVirtualOffset(shaderProgramAddr), shaderProgramSize, GX2::GX2GetDisplayListWriteStatus());
 	}
 
 	gx2WriteGather_submit(

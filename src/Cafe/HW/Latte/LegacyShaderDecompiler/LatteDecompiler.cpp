@@ -1110,7 +1110,8 @@ void LatteDecompiler_DecompileVertexShader(uint64 shaderBaseHash, uint32* contex
 {
 	cemu_assert_debug(fetchShader || options.stateIndependentMode);
 	cemu_assert_debug((programSize & 3) == 0);
-	performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
 	// prepare decompiler context
 	LatteDecompilerShaderContext shaderContext = { 0 };
 	LatteDecompiler_InitContext(shaderContext, options, output, LatteConst::ShaderType::Vertex, shaderBaseHash, contextRegisters);
@@ -1129,7 +1130,8 @@ void LatteDecompiler_DecompileVertexShader(uint64 shaderBaseHash, uint32* contex
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
-	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 
 void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, uint8* gsCopyProgramData, uint32 gsCopyProgramSize, uint32 vsRingParameterCount, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
@@ -1169,7 +1171,8 @@ void LatteDecompiler_DecompileGeometryShader(uint64 shaderBaseHash, uint32* cont
 void LatteDecompiler_DecompilePixelShader(uint64 shaderBaseHash, uint32* contextRegisters, uint8* programData, uint32 programSize, LatteDecompilerOptions& options, LatteDecompilerOutput_t* output)
 {
 	cemu_assert_debug((programSize & 3) == 0);
-	performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.beginMeasuring();
 	// prepare decompiler context
 	LatteDecompilerShaderContext shaderContext = { 0 };
 	LatteDecompiler_InitContext(shaderContext, options, output, LatteConst::ShaderType::Pixel, shaderBaseHash, contextRegisters);
@@ -1192,7 +1195,8 @@ void LatteDecompiler_DecompilePixelShader(uint64 shaderBaseHash, uint32* context
 	}
 	// parse & compile
 	_LatteDecompiler_Process(&shaderContext, programData, programSize);
-	performanceMonitor.gpuTime_shaderCreate.endMeasuring();
+	if (!options.stateIndependentMode)
+		performanceMonitor.gpuTime_shaderCreate.endMeasuring();
 }
 
 void LatteDecompiler_cleanup(LatteDecompilerShaderContext* shaderContext)

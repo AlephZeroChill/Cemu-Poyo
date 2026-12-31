@@ -15,6 +15,7 @@
 #include "Cafe/HW/Latte/Core/LatteBufferCache.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Core/LatteOverlay.h"
+#include "Cafe/HW/Latte/Core/LatteShader.h"
 
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 
@@ -3195,6 +3196,9 @@ void VulkanRenderer::Shutdown()
 		}
 	}
 	// stop compilation threads
+	LatteShader_StopPrecompileThread();
+	if (m_gplCache)
+		m_gplCache->StopWorkers();
 	RendererShaderVk::Shutdown();
 	PipelineCompiler::CompileThreadPool_Stop();
 

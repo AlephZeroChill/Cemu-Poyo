@@ -4,6 +4,7 @@
 #include "GX2_Shader.h"
 #include "GX2_Misc.h"
 #include "Cafe/HW/Latte/Core/FrameTelemetry.h"
+#include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/OS/libs/coreinit/coreinit_Misc.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
 #include "Cafe/HW/Latte/Core/LattePM4.h"
@@ -360,6 +361,11 @@ namespace GX2
 			FrameTelemetry::OnShaderBound('V', memory_getVirtualOffsetFromPointer(vertexShader),
 				shaderProgramAddr, memory_virtualToPhysical(shaderProgramAddr), shaderProgramSize,
 				memory_getPointerFromVirtualOffset(shaderProgramAddr), GX2GetDisplayListWriteStatus());
+		}
+
+		if (shaderProgramAddr != MPTR_NULL && shaderProgramSize != 0 && vertexShader->shaderMode != GX2_SHADER_MODE::GEOMETRY_SHADER)
+		{
+			LatteShader_PrecompileVertexShader(vertexShader, (const uint8*)memory_getPointerFromVirtualOffset(shaderProgramAddr), shaderProgramSize, GX2GetDisplayListWriteStatus());
 		}
 
 		if (vertexShader->shaderMode == GX2_SHADER_MODE::GEOMETRY_SHADER)

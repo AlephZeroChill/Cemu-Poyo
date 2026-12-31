@@ -185,9 +185,13 @@ VulkanGplCache::VulkanGplCache(VulkanRenderer* renderer)
 	uint32 numThreads = std::clamp<uint32>(std::thread::hardware_concurrency() / 2, 2, 6);
 	if (m_renderer->GetDisableMultithreadedCompilation())
 		numThreads = 1;
+	uint32 urgentOnlyWorkers = (numThreads >= 4) ? 2u : ((numThreads >= 2) ? 1u : 0u);
 	m_workers.reserve(numThreads);
 	for (uint32 i = 0; i < numThreads; i++)
-		m_workers.emplace_back(&VulkanGplCache::WorkerThreadFunc, this);
+	{
+		int maxPrio = (i < urgentOnlyWorkers) ? (int)GplCompilePriority::Bound : (int)GplCompilePriority::Load;
+		m_workers.emplace_back(&VulkanGplCache::WorkerThreadFunc, this, maxPrio);
+	}
 }
 
 VulkanGplCache::~VulkanGplCache()
@@ -376,21 +380,27 @@ uint64 VulkanGplCache::CalculateLinkedPipelineHash(
 	return h;
 }
 
-void VulkanGplCache::WorkerThreadFunc()
+void VulkanGplCache::WorkerThreadFunc(int maxPriority)
 {
-	SetThreadName("vkGplComp");
+	SetThreadName(maxPriority <= (int)GplCompilePriority::Bound ? "vkGplUrgent" : "vkGplComp");
 	while (true)
 	{
 		StageLibrary* job = nullptr;
 		{
 			std::unique_lock<std::mutex> lock(m_queueMtx);
 			m_queueCv.wait(lock, [&]() {
-				return m_stopWorkers.load(std::memory_order_acquire) ||
-					!m_queues[0].empty() || !m_queues[1].empty() || !m_queues[2].empty();
+				if (m_stopWorkers.load(std::memory_order_acquire))
+					return true;
+				for (int p = 0; p <= maxPriority; p++)
+				{
+					if (!m_queues[p].empty())
+						return true;
+				}
+				return false;
 			});
 			if (m_stopWorkers.load(std::memory_order_acquire))
 				return;
-			for (int p = 0; p < 3; p++)
+			for (int p = 0; p <= maxPriority; p++)
 			{
 				if (!m_queues[p].empty())
 				{
@@ -415,7 +425,10 @@ void VulkanGplCache::EnqueueStage(StageLibrary* lib, GplCompilePriority prio)
 		std::lock_guard<std::mutex> lock(m_queueMtx);
 		m_queues[(uint8)prio].push_back(lib);
 	}
-	m_queueCv.notify_one();
+	if (prio <= GplCompilePriority::Bound)
+		m_queueCv.notify_all();
+	else
+		m_queueCv.notify_one();
 }
 
 void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread)
@@ -711,6 +724,7 @@ VulkanGplCache::StageLibrary* VulkanGplCache::GetOrCreateVsLibrary(LatteDecompil
 			lib->isVertex = true;
 			lib->zClipEnable = zClipEnable;
 			lib->robustBufferAccess = robustBufferAccess;
+			lib->createdByPrecompile = (prio != GplCompilePriority::Draw);
 			lib->vkShader = (RendererShaderVk*)vertexShader->shader;
 			lib->debugBaseHash = vertexShader->baseHash;
 			lib->debugAuxHash = vertexShader->auxHash;
@@ -764,6 +778,7 @@ VulkanGplCache::StageLibrary* VulkanGplCache::GetOrCreatePsLibrary(LatteDecompil
 			lib = up.get();
 			lib->isVertex = false;
 			lib->robustBufferAccess = robustBufferAccess;
+			lib->createdByPrecompile = (prio != GplCompilePriority::Draw);
 			lib->vkShader = pixelShader ? (RendererShaderVk*)pixelShader->shader : nullptr;
 			lib->debugBaseHash = key.baseHash;
 			lib->debugAuxHash = key.auxHash;
@@ -801,9 +816,15 @@ void VulkanGplCache::QueueStagePrecompile(LatteDecompilerShader* shader, bool zC
 		return;
 	bool robust = (shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK || shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CFILE);
 	if (shader->shaderType == LatteConst::ShaderType::Vertex)
+	{
+		m_precompQueuedVS.fetch_add(1, std::memory_order_relaxed);
 		GetOrCreateVsLibrary(shader, zClipEnable, robust, priority);
+	}
 	else if (shader->shaderType == LatteConst::ShaderType::Pixel)
+	{
+		m_precompQueuedPS.fetch_add(1, std::memory_order_relaxed);
 		GetOrCreatePsLibrary(shader, robust, priority);
+	}
 }
 
 VkPipelineLayout VulkanGplCache::GetOrCreateLinkedPipelineLayout(VkDescriptorSetLayout vsDsl, VkDescriptorSetLayout psDsl)
@@ -1113,6 +1134,26 @@ PipelineInfo* VulkanGplCache::GetOrLinkPipeline(
 	auto vsState = vsLib->state.load(std::memory_order_acquire);
 	auto psState = psLib->state.load(std::memory_order_acquire);
 
+	auto recordFirstDraw = [&](StageLibrary* lib, StageLibrary::State st) {
+		if (lib->seenByDraw)
+			return;
+		lib->seenByDraw = true;
+		if (lib->createdByPrecompile)
+		{
+			if (st == StageLibrary::State::Ready)
+				m_firstDrawPrecompReady.fetch_add(1, std::memory_order_relaxed);
+			else
+				m_firstDrawPrecompInFlight.fetch_add(1, std::memory_order_relaxed);
+		}
+		else
+		{
+			m_firstDrawNotPrecomp.fetch_add(1, std::memory_order_relaxed);
+		}
+	};
+	recordFirstDraw(vsLib, vsState);
+	if (pixelShader)
+		recordFirstDraw(psLib, psState);
+
 	if (vsState != StageLibrary::State::Ready || psState != StageLibrary::State::Ready)
 	{
 		if (vsState == StageLibrary::State::Failed || psState == StageLibrary::State::Failed)
@@ -1204,10 +1245,15 @@ void VulkanGplCache::LogStats(bool force)
 	double lnkAvgUs = linked ? (double)m_linkTotalUs.load(std::memory_order_relaxed) / (double)linked : 0.0;
 
 	cemuLog_log(LogType::Force,
-		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
+		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
 		vsC, vsAvgMs, psC, psAvgMs, viC, viAvgUs, foC, foAvgUs, linked, lnkAvgUs,
 		m_asyncSkipped.load(std::memory_order_relaxed),
 		m_syncWaits.load(std::memory_order_relaxed),
+		m_precompQueuedVS.load(std::memory_order_relaxed),
+		m_precompQueuedPS.load(std::memory_order_relaxed),
+		m_firstDrawPrecompReady.load(std::memory_order_relaxed),
+		m_firstDrawPrecompInFlight.load(std::memory_order_relaxed),
+		m_firstDrawNotPrecomp.load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::UseGpl].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::GeometryShader].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::Rects].load(std::memory_order_relaxed),

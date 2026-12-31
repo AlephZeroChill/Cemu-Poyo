@@ -7,6 +7,9 @@ void LatteSHRC_UnloadAll();
 
 bool LatteShader_IsStatelessModeEnabled();
 LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap();
+void LatteShader_PrecompileVertexShader(const struct GX2VertexShader* vertexShader, const uint8* programData, uint32 programSize, bool inDisplayList);
+void LatteShader_PrecompilePixelShader(const struct _GX2PixelShader* pixelShader, const uint8* programData, uint32 programSize, bool inDisplayList);
+void LatteShader_StopPrecompileThread();
 
 void LatteSHRC_ResetCachedShaderHash();
 LatteFetchShader* LatteSHRC_GetOrCreateFetchShader();

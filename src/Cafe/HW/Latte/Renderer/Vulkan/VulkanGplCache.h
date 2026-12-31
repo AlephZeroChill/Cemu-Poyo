@@ -110,6 +110,8 @@ private:
 		bool isVertex{ false };
 		bool zClipEnable{ true };
 		bool robustBufferAccess{ false };
+		bool createdByPrecompile{ false };
+		bool seenByDraw{ false };
 		RendererShaderVk* vkShader{ nullptr };
 		uint64 debugBaseHash{ 0 };
 		uint64 debugAuxHash{ 0 };
@@ -202,7 +204,7 @@ private:
 		size_t operator()(const LinkedLayoutKey& k) const noexcept;
 	};
 
-	void WorkerThreadFunc();
+	void WorkerThreadFunc(int maxPriority);
 	void EnqueueStage(StageLibrary* lib, GplCompilePriority prio);
 	void CompileStageInternal(StageLibrary* lib, bool isRenderThread);
 	void WaitOrCompileStageSync(StageLibrary* lib);
@@ -247,5 +249,10 @@ private:
 	std::atomic<uint64> m_linkTotalUs{ 0 };
 	std::atomic<uint64> m_asyncSkipped{ 0 };
 	std::atomic<uint64> m_syncWaits{ 0 };
+	std::atomic<uint64> m_precompQueuedVS{ 0 };
+	std::atomic<uint64> m_precompQueuedPS{ 0 };
+	std::atomic<uint64> m_firstDrawPrecompReady{ 0 };
+	std::atomic<uint64> m_firstDrawPrecompInFlight{ 0 };
+	std::atomic<uint64> m_firstDrawNotPrecomp{ 0 };
 	uint64 m_lastLoggedTotal{ 0 };
 };
