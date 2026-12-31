@@ -306,6 +306,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &vertexAttributeDivisorFeature;
 	}
 
+	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeature{};
+	if (m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		dynamicRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+		dynamicRenderingFeature.pNext = prevStruct;
+		prevStruct = &dynamicRenderingFeature;
+	}
+
 	VkPhysicalDeviceFeatures2 physicalDeviceFeatures2{};
 	physicalDeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 	physicalDeviceFeatures2.pNext = prevStruct;
@@ -377,6 +385,8 @@ void VulkanRenderer::GetDeviceFeatures()
 		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor == VK_TRUE &&
 		vertexAttributeDivisorProperties.supportsNonZeroFirstInstance == VK_TRUE &&
 		vertexAttributeDivisorProperties.maxVertexAttribDivisor >= 0xFFFF;
+	if (m_featureControl.deviceExtensions.dynamic_rendering)
+		m_featureControl.deviceExtensions.dynamic_rendering = dynamicRenderingFeature.dynamicRendering == VK_TRUE;
 	if (m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
 		m_featureControl.deviceExtensions.attachment_feedback_loop_layout = attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout == VK_TRUE;
 	if (m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state && m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
@@ -790,6 +800,16 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		vertexAttributeDivisorFeature.vertexAttributeInstanceRateDivisor = VK_TRUE;
 	}
 
+	// enable VK_KHR_dynamic_rendering
+	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeature{};
+	if (m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		dynamicRenderingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR;
+		dynamicRenderingFeature.pNext = deviceExtensionFeatures;
+		deviceExtensionFeatures = &dynamicRenderingFeature;
+		dynamicRenderingFeature.dynamicRendering = VK_TRUE;
+	}
+
 	std::vector<const char*> used_extensions;
 	VkDeviceCreateInfo createInfo = CreateDeviceCreateInfo(queueCreateInfos, deviceFeatures, deviceExtensionFeatures, used_extensions);
 
@@ -843,7 +863,7 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 	swapchain_createDescriptorSetLayout();
 
 	// extension info
-	// cemuLog_log(LogType::Force, "VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering?"supported":"not supported");
+	cemuLog_log(LogType::Force, "Vulkan: VK_KHR_dynamic_rendering: {}", m_featureControl.deviceExtensions.dynamic_rendering ? "enabled" : "disabled");
 
 	void* bufferPtr;
 	// init ringbuffer for uniform vars
@@ -1768,7 +1788,10 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.external_memory_host = isExtensionAvailable(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 	info.deviceExtensions.synchronization2 = isExtensionAvailable(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
-	info.deviceExtensions.dynamic_rendering = false; // isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+	bool requestDynamicRendering = GetConfig().vk_dynamic_rendering.GetValue();
+	if (const char* envDyn = std::getenv("CEMU_VK_DYNAMIC_RENDERING"); envDyn && *envDyn)
+		requestDynamicRendering = (envDyn[0] != '0');
+	info.deviceExtensions.dynamic_rendering = requestDynamicRendering && isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -5575,7 +5598,7 @@ void VKRObjectSampler::DestroyCache()
 	s_samplerCache.clear();
 }
 
-VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount)
+VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount, bool createVkRenderPass)
 {
 	VulkanRenderer* vkRenderer = VulkanRenderer::GetInstance();
 	bool useAttachmentFeedbackLoop = vkRenderer->UseAttachmentFeedbackLoop();
@@ -5629,6 +5652,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 
 		numColorAttachments = i + 1;
 	}
+	m_colorAttachmentCount = static_cast<uint32>(numColorAttachments);
 
 	VkAttachmentReference depth_stencil_attachments_references{};
 	bool hasDepthStencilAttachment = false;
@@ -5636,6 +5660,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 	{
 		depth_stencil_attachments_references.attachment = VK_ATTACHMENT_UNUSED;
 		m_depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+		m_hasStencilAttachment = false;
 	}
 	else
 	{
@@ -5643,6 +5668,7 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		depth_stencil_attachments_references.attachment = (uint32)attachments_descriptions.size();
 		depth_stencil_attachments_references.layout = attachmentLayout;
 		m_depthAttachmentFormat = attachmentInfo.depthAttachment.format;
+		m_hasStencilAttachment = attachmentInfo.depthAttachment.hasStencil;
 
 		VkAttachmentDescription entry{};
 		entry.format = attachmentInfo.depthAttachment.format;
@@ -5663,6 +5689,9 @@ VKRObjectRenderPass::VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint3
 		entry.finalLayout = attachmentLayout;
 		attachments_descriptions.emplace_back(entry);
 	}
+
+	if (!createVkRenderPass)
+		return;
 
 	// todo - use numColorAttachments instead of .size() or colorAttachmentCount (needs adjusting in many places)
 

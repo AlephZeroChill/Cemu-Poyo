@@ -189,12 +189,24 @@ public:
 		return m_depthAttachmentFormat;
 	}
 
+	uint32 GetColorAttachmentCount() const
+	{
+		return m_colorAttachmentCount;
+	}
+
+	bool HasStencilAttachment() const
+	{
+		return m_hasStencilAttachment;
+	}
+
 public:
-	VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount = Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS);
+	VKRObjectRenderPass(AttachmentInfo_t& attachmentInfo, sint32 colorAttachmentCount = Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS, bool createVkRenderPass = true);
 	~VKRObjectRenderPass() override;
 	VkRenderPass m_renderPass{ VK_NULL_HANDLE };
 	VkFormat m_colorAttachmentFormat[Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS];
+	uint32 m_colorAttachmentCount{ 0 };
 	VkFormat m_depthAttachmentFormat;
+	bool m_hasStencilAttachment{ false };
 	uint64 m_hashForPipeline; // helper var. Holds hash of all the renderpass creation parameters (mainly the formats) that affect the pipeline state
 };
 

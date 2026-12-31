@@ -681,8 +681,11 @@ void PipelineCompiler::InitBlendState(const LatteContextRegister& latteRegister,
 		}
 	}
 
-	colorBlending.attachmentCount = colorBlendAttachments.size();
-	colorBlending.pAttachments = colorBlendAttachments.data();
+	if (VulkanRenderer::GetInstance()->m_featureControl.deviceExtensions.dynamic_rendering)
+		colorBlending.attachmentCount = renderPassObj->GetColorAttachmentCount();
+	else
+		colorBlending.attachmentCount = colorBlendAttachments.size();
+	colorBlending.pAttachments = colorBlending.attachmentCount ? colorBlendAttachments.data() : nullptr;
 
 	// we use VK_DYNAMIC_STATE_BLEND_CONSTANTS, the blend constants here don't matter
 	colorBlending.blendConstants[0] = 0;
@@ -963,7 +966,7 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 	pipelineInfo.pMultisampleState = &multisampling;
 	pipelineInfo.pColorBlendState = &colorBlending;
 	pipelineInfo.layout = m_pipelineLayout;
-	pipelineInfo.renderPass = m_renderPassObj->m_renderPass;
+	pipelineInfo.renderPass = vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering ? VK_NULL_HANDLE : m_renderPassObj->m_renderPass;
 	pipelineInfo.pDepthStencilState = &depthStencilState;
 	pipelineInfo.subpass = 0;
 	pipelineInfo.basePipelineHandle = nullptr;
@@ -972,6 +975,19 @@ bool PipelineCompiler::Compile(bool forceCompile, bool isRenderThread, bool show
 		pipelineInfo.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
 
 	void* prevStruct = nullptr;
+
+	VkPipelineRenderingCreateInfoKHR pipelineRenderingInfo{};
+	if (vkRenderer->m_featureControl.deviceExtensions.dynamic_rendering)
+	{
+		pipelineRenderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+		pipelineRenderingInfo.pNext = prevStruct;
+		pipelineRenderingInfo.viewMask = 0;
+		pipelineRenderingInfo.colorAttachmentCount = m_renderPassObj->GetColorAttachmentCount();
+		pipelineRenderingInfo.pColorAttachmentFormats = pipelineRenderingInfo.colorAttachmentCount ? m_renderPassObj->m_colorAttachmentFormat : nullptr;
+		pipelineRenderingInfo.depthAttachmentFormat = m_renderPassObj->GetDepthFormat();
+		pipelineRenderingInfo.stencilAttachmentFormat = m_renderPassObj->HasStencilAttachment() ? m_renderPassObj->GetDepthFormat() : VK_FORMAT_UNDEFINED;
+		prevStruct = &pipelineRenderingInfo;
+	}
 
 	VkPipelineCreationFeedbackCreateInfoEXT creationFeedbackInfo;
 	VkPipelineCreationFeedbackEXT creationFeedback;

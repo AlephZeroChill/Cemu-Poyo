@@ -36,7 +36,19 @@ void CachedFBOVk::CreateRenderPass()
 		attachmentInfo.depthAttachment.viewObj = nullptr;
 	}
 
-	m_vkrObjRenderPass = new VKRObjectRenderPass(attachmentInfo);
+	const bool useDynamicRendering = VulkanRenderer::GetInstance()->UseDynamicRendering();
+	m_vkrObjRenderPass = new VKRObjectRenderPass(attachmentInfo, Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS, !useDynamicRendering);
+	if (useDynamicRendering)
+	{
+		// Hold attachment view references so flagForCurrentCommandBuffer() keeps image views alive without a VkFramebuffer.
+		for (int i = 0; i < 8; ++i)
+		{
+			if (attachmentInfo.colorAttachment[i].viewObj)
+				m_vkrObjRenderPass->addRef(attachmentInfo.colorAttachment[i].viewObj);
+		}
+		if (attachmentInfo.depthAttachment.viewObj)
+			m_vkrObjRenderPass->addRef(attachmentInfo.depthAttachment.viewObj);
+	}
 }
 
 CachedFBOVk::~CachedFBOVk()
@@ -44,10 +56,16 @@ CachedFBOVk::~CachedFBOVk()
 	while (!m_usedByPipelines.empty())
 		delete m_usedByPipelines[0];
 	auto vkr = VulkanRenderer::GetInstance();
-	vkr->ReleaseDestructibleObject(m_vkrObjFramebuffer);
-	m_vkrObjFramebuffer = nullptr;
-	vkr->ReleaseDestructibleObject(m_vkrObjRenderPass);
-	m_vkrObjRenderPass = nullptr;
+	if (m_vkrObjFramebuffer)
+	{
+		vkr->ReleaseDestructibleObject(m_vkrObjFramebuffer);
+		m_vkrObjFramebuffer = nullptr;
+	}
+	if (m_vkrObjRenderPass)
+	{
+		vkr->ReleaseDestructibleObject(m_vkrObjRenderPass);
+		m_vkrObjRenderPass = nullptr;
+	}
 }
 
 VKRObjectTextureView* CachedFBOVk::GetColorBufferImageView(uint32 index)
@@ -76,6 +94,10 @@ VKRObjectTextureView* CachedFBOVk::GetDepthStencilBufferImageView(bool& hasStenc
 
 void CachedFBOVk::CreateFramebuffer()
 {
+	m_extend = { (uint32)m_size.x, (uint32)m_size.y };
+	if (VulkanRenderer::GetInstance()->UseDynamicRendering())
+		return;
+
 	std::array<VKRObjectTextureView*, 9> imageViews{};
 	int imageViewIndex = 0;
 	for (uint32 i = 0; i < 8; ++i)

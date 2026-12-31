@@ -9,6 +9,7 @@ public:
 	CachedFBOVk(uint64 key, VkDevice device)
 		: LatteCachedFBO(key), m_device(device)
 	{
+		m_extend = { (uint32)m_size.x, (uint32)m_size.y };
 		CreateRenderPass();
 		CreateFramebuffer();
 		InitDynamicRenderingData();

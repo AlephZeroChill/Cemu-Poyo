@@ -205,7 +205,8 @@ VKRObjectRenderPass* __CreateTemporaryRenderPass(const LatteDecompilerShader* pi
 		attachmentInfo.depthAttachment.isPresent = false;
 	}
 
-	return new VKRObjectRenderPass(attachmentInfo);
+	const bool useDynamicRendering = VulkanRenderer::GetInstance()->UseDynamicRendering();
+	return new VKRObjectRenderPass(attachmentInfo, Latte::GPU_LIMITS::NUM_COLOR_ATTACHMENTS, !useDynamicRendering);
 }
 
 void VulkanPipelineStableCache::LoadPipelineFromCache(std::span<uint8> fileData)

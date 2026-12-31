@@ -1062,6 +1062,13 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			&& m_state.m_curRenderpassSelfDependencyInfo.GetAspectMask() == VK_IMAGE_ASPECT_COLOR_BIT)
 			return;
 
+		// Without VK_KHR_dynamic_rendering_local_read, pipeline barriers are forbidden inside vkCmdBeginRendering.
+		if (m_featureControl.deviceExtensions.dynamic_rendering && m_state.activeRenderpassFBO != nullptr)
+		{
+			draw_endRenderPass();
+			withinFeedbackLoopRenderPass = false;
+		}
+
 		VkMemoryBarrier memoryBarrier{};
 		memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 		memoryBarrier.srcAccessMask = 0;
@@ -1231,29 +1238,37 @@ void VulkanRenderer::draw_setRenderPass()
 	auto vkObjRenderPass = fboVk->GetRenderPassObj();
 	auto vkObjFramebuffer = fboVk->GetFramebufferObj();
 
-	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
+	const bool useDynamicRendering = m_featureControl.deviceExtensions.dynamic_rendering;
+	bool feedbackLoopHandlesSelfDependency = !useDynamicRendering && UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
 	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
 
+	bool syncedInputTextures = false;
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
 		if (m_state.descriptorSetsChanged || feedbackLoopHandlesSelfDependency)
-			sync_inputTexturesChanged(feedbackLoopHandlesSelfDependency);
-		if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 		{
-			m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
-			vkCmdSetAttachmentFeedbackLoopEnableEXT(m_state.currentCommandBuffer, currentSelfDependencyInfo.GetAspectMask());
+			sync_inputTexturesChanged(feedbackLoopHandlesSelfDependency);
+			syncedInputTextures = true;
 		}
-		return;
+		if (m_state.activeRenderpassFBO == fboVk)
+		{
+			if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
+			{
+				m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
+				vkCmdSetAttachmentFeedbackLoopEnableEXT(m_state.currentCommandBuffer, currentSelfDependencyInfo.GetAspectMask());
+			}
+			return;
+		}
 	}
 	draw_endRenderPass();
 	fboVk->PrepareUninitializedAttachments(this);
-	if (m_state.descriptorSetsChanged)
+	if (!syncedInputTextures && m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
 	sync_RenderPassLoadTextures(fboVk);
 
-	if (m_featureControl.deviceExtensions.dynamic_rendering)
+	if (useDynamicRendering)
 	{
 		vkCmdBeginRenderingKHR(m_state.currentCommandBuffer, fboVk->GetRenderingInfo());
 	}
@@ -1281,7 +1296,8 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	vkObjRenderPass->flagForCurrentCommandBuffer();
-	vkObjFramebuffer->flagForCurrentCommandBuffer();
+	if (vkObjFramebuffer)
+		vkObjFramebuffer->flagForCurrentCommandBuffer();
 
 	performanceMonitor.vk.numBeginRenderpassPerFrame.increment();
 }
