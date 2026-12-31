@@ -385,3 +385,7 @@ if(CEMU_BUILD_TESTS AND WIN32)
 endif()
 
 add_subdirectory(src)
+
+if(CEMU_BUILD_TESTS)
+	add_subdirectory(tests/shader_harness)
+endif()
