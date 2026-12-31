@@ -373,6 +373,14 @@ void VulkanRenderer::GetDeviceFeatures()
 		prevStruct = &gplProperties;
 	}
 
+	VkPhysicalDeviceDriverProperties gplDriverProps{};
+	if (m_featureControl.deviceExtensions.driver_properties)
+	{
+		gplDriverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+		gplDriverProps.pNext = prevStruct;
+		prevStruct = &gplDriverProps;
+	}
+
 	VkPhysicalDeviceProperties2 prop2{};
 	prop2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
 	prop2.pNext = prevStruct;
@@ -428,6 +436,16 @@ void VulkanRenderer::GetDeviceFeatures()
 	{
 		bool hasVaryingBudget = prop2.properties.limits.maxVertexOutputComponents >= 128 &&
 			prop2.properties.limits.maxFragmentInputComponents >= 128;
+		bool forceGplEnv = false;
+		if (const char* envGpl = std::getenv("CEMU_VK_PIPELINE_LIBRARIES"); envGpl && *envGpl && envGpl[0] != '0')
+			forceGplEnv = true;
+		// Allowlist drivers verified safe for fast-linked sparse independent-set GPL
+		// (AMD proprietary Windows triggers VK_ERROR_DEVICE_LOST; Intel/AMDVLK regress sync compile).
+		// Explicit CEMU_VK_PIPELINE_LIBRARIES=1 overrides the allowlist for manual testing.
+		const bool driverAllowed = forceGplEnv ||
+			(m_featureControl.deviceExtensions.driver_properties &&
+				(gplDriverProps.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+				 gplDriverProps.driverID == VK_DRIVER_ID_MESA_RADV));
 		bool gplOk = m_featureControl.deviceExtensions.dynamic_rendering &&
 			m_featureControl.deviceExtensions.pipeline_library &&
 			m_featureControl.deviceExtensions.extended_dynamic_state &&
@@ -435,10 +453,11 @@ void VulkanRenderer::GetDeviceFeatures()
 			gplFeature.graphicsPipelineLibrary == VK_TRUE &&
 			gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE &&
 			gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE &&
-			hasVaryingBudget;
+			hasVaryingBudget &&
+			driverAllowed;
 		if (!gplOk)
 		{
-			cemuLog_log(LogType::Force, "Vulkan: VK_EXT_graphics_pipeline_library requested but requirements not met (dynRend={} eds1={} eds2={} gpl={} fastLink={} indepInterp={} varyings={}/{})",
+			cemuLog_log(LogType::Force, "Vulkan: VK_EXT_graphics_pipeline_library disabled (dynRend={} eds1={} eds2={} gpl={} fastLink={} indepInterp={} varyings={}/{} driverAllowed={} driverId={})",
 				m_featureControl.deviceExtensions.dynamic_rendering,
 				m_featureControl.deviceExtensions.extended_dynamic_state,
 				m_featureControl.deviceExtensions.extended_dynamic_state2,
@@ -446,7 +465,9 @@ void VulkanRenderer::GetDeviceFeatures()
 				gplProperties.graphicsPipelineLibraryFastLinking == VK_TRUE,
 				gplProperties.graphicsPipelineLibraryIndependentInterpolationDecoration == VK_TRUE,
 				prop2.properties.limits.maxVertexOutputComponents,
-				prop2.properties.limits.maxFragmentInputComponents);
+				prop2.properties.limits.maxFragmentInputComponents,
+				driverAllowed,
+				m_featureControl.deviceExtensions.driver_properties ? (uint32)gplDriverProps.driverID : 0u);
 		}
 		m_featureControl.deviceExtensions.graphics_pipeline_library = gplOk;
 		if (!gplOk)
