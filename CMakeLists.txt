@@ -384,4 +384,17 @@ if(CEMU_BUILD_TESTS AND WIN32)
 	add_test(NAME CemuWin32LongPath COMMAND CemuWin32LongPathTest)
 endif()
 
+if(CEMU_BUILD_TESTS)
+	add_executable(CemuWin32EcoQosAndAppXmlTest
+		tests/win32_ecoqos_and_appxml_test.cpp
+	)
+	target_include_directories(CemuWin32EcoQosAndAppXmlTest PRIVATE
+		${CMAKE_CURRENT_SOURCE_DIR}/src
+	)
+	if(MSVC)
+		set_property(TARGET CemuWin32EcoQosAndAppXmlTest PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+	endif()
+	add_test(NAME CemuWin32EcoQosAndAppXml COMMAND CemuWin32EcoQosAndAppXmlTest)
+endif()
+
 add_subdirectory(src)

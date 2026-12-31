@@ -32,6 +32,7 @@
 #include <WinSock2.h>
 #include <objbase.h>
 #pragma comment(lib,"Dbghelp.lib")
+#include "util/helpers/WindowsPowerThrottling.h"
 #endif
 
 #ifdef HAS_SDL
@@ -112,8 +113,9 @@ void WindowsInitCwd()
 	else
 		executablePath.clear();
 	SetCurrentDirectoryW(fs::path(executablePath).parent_path().c_str());
-	// set high priority
+	// set high priority and explicitly clear Windows 11 EcoQoS / Efficiency Mode
 	SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+	WindowsPowerThrottling::DisableWindowsEcoQos();
 	#endif
 }
 
@@ -230,6 +232,7 @@ void ToolShaderCacheMerger();
 // entrypoint for release builds
 int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nShowCmd)
 {
+	WindowsPowerThrottling::DisableWindowsEcoQos();
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");
 #ifdef HAS_SDL
@@ -248,6 +251,7 @@ int wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int
 // entrypoint for debug builds with console
 int main(int argc, char* argv[])
 {
+	WindowsPowerThrottling::DisableWindowsEcoQos();
 	if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE)))
 		cemuLog_log(LogType::Force, "CoInitializeEx() failed");
 #ifdef HAS_SDL
