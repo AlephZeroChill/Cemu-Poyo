@@ -67,6 +67,10 @@ bool LatteShader_IsStatelessModeEnabled()
 {
 	if (!g_renderer || g_renderer->GetType() != RendererAPI::Vulkan)
 		return false;
+#ifdef ENABLE_VULKAN
+	if (static_cast<VulkanRenderer*>(g_renderer.get())->UsePipelineLibraries())
+		return true;
+#endif
 	static const sint32 s_envOverride = []() -> sint32 {
 		const char* v = std::getenv("CEMU_VK_STATELESS_SHADERS");
 		if (!v || !*v)

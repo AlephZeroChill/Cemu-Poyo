@@ -458,6 +458,7 @@ struct CemuConfig
 	ConfigValue<bool> vk_accurate_barriers{ true };
 	ConfigValue<bool> vk_dynamic_rendering{ false };
 	ConfigValue<bool> vk_stateless_shaders{ false };
+	ConfigValue<bool> vk_pipeline_libraries{ false };
 
 	struct
 	{

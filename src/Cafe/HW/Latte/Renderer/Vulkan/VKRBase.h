@@ -230,6 +230,8 @@ public:
 
 	VkDescriptorSetLayout m_vertexDSL = VK_NULL_HANDLE, m_pixelDSL = VK_NULL_HANDLE, m_geometryDSL = VK_NULL_HANDLE;
 	VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
+	bool m_ownsDescriptorSetLayouts = true;
+	bool m_ownsPipelineLayout = true;
 
 private:
 	VkPipeline m_pipeline = VK_NULL_HANDLE;

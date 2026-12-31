@@ -171,7 +171,11 @@ PipelineInfo* VulkanRenderer::draw_getCachedPipeline()
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
-	const uint64 stateHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	uint64 stateHash;
+	if (VulkanGplCache::SelectPath(this, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew) == GplPathReason::UseGpl)
+		stateHash = VulkanGplCache::CalculateLinkedPipelineHash(fetchShader, vertexShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	else
+		stateHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
 
 	const auto innerit = it->second.find(stateHash);
 	if (innerit == it->second.cend())
@@ -246,6 +250,31 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
+	GplPathReason pathReason = VulkanGplCache::SelectPath(this, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	if (m_gplCache)
+		m_gplCache->RecordPathChoice(pathReason);
+
+	if (pathReason == GplPathReason::UseGpl && m_gplCache)
+	{
+		uint64 minimalStateHash = VulkanGplCache::CalculateMinimalHash(fetchShader, LatteGPUState.contextNew);
+		uint64 linkedHash = VulkanGplCache::CalculateLinkedPipelineHash(fetchShader, vertexShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+
+		bool allowAsyncCompile = false;
+		if (GetConfig().async_compile && !HasActiveOcclusionQuery())
+			allowAsyncCompile = IsAsyncPipelineAllowed(indexCount);
+
+		PipelineInfo* pipelineInfo = m_gplCache->GetOrLinkPipeline(
+			fetchShader, vertexShader, pixelShader, cachedFboVk->GetRenderPassObj(),
+			LatteGPUState.contextNew, minimalStateHash, linkedHash, allowAsyncCompile);
+		if (!pipelineInfo)
+			return nullptr;
+
+		uint64 vsBaseHash = vertexShader->baseHash;
+		auto it = m_pipeline_info_cache.emplace(vsBaseHash, robin_hood::unordered_flat_map<uint64, PipelineInfo*>());
+		it.first->second.emplace(linkedHash, pipelineInfo);
+		return pipelineInfo;
+	}
+
 	uint64 minimalStateHash = draw_calculateMinimalGraphicsPipelineHash(fetchShader, LatteGPUState.contextNew);
 	uint64 pipelineHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
 
@@ -300,6 +329,8 @@ PipelineInfo* VulkanRenderer::draw_getOrCreateGraphicsPipeline(uint32 indexCount
 	auto cache_object = draw_getCachedPipeline();
 	if (cache_object != nullptr)
 	{
+		if (m_gplCache)
+			m_gplCache->RecordPathChoice(cache_object->isGplPipeline ? GplPathReason::UseGpl : GplPathReason::ShaderNotStateless);
 
 #ifdef CEMU_DEBUG_ASSERT
 		cemu_assert_debug(cache_object->vertexShader == LatteSHRC_GetActiveVertexShader());
@@ -311,10 +342,18 @@ PipelineInfo* VulkanRenderer::draw_getOrCreateGraphicsPipeline(uint32 indexCount
 			debug_printf("Incompatible fetch shader %p %p\n", cache_object->fetchShader, LatteSHRC_GetActiveFetchShader());
 			assert_dbg();
 		}
-		uint64 calcMinimalHash = draw_calculateMinimalGraphicsPipelineHash(LatteSHRC_GetActiveFetchShader(), LatteGPUState.contextNew);
-		auto currentPrimitiveMode = LatteGPUState.contextNew.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
-		cemu_assert_debug(cache_object->primitiveMode == currentPrimitiveMode);
-		cemu_assert_debug(cache_object->minimalStateHash == calcMinimalHash);
+		if (cache_object->isGplPipeline)
+		{
+			uint64 calcMinimalHash = VulkanGplCache::CalculateMinimalHash(LatteSHRC_GetActiveFetchShader(), LatteGPUState.contextNew);
+			cemu_assert_debug(cache_object->minimalStateHash == calcMinimalHash);
+		}
+		else
+		{
+			uint64 calcMinimalHash = draw_calculateMinimalGraphicsPipelineHash(LatteSHRC_GetActiveFetchShader(), LatteGPUState.contextNew);
+			auto currentPrimitiveMode = LatteGPUState.contextNew.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE();
+			cemu_assert_debug(cache_object->primitiveMode == currentPrimitiveMode);
+			cemu_assert_debug(cache_object->minimalStateHash == calcMinimalHash);
+		}
 #endif
 		return cache_object;
 	}
@@ -1307,6 +1346,180 @@ void VulkanRenderer::draw_updateDepthBias(bool forceUpdate)
 	vkCmdSetDepthBias(m_state.currentCommandBuffer, frontOffset, offsetClamp, frontScale);
 }
 
+void VulkanRenderer::draw_updateGplDynamicState()
+{
+	VkCommandBuffer cmd = m_state.currentCommandBuffer;
+	const auto& lcr = LatteGPUState.contextNew;
+	const bool force = !m_state.gplDynValid;
+
+	// 1. Primitive topology & primitive restart
+	VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkBool32 primRestart = VK_TRUE;
+	switch (lcr.VGT_PRIMITIVE_TYPE.get_PRIMITIVE_MODE())
+	{
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::POINTS:
+		topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST; primRestart = VK_FALSE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINES:
+		topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; primRestart = VK_FALSE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP:
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_LOOP:
+		topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; primRestart = VK_TRUE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP_ADJACENT:
+		topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY; primRestart = VK_TRUE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLES:
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::QUADS:
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::QUAD_STRIP:
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS:
+		topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; primRestart = VK_FALSE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLE_FAN:
+		topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; primRestart = VK_TRUE; break;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::TRIANGLE_STRIP:
+		topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; primRestart = VK_TRUE; break;
+	default:
+		topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; primRestart = VK_FALSE; break;
+	}
+	if (force || m_state.gplTopology != topology)
+	{
+		vkCmdSetPrimitiveTopologyEXT(cmd, topology);
+		m_state.gplTopology = topology;
+	}
+	if (force || m_state.gplPrimRestart != primRestart)
+	{
+		vkCmdSetPrimitiveRestartEnableEXT(cmd, primRestart);
+		m_state.gplPrimRestart = primRestart;
+	}
+
+	// 2. Rasterizer discard, cull mode, front face, depth bias enable
+	VkBool32 rasterDiscard = lcr.PA_CL_CLIP_CNTL.get_DX_RASTERIZATION_KILL() ? VK_TRUE : VK_FALSE;
+	if (!lcr.PA_CL_VTE_CNTL.get_VPORT_X_OFFSET_ENA())
+		rasterDiscard = VK_FALSE;
+	if (force || m_state.gplRasterDiscard != rasterDiscard)
+	{
+		vkCmdSetRasterizerDiscardEnableEXT(cmd, rasterDiscard);
+		m_state.gplRasterDiscard = rasterDiscard;
+	}
+
+	const auto& polyCtrl = lcr.PA_SU_SC_MODE_CNTL;
+	const uint32 cullFront = polyCtrl.get_CULL_FRONT();
+	const uint32 cullBack = polyCtrl.get_CULL_BACK();
+	VkCullModeFlags cullMode = VK_CULL_MODE_NONE;
+	if (cullFront && cullBack)
+		cullMode = VK_CULL_MODE_FRONT_AND_BACK;
+	else if (cullFront)
+		cullMode = VK_CULL_MODE_FRONT_BIT;
+	else if (cullBack)
+		cullMode = VK_CULL_MODE_BACK_BIT;
+	if (force || m_state.gplCullMode != cullMode)
+	{
+		vkCmdSetCullModeEXT(cmd, cullMode);
+		m_state.gplCullMode = cullMode;
+	}
+
+	VkFrontFace frontFace = (polyCtrl.get_FRONT_FACE() == Latte::LATTE_PA_SU_SC_MODE_CNTL::E_FRONTFACE::CCW)
+		? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+	if (force || m_state.gplFrontFace != frontFace)
+	{
+		vkCmdSetFrontFaceEXT(cmd, frontFace);
+		m_state.gplFrontFace = frontFace;
+	}
+
+	VkBool32 depthBiasEnable = polyCtrl.get_OFFSET_FRONT_ENABLED() ? VK_TRUE : VK_FALSE;
+	bool depthBiasEnableChanged = (force || m_state.gplDepthBiasEnable != depthBiasEnable);
+	if (depthBiasEnableChanged)
+	{
+		vkCmdSetDepthBiasEnableEXT(cmd, depthBiasEnable);
+		m_state.gplDepthBiasEnable = depthBiasEnable;
+	}
+	if (depthBiasEnable || force)
+		draw_updateDepthBias(force || depthBiasEnableChanged);
+
+	// 3. Depth & stencil dynamic state
+	static const VkCompareOp s_compareOps[8] = {
+		VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL,
+		VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS
+	};
+	static const VkStencilOp s_stencilOps[8] = {
+		VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP,
+		VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP
+	};
+
+	const auto& dc = lcr.DB_DEPTH_CONTROL;
+	VkBool32 depthTest = dc.get_Z_ENABLE() ? VK_TRUE : VK_FALSE;
+	VkBool32 depthWrite = dc.get_Z_WRITE_ENABLE() ? VK_TRUE : VK_FALSE;
+	VkCompareOp depthOp = s_compareOps[(size_t)dc.get_Z_FUNC()];
+	VkBool32 stencilTest = dc.get_STENCIL_ENABLE() ? VK_TRUE : VK_FALSE;
+
+	if (force || m_state.gplDepthTestEnable != depthTest)
+	{
+		vkCmdSetDepthTestEnableEXT(cmd, depthTest);
+		m_state.gplDepthTestEnable = depthTest;
+	}
+	if (force || m_state.gplDepthWriteEnable != depthWrite)
+	{
+		vkCmdSetDepthWriteEnableEXT(cmd, depthWrite);
+		m_state.gplDepthWriteEnable = depthWrite;
+	}
+	if (force || m_state.gplDepthCompareOp != depthOp)
+	{
+		vkCmdSetDepthCompareOpEXT(cmd, depthOp);
+		m_state.gplDepthCompareOp = depthOp;
+	}
+	if (force || m_state.gplStencilTestEnable != stencilTest)
+	{
+		vkCmdSetStencilTestEnableEXT(cmd, stencilTest);
+		m_state.gplStencilTestEnable = stencilTest;
+	}
+
+	uint32 dcRaw = dc.getRawValue();
+	uint32 smFrontRaw = lcr.DB_STENCILREFMASK.getRawValue();
+	uint32 smBackRaw = lcr.DB_STENCILREFMASK_BF.getRawValue();
+	if (force || (stencilTest && (m_state.gplDepthControlRaw != dcRaw || m_state.gplStencilMaskFrontRaw != smFrontRaw || m_state.gplStencilMaskBackRaw != smBackRaw)))
+	{
+		bool backEnabled = dc.get_BACK_STENCIL_ENABLE();
+		vkCmdSetStencilOpEXT(cmd, VK_STENCIL_FACE_FRONT_BIT,
+			s_stencilOps[(size_t)dc.get_STENCIL_FAIL_F()],
+			s_stencilOps[(size_t)dc.get_STENCIL_ZPASS_F()],
+			s_stencilOps[(size_t)dc.get_STENCIL_ZFAIL_F()],
+			s_compareOps[(size_t)dc.get_STENCIL_FUNC_F()]);
+		if (backEnabled)
+		{
+			vkCmdSetStencilOpEXT(cmd, VK_STENCIL_FACE_BACK_BIT,
+				s_stencilOps[(size_t)dc.get_STENCIL_FAIL_B()],
+				s_stencilOps[(size_t)dc.get_STENCIL_ZPASS_B()],
+				s_stencilOps[(size_t)dc.get_STENCIL_ZFAIL_B()],
+				s_compareOps[(size_t)dc.get_STENCIL_FUNC_B()]);
+		}
+		else
+		{
+			vkCmdSetStencilOpEXT(cmd, VK_STENCIL_FACE_BACK_BIT,
+				s_stencilOps[(size_t)dc.get_STENCIL_FAIL_F()],
+				s_stencilOps[(size_t)dc.get_STENCIL_ZPASS_F()],
+				s_stencilOps[(size_t)dc.get_STENCIL_ZFAIL_F()],
+				s_compareOps[(size_t)dc.get_STENCIL_FUNC_F()]);
+		}
+
+		uint32 cmpF = lcr.DB_STENCILREFMASK.get_STENCILMASK_F();
+		uint32 wrF = lcr.DB_STENCILREFMASK.get_STENCILWRITEMASK_F();
+		uint32 refF = lcr.DB_STENCILREFMASK.get_STENCILREF_F();
+		uint32 cmpB = backEnabled ? lcr.DB_STENCILREFMASK_BF.get_STENCILMASK_B() : cmpF;
+		uint32 wrB = backEnabled ? lcr.DB_STENCILREFMASK_BF.get_STENCILWRITEMASK_B() : wrF;
+		uint32 refB = backEnabled ? lcr.DB_STENCILREFMASK_BF.get_STENCILREF_B() : refF;
+
+		vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_FRONT_BIT, cmpF);
+		vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_FRONT_BIT, wrF);
+		vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_FRONT_BIT, refF);
+		vkCmdSetStencilCompareMask(cmd, VK_STENCIL_FACE_BACK_BIT, cmpB);
+		vkCmdSetStencilWriteMask(cmd, VK_STENCIL_FACE_BACK_BIT, wrB);
+		vkCmdSetStencilReference(cmd, VK_STENCIL_FACE_BACK_BIT, refB);
+
+		m_state.gplDepthControlRaw = dcRaw;
+		m_state.gplStencilMaskFrontRaw = smFrontRaw;
+		m_state.gplStencilMaskBackRaw = smBackRaw;
+	}
+
+	m_state.gplDynValid = true;
+}
+
 bool s_syncOnNextDraw = false;
 
 void VulkanRenderer::draw_setRenderPass()
@@ -1697,8 +1910,8 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 	m_state.activePipelineInfo = pipeline_info;
 
-	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	const bool pipelineSkipped = (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
+	auto vkObjPipeline = pipeline_info ? pipeline_info->m_vkrObjPipeline : nullptr;
+	const bool pipelineSkipped = (!vkObjPipeline || vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
 	if (FrameTelemetry::Enabled()) [[unlikely]]
 	{
 		const bool gsUsed = LatteGPUState.contextNew.VGT_GS_MODE.get_MODE() != Latte::LATTE_VGT_GS_MODE::E_MODE::OFF;
@@ -1746,18 +1959,22 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
 	{
+		if (pipeline_info->isGplPipeline && !m_state.currentPipelineIsGpl)
+			m_state.gplDynValid = false;
 		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->GetPipeline());
 		vkObjPipeline->flagForCurrentCommandBuffer();
 		m_state.currentPipeline = vkObjPipeline->GetPipeline();
-		// depth bias
-		if (pipeline_info->usesDepthBias)
+		m_state.currentPipelineIsGpl = pipeline_info->isGplPipeline;
+		if (!pipeline_info->isGplPipeline && pipeline_info->usesDepthBias)
 			draw_updateDepthBias(true);
 	}
 	else
 	{
-		if (pipeline_info->usesDepthBias)
+		if (!pipeline_info->isGplPipeline && pipeline_info->usesDepthBias)
 			draw_updateDepthBias(false);
 	}
+	if (pipeline_info->isGplPipeline)
+		draw_updateGplDynamicState();
 	// update blend constants
 	if (pipeline_info->usesBlendConstants)
 		draw_updateVkBlendConstants();
@@ -1878,15 +2095,21 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	PipelineInfo* pipeline_info = m_state.activePipelineInfo;
 	// recalculate the part of the pipeline hash that can change during fast draws
 	LatteFetchShader* activeFetchShader = LatteSHRC_GetActiveFetchShader();
-	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(activeFetchShader, LatteGPUState.contextNew)) [[unlikely]]
+	uint64 curMinimalHash = (pipeline_info && pipeline_info->isGplPipeline)
+		? VulkanGplCache::CalculateMinimalHash(activeFetchShader, LatteGPUState.contextNew)
+		: draw_calculateMinimalGraphicsPipelineHash(activeFetchShader, LatteGPUState.contextNew);
+	if (!pipeline_info || m_state.activePipelineInfo->minimalStateHash != curMinimalHash) [[unlikely]]
 	{
 		// pipeline changed
 		pipeline_info = draw_getOrCreateGraphicsPipeline(count);
 		m_state.activePipelineInfo = pipeline_info;
-		// if the pipeline is changed then we also need to get the descriptor sets
-		draw_prepareDescriptorSets(pipeline_info, m_state.activeVertexDS, m_state.activePixelDS, m_state.activeGeometryDS);
-		m_state.descriptorSetsChanged = true;
-		stageUniformModifiedMask = 0x7;
+		if (pipeline_info)
+		{
+			// if the pipeline is changed then we also need to get the descriptor sets
+			draw_prepareDescriptorSets(pipeline_info, m_state.activeVertexDS, m_state.activePixelDS, m_state.activeGeometryDS);
+			m_state.descriptorSetsChanged = true;
+			stageUniformModifiedMask = 0x7;
+		}
 	}
 	else
 	{
@@ -1900,8 +2123,8 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 #endif
 	}
 
-	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
-	const bool pipelineSkipped = (vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
+	auto vkObjPipeline = pipeline_info ? pipeline_info->m_vkrObjPipeline : nullptr;
+	const bool pipelineSkipped = (!vkObjPipeline || vkObjPipeline->GetPipeline() == VK_NULL_HANDLE);
 	if (FrameTelemetry::Enabled() && HasActiveOcclusionQuery()) [[unlikely]]
 		FrameTelemetry::OnDrawOcclusionQuery(pipelineSkipped);
 	if (pipelineSkipped)
@@ -1928,18 +2151,22 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 
 	if (m_state.currentPipeline != vkObjPipeline->GetPipeline())
 	{
+		if (pipeline_info->isGplPipeline && !m_state.currentPipelineIsGpl)
+			m_state.gplDynValid = false;
 		vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vkObjPipeline->GetPipeline());
 		vkObjPipeline->flagForCurrentCommandBuffer();
 		m_state.currentPipeline = vkObjPipeline->GetPipeline();
-		// depth bias
-		if (pipeline_info->usesDepthBias)
+		m_state.currentPipelineIsGpl = pipeline_info->isGplPipeline;
+		if (!pipeline_info->isGplPipeline && pipeline_info->usesDepthBias)
 			draw_updateDepthBias(true);
 	}
 	else
 	{
-		if (pipeline_info->usesDepthBias)
+		if (!pipeline_info->isGplPipeline && pipeline_info->usesDepthBias)
 			draw_updateDepthBias(false);
 	}
+	if (pipeline_info->isGplPipeline)
+		draw_updateGplDynamicState();
 
 	// update blend constants
 	if (pipeline_info->usesBlendConstants)

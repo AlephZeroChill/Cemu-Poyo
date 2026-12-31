@@ -180,6 +180,24 @@ VKFUNC_DEVICE(vkCmdBlitImage);
 VKFUNC_DEVICE(vkCmdPushConstants);
 VKFUNC_DEVICE(vkCmdSetBlendConstants);
 VKFUNC_DEVICE(vkCmdSetDepthBias);
+VKFUNC_DEVICE(vkCmdSetStencilCompareMask);
+VKFUNC_DEVICE(vkCmdSetStencilWriteMask);
+VKFUNC_DEVICE(vkCmdSetStencilReference);
+
+// ext_extended_dynamic_state
+VKFUNC_DEVICE(vkCmdSetCullModeEXT);
+VKFUNC_DEVICE(vkCmdSetFrontFaceEXT);
+VKFUNC_DEVICE(vkCmdSetPrimitiveTopologyEXT);
+VKFUNC_DEVICE(vkCmdSetDepthTestEnableEXT);
+VKFUNC_DEVICE(vkCmdSetDepthWriteEnableEXT);
+VKFUNC_DEVICE(vkCmdSetDepthCompareOpEXT);
+VKFUNC_DEVICE(vkCmdSetStencilTestEnableEXT);
+VKFUNC_DEVICE(vkCmdSetStencilOpEXT);
+
+// ext_extended_dynamic_state2
+VKFUNC_DEVICE(vkCmdSetRasterizerDiscardEnableEXT);
+VKFUNC_DEVICE(vkCmdSetDepthBiasEnableEXT);
+VKFUNC_DEVICE(vkCmdSetPrimitiveRestartEnableEXT);
 
 // synchronization2
 

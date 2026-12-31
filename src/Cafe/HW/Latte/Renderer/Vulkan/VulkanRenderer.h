@@ -6,6 +6,7 @@
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureViewVk.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/CachedFBOVk.h"
+#include "Cafe/HW/Latte/Renderer/Vulkan/VulkanGplCache.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VKRMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/SwapchainInfoVk.h"
 #include "util/math/vector2.h"
@@ -119,6 +120,7 @@ public:
 
 	bool usesBlendConstants{ false };
 	bool usesDepthBias{ false };
+	bool isGplPipeline{ false };
 
 	struct
 	{
@@ -144,6 +146,7 @@ class VulkanRenderer : public Renderer
 	friend class LatteQueryObjectVk;
 	friend class LatteTextureReadbackInfoVk;
 	friend class PipelineCompiler;
+	friend class VulkanGplCache;
 
 	using VSync = SwapchainInfoVk::VSync;
 
@@ -412,12 +415,31 @@ private:
 		uint32 prevPolygonFrontScaleU32{ 0xFFFFFFFF };
 		uint32 prevPolygonFrontClampU32{ 0xFFFFFFFF };
 
+		// GPL dynamic state tracking (EDS1/EDS2 + core stencil)
+		bool currentPipelineIsGpl{ false };
+		bool gplDynValid{ false };
+		VkPrimitiveTopology gplTopology{ VK_PRIMITIVE_TOPOLOGY_MAX_ENUM };
+		VkBool32 gplPrimRestart{ VK_FALSE };
+		VkBool32 gplRasterDiscard{ VK_FALSE };
+		VkCullModeFlags gplCullMode{ 0xFFFFFFFF };
+		VkFrontFace gplFrontFace{ VK_FRONT_FACE_MAX_ENUM };
+		VkBool32 gplDepthBiasEnable{ VK_FALSE };
+		VkBool32 gplDepthTestEnable{ VK_FALSE };
+		VkBool32 gplDepthWriteEnable{ VK_FALSE };
+		VkCompareOp gplDepthCompareOp{ VK_COMPARE_OP_MAX_ENUM };
+		VkBool32 gplStencilTestEnable{ VK_FALSE };
+		uint32 gplDepthControlRaw{ 0xFFFFFFFF };
+		uint32 gplStencilMaskFrontRaw{ 0xFFFFFFFF };
+		uint32 gplStencilMaskBackRaw{ 0xFFFFFFFF };
+
 		void resetCommandBufferState()
 		{
 			prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 			prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 			prevPolygonFrontClampU32 = 0xFFFFFFFF;
 			currentPipeline = VK_NULL_HANDLE;
+			currentPipelineIsGpl = false;
+			gplDynValid = false;
 			for (auto& itr : currentVertexBinding)
 			{
 				itr.offset = 0xFFFFFFFF;
@@ -503,6 +525,10 @@ private:
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
+			bool pipeline_library = false; // VK_KHR_pipeline_library
+			bool graphics_pipeline_library = false; // VK_EXT_graphics_pipeline_library (fast linking + independent interpolation)
+			bool extended_dynamic_state = false; // VK_EXT_extended_dynamic_state
+			bool extended_dynamic_state2 = false; // VK_EXT_extended_dynamic_state2
 		}deviceExtensions;
 
 		struct
@@ -575,6 +601,7 @@ private:
 
 	void draw_updateVkBlendConstants();
 	void draw_updateDepthBias(bool forceUpdate);
+	void draw_updateGplDynamicState();
 
 	void draw_setRenderPass();
 	void draw_endRenderPass();
@@ -641,6 +668,8 @@ private:
 	std::shared_mutex m_pipeline_cache_save_mutex;
 	std::thread m_pipeline_cache_save_thread;
 	VkPipelineCache m_pipeline_cache{ nullptr };
+	std::unique_ptr<VulkanGplCache> m_gplCache;
+	uint64 m_gplStatsFrameCounter{ 0 };
 	std::unordered_map<uint64, VkPipeline> m_backbufferBlitPipelineCache;
 	std::unordered_map<uint64, VkDescriptorSet> m_backbufferBlitDescriptorSetCache;
 	VkPipelineLayout m_pipelineLayout{nullptr};
@@ -1004,6 +1033,8 @@ public:
 	bool IsTracingToolEnabled() const { return m_featureControl.usingTracingTool; }
 	bool UseAttachmentFeedbackLoop() const { return m_featureControl.deviceExtensions.attachment_feedback_loop_dynamic_state; }
 	bool UseDynamicRendering() const { return m_featureControl.deviceExtensions.dynamic_rendering; }
+	bool UsePipelineLibraries() const { return m_featureControl.deviceExtensions.graphics_pipeline_library; }
+	VulkanGplCache* GetGplCache() const { return m_gplCache.get(); }
 
 private:
 

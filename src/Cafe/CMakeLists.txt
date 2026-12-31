@@ -584,6 +584,8 @@ if (ENABLE_VULKAN)
     HW/Latte/Renderer/Vulkan/VulkanFormatFeatures.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineCompiler.h
+    HW/Latte/Renderer/Vulkan/VulkanGplCache.cpp
+    HW/Latte/Renderer/Vulkan/VulkanGplCache.h
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.cpp
     HW/Latte/Renderer/Vulkan/VulkanPipelineStableCache.h
     HW/Latte/Renderer/Vulkan/VulkanQuery.cpp
