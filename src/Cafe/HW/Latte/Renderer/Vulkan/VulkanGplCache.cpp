@@ -1075,10 +1075,13 @@ VkPipeline VulkanGplCache::GetOrCreateFoLibrary(const LatteContextRegister& lcr,
 	msState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 	msState.sampleShadingEnable = VK_FALSE;
 
-	static const VkDynamicState s_foDyn[] = { VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+	static const VkDynamicState s_foDyn[2] = {
+		VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+		VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
+	};
 	VkPipelineDynamicStateCreateInfo dynState{};
 	dynState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-	dynState.dynamicStateCount = 1;
+	dynState.dynamicStateCount = m_renderer->UseAttachmentFeedbackLoop() ? 2u : 1u;
 	dynState.pDynamicStates = s_foDyn;
 
 	VkPipelineRenderingCreateInfoKHR rendInfo{};

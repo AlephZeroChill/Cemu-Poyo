@@ -683,6 +683,7 @@ void VulkanRenderer::surfaceCopy_viaDrawcall(LatteTextureVk* srcTextureVk, sint3
 	m_state.currentPipeline = copySurfacePipelineInfo->vkObjPipeline->GetPipeline();
 	m_state.currentPipelineIsGpl = false;
 	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
 	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;

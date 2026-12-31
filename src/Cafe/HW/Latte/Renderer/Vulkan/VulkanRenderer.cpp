@@ -3430,6 +3430,7 @@ void VulkanRenderer::ImguiEnd()
 	m_state.currentPipeline = VK_NULL_HANDLE;
 	m_state.currentPipelineIsGpl = false;
 	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
 	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
@@ -4851,6 +4852,7 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	m_state.currentPipeline = pipeline;
 	m_state.currentPipelineIsGpl = false;
 	m_state.gplDynValid = false;
+	m_state.feedbackLoopImageAspect = 0xFFFFFFFF;
 	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
