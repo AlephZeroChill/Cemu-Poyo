@@ -90,7 +90,15 @@ void reconfigureGLDrivers()
 #else
     _putenvSafe(nvCacheDirEnvOption.c_str());
 #endif
-    _putenvSafe("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1");
+	// Keep NVIDIA driver disk cache cleanup active and default to a 2 GiB budget
+	// when unset instead of disabling cleanup indefinitely.
+#if BOOST_OS_WINDOWS
+	if (GetEnvironmentVariableA("__GL_SHADER_DISK_CACHE_SIZE", nullptr, 0) == 0)
+		_putenvSafe("__GL_SHADER_DISK_CACHE_SIZE=2147483648");
+#else
+	if (const char* curSize = std::getenv("__GL_SHADER_DISK_CACHE_SIZE"); !curSize || !curSize[0])
+		_putenvSafe("__GL_SHADER_DISK_CACHE_SIZE=2147483648");
+#endif
 #endif
 }
 
