@@ -1843,6 +1843,11 @@ RendererShader* VulkanRenderer::shader_create(RendererShader::ShaderType type, u
 	return new RendererShaderVk(type, baseHash, auxHash, isGameShader, isGfxPackShader, source);
 }
 
+RendererShader* VulkanRenderer::shader_create_spirv(RendererShader::ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary)
+{
+	return new RendererShaderVk(type, baseHash, auxHash, spirvBinary);
+}
+
 VulkanRenderer::QueueFamilyIndices VulkanRenderer::FindQueueFamilies(VkSurfaceKHR surface, VkPhysicalDevice device)
 {
 	uint32_t queueFamilyCount = 0;

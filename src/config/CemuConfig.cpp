@@ -147,6 +147,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	vk_dynamic_rendering = graphic.get("vkDynamicRendering", false);
 	vk_stateless_shaders = graphic.get("vkStatelessShaders", false);
 	vk_pipeline_libraries = graphic.get("vkPipelineLibraries", false);
+	vk_spirv_translator = graphic.get("vkSpirvTranslator", false);
 #ifdef ENABLE_METAL
 	force_mesh_shaders = graphic.get("ForceMeshShaders", false);
 #endif
@@ -395,6 +396,7 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	graphic.set("vkDynamicRendering", vk_dynamic_rendering);
 	graphic.set("vkStatelessShaders", vk_stateless_shaders);
 	graphic.set("vkPipelineLibraries", vk_pipeline_libraries);
+	graphic.set("vkSpirvTranslator", vk_spirv_translator);
 
 	auto overlay_node = graphic.set("Overlay");
 	overlay_node.set("Position", overlay.position);

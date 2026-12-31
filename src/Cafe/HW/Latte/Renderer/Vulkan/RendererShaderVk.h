@@ -26,6 +26,7 @@ public:
     static void ShaderCacheLoading_Close();
 
 	RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxHash, bool isGameShader, bool isGfxPackShader, const std::string& glslCode);
+	RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary);
 	virtual ~RendererShaderVk();
 
 	static void Init();
@@ -64,7 +65,7 @@ private:
 
 	std::string m_glslCode;
 
-	void CreateVkShaderModule(std::span<uint32> spirvBuffer);
+	void CreateVkShaderModule(std::span<const uint32> spirvBuffer);
 
 	// pipeline infos
 	std::vector<class PipelineInfo*> list_pipelineInfo;

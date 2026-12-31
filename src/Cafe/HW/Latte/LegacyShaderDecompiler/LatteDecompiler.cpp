@@ -7,6 +7,9 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInternal.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerInstructions.h"
+#ifdef ENABLE_VULKAN
+#include "Cafe/HW/Latte/SpirvTranslator/LatteSpirvTranslator.h"
+#endif
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LattePerformanceMonitor.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
@@ -1077,7 +1080,22 @@ void _LatteDecompiler_Process(LatteDecompilerShaderContext* shaderContext, uint8
 	// emit code
 	if (shaderContext->shader->hasError == false)
 	{
-		if (g_renderer->GetType() == RendererAPI::OpenGL || g_renderer->GetType() == RendererAPI::Vulkan)
+		bool emittedDirectSpirv = false;
+#ifdef ENABLE_VULKAN
+		if (g_renderer->GetType() == RendererAPI::Vulkan && shaderContext->options->useDirectSpirv)
+		{
+			const char* rejectReason = nullptr;
+			if (LatteSpirv::TranslateToSpirv(shaderContext, shaderContext->shader, shaderContext->shader->spirvBinary, &rejectReason))
+			{
+				emittedDirectSpirv = true;
+			}
+			else if (rejectReason)
+			{
+				cemuLog_logDebug(LogType::Force, "LatteSpirv: fallback to GLSL for {:016x} ({})", shaderContext->shaderBaseHash, rejectReason);
+			}
+		}
+#endif
+		if (!emittedDirectSpirv && (g_renderer->GetType() == RendererAPI::OpenGL || g_renderer->GetType() == RendererAPI::Vulkan))
 		{
 #if defined(ENABLE_OPENGL) || defined(ENABLE_VULKAN)
 			LatteDecompiler_emitGLSLShader(shaderContext, shaderContext->shader);

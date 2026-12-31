@@ -6,6 +6,8 @@ void LatteSHRC_Init();
 void LatteSHRC_UnloadAll();
 
 bool LatteShader_IsStatelessModeEnabled();
+bool LatteShader_IsDirectSpirvEnabled();
+void LatteShader_GetDirectSpirvCounts(uint64& outDirect, uint64& outFallback);
 LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap();
 void LatteShader_PrecompileVertexShader(const struct GX2VertexShader* vertexShader, const uint8* programData, uint32 programSize, bool inDisplayList);
 void LatteShader_PrecompilePixelShader(const struct _GX2PixelShader* pixelShader, const uint8* programData, uint32 programSize, bool inDisplayList);

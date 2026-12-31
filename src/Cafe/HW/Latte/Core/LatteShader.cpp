@@ -73,6 +73,8 @@ static std::atomic<uint64> s_precompileQueuedVS{ 0 };
 static std::atomic<uint64> s_precompileQueuedPS{ 0 };
 static std::atomic<uint64> s_precompileDoneVS{ 0 };
 static std::atomic<uint64> s_precompileDonePS{ 0 };
+static std::atomic<uint64> s_spirvDirectCount{ 0 };
+static std::atomic<uint64> s_spirvFallbackCount{ 0 };
 
 bool LatteShader_IsStatelessModeEnabled()
 {
@@ -91,6 +93,27 @@ bool LatteShader_IsStatelessModeEnabled()
 	if (s_envOverride >= 0)
 		return s_envOverride != 0;
 	return GetConfig().vk_stateless_shaders.GetValue();
+}
+
+bool LatteShader_IsDirectSpirvEnabled()
+{
+	if (!LatteShader_IsStatelessModeEnabled())
+		return false;
+	static const sint32 s_envOverride = []() -> sint32 {
+		const char* v = std::getenv("CEMU_VK_SPIRV_TRANSLATOR");
+		if (!v || !*v)
+			return -1;
+		return (v[0] == '1' || v[0] == 't' || v[0] == 'T') ? 1 : 0;
+	}();
+	if (s_envOverride >= 0)
+		return s_envOverride != 0;
+	return GetConfig().vk_spirv_translator.GetValue();
+}
+
+void LatteShader_GetDirectSpirvCounts(uint64& outDirect, uint64& outFallback)
+{
+	outDirect = s_spirvDirectCount.load(std::memory_order_relaxed);
+	outFallback = s_spirvFallbackCount.load(std::memory_order_relaxed);
 }
 
 LatteDecompilerSemanticLocationMap& LatteShader_GetSemanticLocationMap()
@@ -396,6 +419,27 @@ void LatteShader_CreateRendererShader(LatteDecompilerShader* shader, bool compil
 		gpShaderType = GraphicPack2::GP_SHADER_TYPE::PIXEL;
 	}
 
+	if (shaderType == RendererShader::ShaderType::kVertex &&
+		(shader->baseHash == 0x15bc7edf9de2ed30 || shader->baseHash == 0x83a697d61a3b9202 ||
+		 shader->baseHash == 0x97bc44a5028381c6 || shader->baseHash == 0x24838b84d15a1da1))
+	{
+		cemuLog_logDebug(LogType::Force, "Filtered shader to avoid AMD crash");
+		shader->shader = nullptr;
+		shader->hasError = true;
+		return;
+	}
+
+	if (!shader->spirvBinary.empty())
+	{
+		shader->shader = g_renderer->shader_create_spirv(shaderType, shader->baseHash, shader->auxHash, shader->spirvBinary);
+		if (shader->shader == nullptr)
+			shader->hasError = true;
+		else
+			s_spirvDirectCount.fetch_add(1, std::memory_order_relaxed);
+		LatteShader_CleanupAfterCompile(shader);
+		return;
+	}
+
 	// check if a custom shader is present (skip for stateless shaders)
 	std::string shaderSrc;
 
@@ -408,15 +452,8 @@ void LatteShader_CreateRendererShader(LatteDecompilerShader* shader, bool compil
 	else
 		shaderSrc.assign(shader->strBuf_shaderSource->c_str());
 
-	if (shaderType == RendererShader::ShaderType::kVertex &&
-		(shader->baseHash == 0x15bc7edf9de2ed30 || shader->baseHash == 0x83a697d61a3b9202 ||
-		 shader->baseHash == 0x97bc44a5028381c6 || shader->baseHash == 0x24838b84d15a1da1))
-	{
-		cemuLog_logDebug(LogType::Force, "Filtered shader to avoid AMD crash");
-		shader->shader = nullptr;
-		shader->hasError = true;
-		return;
-	}
+	if (shader->isStateless && LatteShader_IsDirectSpirvEnabled())
+		s_spirvFallbackCount.fetch_add(1, std::memory_order_relaxed);
 
 	// create shader (stateless shaders bypass the legacy precompiled SPIR-V disk cache)
 	shader->shader = g_renderer->shader_create(shaderType, shader->baseHash, shader->auxHash, shaderSrc, !shader->isStateless, shader->isCustomShader);
@@ -506,6 +543,11 @@ void LatteShader_CleanupAfterCompile(LatteDecompilerShader* shader)
 	{
 		delete shader->strBuf_shaderSource;
 		shader->strBuf_shaderSource = nullptr;
+	}
+	if (!shader->spirvBinary.empty())
+	{
+		shader->spirvBinary.clear();
+		shader->spirvBinary.shrink_to_fit();
 	}
 }
 
@@ -1282,6 +1324,7 @@ static LatteDecompilerShader* LatteSHRC_GetOrCreateStatelessVertexShaderFromRegs
 	LatteDecompilerOptions options;
 	LatteShader_GetDecompilerOptions(options, LatteConst::ShaderType::Vertex, false);
 	options.stateIndependentMode = true;
+	options.useDirectSpirv = LatteShader_IsDirectSpirvEnabled();
 	options.semanticLocationMap = &s_semanticLocationMap;
 
 	LatteDecompilerOutput_t decompilerOutput{};
@@ -1355,6 +1398,7 @@ static LatteDecompilerShader* LatteSHRC_GetOrCreateStatelessPixelShaderFromRegs(
 	options.stateIndependentMode = true;
 	options.statelessDynamicAlphaTest = dynamicAlphaTest;
 	options.statelessPsMissingInputMask = missingInputMask;
+	options.useDirectSpirv = LatteShader_IsDirectSpirvEnabled();
 	options.semanticLocationMap = &s_semanticLocationMap;
 
 	LatteDecompilerOutput_t decompilerOutput{};

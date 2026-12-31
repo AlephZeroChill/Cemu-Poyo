@@ -17,6 +17,9 @@
 #include <fstream>
 #include <map>
 #include <random>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 void LatteShader_UpdatePSInputs(uint32* contextRegisters);
 
@@ -48,14 +51,20 @@ int main(int argc, char** argv)
 {
 	if (argc < 3)
 	{
-		fprintf(stderr, "usage: %s <corpus.bin> <out_dir> [--stateless]\n", argv[0]);
+		fprintf(stderr, "usage: %s <corpus.bin> <out_dir> [--stateless] [--spirv]\n", argv[0]);
 		return 1;
 	}
 	bool statelessMode = false;
+	bool directSpirvMode = false;
 	for (int i = 3; i < argc; i++)
 	{
 		if (strcmp(argv[i], "--stateless") == 0)
 			statelessMode = true;
+		else if (strcmp(argv[i], "--spirv") == 0)
+		{
+			statelessMode = true;
+			directSpirvMode = true;
+		}
 	}
 	const std::string out = argv[2];
 	std::filesystem::create_directories(out);
@@ -143,6 +152,35 @@ int main(int argc, char** argv)
 	std::map<std::string, InvGroup> invGroups;
 	uint32 fails = 0;
 	uint32 skippedGs = 0;
+	uint32 directSpirvOk = 0;
+	uint32 directSpirvFallback = 0;
+	uint32 spvValOk = 0;
+	uint32 spvValFail = 0;
+	double totalDirectUs = 0.0;
+
+	// Optional Khronos libSPIRV-Tools-shared.so validator (SPV_ENV_VULKAN_1_1 = 18)
+	struct SpvDiagnostic { struct { size_t line, col, index; } pos; char* error; bool isText; };
+	using FnCreateCtx = void*(*)(int);
+	using FnValidate = int(*)(const void*, const uint32*, size_t, SpvDiagnostic**);
+	using FnDestroyDiag = void(*)(SpvDiagnostic*);
+	void* spvToolsLib = nullptr;
+	void* spvToolsCtx = nullptr;
+	FnValidate fnValidate = nullptr;
+	FnDestroyDiag fnDestroyDiag = nullptr;
+#if !defined(_WIN32)
+	if (directSpirvMode)
+	{
+		spvToolsLib = dlopen("libSPIRV-Tools-shared.so", RTLD_LAZY);
+		if (spvToolsLib)
+		{
+			auto fnCreate = (FnCreateCtx)dlsym(spvToolsLib, "spvContextCreate");
+			fnValidate = (FnValidate)dlsym(spvToolsLib, "spvValidateBinary");
+			fnDestroyDiag = (FnDestroyDiag)dlsym(spvToolsLib, "spvDiagnosticDestroy");
+			if (fnCreate && fnValidate && fnDestroyDiag)
+				spvToolsCtx = fnCreate(18); // SPV_ENV_VULKAN_1_1 (SPIR-V 1.3)
+		}
+	}
+#endif
 	const uint32 warm = std::min<uint32>(40, n);
 	for (uint32 k = 0; k < n + warm; k++)
 	{
@@ -167,6 +205,7 @@ int main(int argc, char** argv)
 			opt.stateIndependentMode = true;
 			opt.semanticLocationMap = &semMap;
 			opt.statelessDynamicAlphaTest = (s.type == 1 && lcr->SX_ALPHA_TEST_CONTROL.get_ALPHA_TEST_ENABLE() != 0);
+			opt.useDirectSpirv = directSpirvMode;
 		}
 		LatteDecompilerOutput_t d{};
 		LatteFetchShader* metaFs = nullptr;
@@ -210,9 +249,48 @@ int main(int argc, char** argv)
 			fflush(mf);
 			continue;
 		}
-		if (!d.shader || d.shader->hasError || !d.shader->strBuf_shaderSource)
+		if (!d.shader || d.shader->hasError || (!d.shader->strBuf_shaderSource && d.shader->spirvBinary.empty()))
 		{
 			fails++;
+			continue;
+		}
+		if (directSpirvMode)
+		{
+			if (k < warm)
+				continue;
+			if (!d.shader->spirvBinary.empty())
+			{
+				directSpirvOk++;
+				totalDirectUs += (t1 - t0);
+				if (spvToolsCtx)
+				{
+					SpvDiagnostic* diag = nullptr;
+					int rc = fnValidate(spvToolsCtx, d.shader->spirvBinary.data(), d.shader->spirvBinary.size(), &diag);
+					if (rc == 0)
+						spvValOk++;
+					else
+					{
+						if (spvValFail < 10)
+							printf("SPIR-V val fail #%u (%c %016llx_%016llx): %s\n", spvValFail + 1, s.type ? 'P' : 'V',
+								(unsigned long long)s.base, (unsigned long long)s.aux, diag && diag->error ? diag->error : "unknown");
+						spvValFail++;
+					}
+					if (diag) fnDestroyDiag(diag);
+				}
+				fprintf(csv, "%u,%c,%016llx,%016llx,%zu,%.1f,0,0,0,0,0,0,%zu,%zu\n",
+					idx, s.type ? 'P' : 'V', (unsigned long long)s.base, (unsigned long long)s.aux,
+					s.prog.size(), t1 - t0, d.shader->spirvBinary.size(), d.shader->spirvBinary.size());
+				auto w = [&](const char* tag, const void* p, size_t len) {
+					std::ofstream q(fmt::format("{}/{}_{:016x}_{:016x}.{}", out, s.type ? "p" : "v", s.base, s.aux, tag), std::ios::binary);
+					q.write((const char*)p, len);
+				};
+				w("noopt.spv", d.shader->spirvBinary.data(), d.shader->spirvBinary.size() * 4);
+				w("opt.spv", d.shader->spirvBinary.data(), d.shader->spirvBinary.size() * 4);
+			}
+			else
+			{
+				directSpirvFallback++;
+			}
 			continue;
 		}
 		std::string glsl(d.shader->strBuf_shaderSource->c_str());
@@ -322,7 +400,14 @@ int main(int argc, char** argv)
 		w("glsl", glsl.data(), glsl.size());
 	}
 	fclose(csv);
-	if (statelessMode)
+	if (directSpirvMode)
+	{
+		printf("direct_spirv: ok=%u fallback=%u avg_us=%.1f spirv_val[ok=%u fail=%u] semantics=%u\n",
+			directSpirvOk, directSpirvFallback,
+			directSpirvOk ? (totalDirectUs / directSpirvOk) : 0.0,
+			spvValOk, spvValFail, semMap.nextLocation);
+	}
+	else if (statelessMode)
 	{
 		uint32 multi = 0, glslOk = 0, spvOk = 0;
 		for (auto& [k, g] : invGroups)

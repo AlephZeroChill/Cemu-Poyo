@@ -189,6 +189,7 @@ struct LatteDecompilerShader
 	bool hasStreamoutBufferWrite{ false };
 	// output code
 	class StringBuf* strBuf_shaderSource{ nullptr };
+	std::vector<uint32> spirvBinary;
 	// separable shaders
 	RendererShader* shader{ nullptr };
 	bool isCustomShader{ false };
@@ -310,6 +311,7 @@ struct LatteDecompilerOptions
 	bool stateIndependentMode{ false };
 	bool statelessDynamicAlphaTest{ false }; // PS only: emit dynamic alpha test using uf_alphaTestRef + uf_alphaTestFunc
 	uint32 statelessPsMissingInputMask{ 0 }; // PS only: bit i set when VS does not export PS input i (use GX2 default value)
+	bool useDirectSpirv{ false }; // Vulkan stateless only: translate directly to scalar SSA SPIR-V bypassing GLSL/glslang
 	LatteDecompilerSemanticLocationMap* semanticLocationMap{ nullptr };
 	struct
 	{

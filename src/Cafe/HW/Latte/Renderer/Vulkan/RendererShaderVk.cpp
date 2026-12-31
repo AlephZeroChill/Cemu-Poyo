@@ -207,6 +207,14 @@ RendererShaderVk::RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxH
 	cemu_assert_debug(ShaderVkThreadPool.HasThreadsRunning()); // make sure .StartThreads() was called
 }
 
+RendererShaderVk::RendererShaderVk(ShaderType type, uint64 baseHash, uint64 auxHash, std::span<const uint32> spirvBinary)
+	: RendererShader(type, baseHash, auxHash, false, false)
+{
+	CreateVkShaderModule(spirvBinary);
+	++g_compiled_shaders_total;
+	m_compilationState.setValue(COMPILATION_STATE::DONE);
+}
+
 RendererShaderVk::~RendererShaderVk()
 {
 	while (!list_pipelineInfo.empty())
@@ -226,7 +234,7 @@ void RendererShaderVk::Shutdown()
 	ShaderVkThreadPool.StopThreads();
 }
 
-void RendererShaderVk::CreateVkShaderModule(std::span<uint32> spirvBuffer)
+void RendererShaderVk::CreateVkShaderModule(std::span<const uint32> spirvBuffer)
 {
 	VkShaderModuleCreateInfo createInfo{};
 	createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;

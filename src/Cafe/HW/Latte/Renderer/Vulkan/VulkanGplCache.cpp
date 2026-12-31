@@ -1244,8 +1244,10 @@ void VulkanGplCache::LogStats(bool force)
 	double foAvgUs = foC ? (double)m_foBuildTotalUs.load(std::memory_order_relaxed) / (double)foC : 0.0;
 	double lnkAvgUs = linked ? (double)m_linkTotalUs.load(std::memory_order_relaxed) / (double)linked : 0.0;
 
+	uint64 spirvDirect = 0, spirvFallback = 0;
+	LatteShader_GetDirectSpirvCounts(spirvDirect, spirvFallback);
 	cemuLog_log(LogType::Force,
-		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
+		"VulkanGPL stats: vsLibs={} (avg {:.2f}ms) psLibs={} (avg {:.2f}ms) viLibs={} (avg {:.1f}us) foLibs={} (avg {:.1f}us) linked={} (avg {:.1f}us) asyncSkip={} syncWait={} precomp[qVS={} qPS={} ready={} inflight={} drawMiss={}] spirv[dir={} fb={}] | path[gpl={} gs={} rect={} intTgt={} notStateless={}]",
 		vsC, vsAvgMs, psC, psAvgMs, viC, viAvgUs, foC, foAvgUs, linked, lnkAvgUs,
 		m_asyncSkipped.load(std::memory_order_relaxed),
 		m_syncWaits.load(std::memory_order_relaxed),
@@ -1254,6 +1256,7 @@ void VulkanGplCache::LogStats(bool force)
 		m_firstDrawPrecompReady.load(std::memory_order_relaxed),
 		m_firstDrawPrecompInFlight.load(std::memory_order_relaxed),
 		m_firstDrawNotPrecomp.load(std::memory_order_relaxed),
+		spirvDirect, spirvFallback,
 		m_pathCounts[(size_t)GplPathReason::UseGpl].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::GeometryShader].load(std::memory_order_relaxed),
 		m_pathCounts[(size_t)GplPathReason::Rects].load(std::memory_order_relaxed),
