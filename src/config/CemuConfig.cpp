@@ -146,8 +146,8 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	vk_accurate_barriers = graphic.get("vkAccurateBarriers", true); // this used to be "VulkanAccurateBarriers" but because we changed the default to true in 1.27.1 the option name had to be changed
 	vk_dynamic_rendering = graphic.get("vkDynamicRendering", false);
 	vk_stateless_shaders = graphic.get("vkStatelessShaders", false);
-	vk_pipeline_libraries = graphic.get("vkPipelineLibraries", false);
-	vk_spirv_translator = graphic.get("vkSpirvTranslator", false);
+	vk_pipeline_libraries = graphic.get("vkPipelineLibraries", true);
+	vk_spirv_translator = graphic.get("vkSpirvTranslator", true);
 #ifdef ENABLE_METAL
 	force_mesh_shaders = graphic.get("ForceMeshShaders", false);
 #endif

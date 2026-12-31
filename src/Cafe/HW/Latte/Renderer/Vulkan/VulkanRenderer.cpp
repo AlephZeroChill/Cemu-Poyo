@@ -449,6 +449,14 @@ void VulkanRenderer::GetDeviceFeatures()
 				prop2.properties.limits.maxFragmentInputComponents);
 		}
 		m_featureControl.deviceExtensions.graphics_pipeline_library = gplOk;
+		if (!gplOk)
+		{
+			bool explicitDyn = GetConfig().vk_dynamic_rendering.GetValue();
+			if (const char* envDyn = std::getenv("CEMU_VK_DYNAMIC_RENDERING"); envDyn && *envDyn)
+				explicitDyn = (envDyn[0] != '0');
+			if (!explicitDyn)
+				m_featureControl.deviceExtensions.dynamic_rendering = false;
+		}
 	}
 	if (m_featureControl.deviceExtensions.attachment_feedback_loop_layout)
 		m_featureControl.deviceExtensions.attachment_feedback_loop_layout = attachmentFeedbackLoopLayoutFeature.attachmentFeedbackLoopLayout == VK_TRUE;
@@ -1920,9 +1928,10 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	bool requestGpl = GetConfig().vk_pipeline_libraries.GetValue();
 	if (const char* envGpl = std::getenv("CEMU_VK_PIPELINE_LIBRARIES"); envGpl && *envGpl)
 		requestGpl = (envGpl[0] != '0');
-	bool requestDynamicRendering = GetConfig().vk_dynamic_rendering.GetValue() || requestGpl;
+	bool explicitDynamicRendering = GetConfig().vk_dynamic_rendering.GetValue();
 	if (const char* envDyn = std::getenv("CEMU_VK_DYNAMIC_RENDERING"); envDyn && *envDyn)
-		requestDynamicRendering = (envDyn[0] != '0') || requestGpl;
+		explicitDynamicRendering = (envDyn[0] != '0');
+	bool requestDynamicRendering = explicitDynamicRendering || requestGpl;
 	info.deviceExtensions.dynamic_rendering = requestDynamicRendering && isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_library = requestGpl && isExtensionAvailable(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
 	info.deviceExtensions.extended_dynamic_state = requestGpl && isExtensionAvailable(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
@@ -1933,6 +1942,8 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 		info.deviceExtensions.extended_dynamic_state &&
 		info.deviceExtensions.extended_dynamic_state2 &&
 		isExtensionAvailable(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	if (!info.deviceExtensions.graphics_pipeline_library && !explicitDynamicRendering)
+		info.deviceExtensions.dynamic_rendering = false;
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
