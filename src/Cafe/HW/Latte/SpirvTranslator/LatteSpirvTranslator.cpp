@@ -1635,6 +1635,10 @@ namespace LatteSpirv
 						t.opcode == GPU7_TEX_INST_SAMPLE_LB || t.opcode == GPU7_TEX_INST_SAMPLE_LZ ||
 						t.opcode == GPU7_TEX_INST_FETCH4)
 					{
+						if (t.opcode == GPU7_TEX_INST_SAMPLE &&
+							t.textureFetch.unnormalized[0] && t.textureFetch.unnormalized[1] &&
+							t.textureFetch.unnormalized[2] && t.textureFetch.unnormalized[3])
+							return Reject("sample_unnormalized_rect");
 						int tu = t.textureFetch.textureIndex;
 						auto dim = shader->textureUnitDim[tu];
 						bool hasOffset = (t.textureFetch.offsetX != 0 || t.textureFetch.offsetY != 0 || t.textureFetch.offsetZ != 0);

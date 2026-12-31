@@ -3427,6 +3427,12 @@ void VulkanRenderer::ImguiEnd()
 		std::lock_guard<std::mutex> queueLock(m_queueSubmitMutex);
 		ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), m_state.currentCommandBuffer);
 	}
+	m_state.currentPipeline = VK_NULL_HANDLE;
+	m_state.currentPipelineIsGpl = false;
+	m_state.gplDynValid = false;
+	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -4843,6 +4849,11 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdBindPipeline(m_state.currentCommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 	m_state.currentPipeline = pipeline;
+	m_state.currentPipelineIsGpl = false;
+	m_state.gplDynValid = false;
+	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
+	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
 
 	auto outputUniforms = shader->FillUniformBlockBuffer(*texView, {imageWidth, imageHeight}, padView);
 
