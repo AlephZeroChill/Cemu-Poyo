@@ -13,12 +13,8 @@
 - **Deterministic, Rollbackable Fibers (`src/util/Fiber/`):**
   - Stock Cemu executes guest CafeOS threads on host OS fibers whose stacks and control state live outside the emulator's rollback state.
   - Cemu-Poyo replaces this with **snapshot-capable user-space fibers**: each fiber runs on a tracked user-space stack with custom register/context switching so live fiber stacks, CPU contexts, and single-core CafeOS scheduling can be captured and rolled back deterministically.
-- **Rewritten Vulkan Shader Compiler & Stateless GPL Pipeline (`src/Cafe/HW/Latte/SpirvTranslator/`, `VulkanGplCache`):**
-  - **Direct Latte → Scalar SSA IR → SPIR-V 1.3 translator:** Translates Wii U Latte shader bytecode straight to SPIR-V 1.3 without GLSL generation or `glslang`, using an in-place vectorized stateless vertex attribute decode loop and uniform-driven draw state (half-Z, alpha test, streamout) so each guest shader compiles once instead of multiplying per draw state.
-  - **Separate-stage `VK_EXT_graphics_pipeline_library` + `VK_KHR_dynamic_rendering`:** Compiles vertex and pixel stages independently with Extended Dynamic State 1/2 and fast-links them on the draw thread in microseconds.
-  - **Bind/load-time background precompilation:** Hooks `GX2SetVertexShader` / `GX2SetPixelShader` (including display lists) onto a priority worker pool so shaders compile ahead of their first draw, cutting cold match-load compile time and avoiding mid-match stalls.
-  - **Safe automatic fallback & overrides:** Auto-enabled on verified fast-linking GPL drivers (**Mesa RADV** and **NVIDIA proprietary**) with seamless fallback to the legacy Vulkan path on unsupported/non-allowlisted drivers, geometry shaders, rects, integer targets, or graphic-pack shader replacements. Override at runtime with `CEMU_VK_PIPELINE_LIBRARIES=0|1`, `CEMU_VK_SPIRV_TRANSLATOR=0`, or `CEMU_VK_DYNAMIC_RENDERING=0`.
-  - **Differential verification harness (`tests/shader_harness/`, built with `-DCEMU_BUILD_TESTS=ON`):** Includes offline front-end/driver benchmarks (`shader_oldfe`, `shader_drvbench`) and a headless Vulkan GPU differential oracle (`shader_oracle`) that executes legacy GLSL SPIR-V and direct SPIR-V side-by-side on the GPU.
+- **Direct SPIR-V Shader Compiler & Stateless Vulkan GPL Pipeline (`src/Cafe/HW/Latte/SpirvTranslator/`, `VulkanGplCache`):**
+  - Translates Latte bytecode directly to SPIR-V 1.3 (no GLSL/`glslang`), compiles vertex and pixel stages separately via `VK_EXT_graphics_pipeline_library` + `VK_KHR_dynamic_rendering`, and precompiles shaders in the background at GX2 bind/load time to eliminate draw-time stutter.
 - **Decoupled Vulkan Presentation:**
   - Renders to a 3-slot offscreen Vulkan ring handed off to a dedicated Present thread so display VBlank pacing never stalls rollback catch-up frames.
 - **BrawlOnline.net & GekkoNet Integration:**
