@@ -1517,6 +1517,19 @@ void VulkanRenderer::draw_updateGplDynamicState()
 		m_state.gplStencilMaskBackRaw = smBackRaw;
 	}
 
+	// 4. Blend constants and attachment feedback loop: guarantee all declared GPL
+	// dynamic states are initialized on first draw and after every non-GPL bind.
+	if (force)
+	{
+		draw_updateVkBlendConstants();
+		if (UseAttachmentFeedbackLoop())
+		{
+			VkImageAspectFlags feedbackAspect = m_state.m_curRenderpassSelfDependencyInfo.GetAspectMask();
+			vkCmdSetAttachmentFeedbackLoopEnableEXT(cmd, feedbackAspect);
+			m_state.feedbackLoopImageAspect = feedbackAspect;
+		}
+	}
+
 	m_state.gplDynValid = true;
 }
 

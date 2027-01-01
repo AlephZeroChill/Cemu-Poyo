@@ -275,6 +275,8 @@ uint32 VulkanGplCache::GetTopologyClass(Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMI
 	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_LOOP:
 	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::LINE_STRIP_ADJACENT:
 		return 1;
+	case Latte::LATTE_VGT_PRIMITIVE_TYPE::E_PRIMITIVE_TYPE::RECTS:
+		return 3;
 	default:
 		return 2;
 	}
@@ -492,6 +494,9 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 	VkPipelineViewportStateCreateInfo vpState{};
 	VkPipelineRasterizationStateCreateInfo rsState{};
 	VkPipelineRasterizationDepthClipStateCreateInfoEXT depthClipExt{};
+	// Match s_foDyn (Khronos Vulkan-Docs #2504): declare
+	// VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT across PreRast,
+	// FragShader, and FragOutput whenever attachment feedback loops are enabled.
 	static const VkDynamicState s_preRasterDyn[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
 		VK_DYNAMIC_STATE_SCISSOR,
@@ -500,6 +505,7 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE_EXT,
 		VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE_EXT,
 		VK_DYNAMIC_STATE_DEPTH_BIAS,
+		VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
 	};
 
 	// Fragment shader state
@@ -514,7 +520,9 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
 		VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
 		VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+		VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
 	};
+	const bool useFeedbackLoop = m_renderer->UseAttachmentFeedbackLoop();
 
 	VkPipelineDynamicStateCreateInfo dynState{};
 	dynState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
@@ -538,7 +546,7 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		rsState.depthBiasEnable = VK_FALSE;
 		rsState.lineWidth = 1.0f;
 
-		dynState.dynamicStateCount = (uint32)std::size(s_preRasterDyn);
+		dynState.dynamicStateCount = (uint32)std::size(s_preRasterDyn) - (useFeedbackLoop ? 0u : 1u);
 		dynState.pDynamicStates = s_preRasterDyn;
 
 		pipeInfo.pViewportState = &vpState;
@@ -556,7 +564,7 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 		msState.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 		msState.sampleShadingEnable = VK_FALSE;
 
-		dynState.dynamicStateCount = (uint32)std::size(s_fragShaderDyn);
+		dynState.dynamicStateCount = (uint32)std::size(s_fragShaderDyn) - (useFeedbackLoop ? 0u : 1u);
 		dynState.pDynamicStates = s_fragShaderDyn;
 
 		pipeInfo.pDepthStencilState = &dsState;

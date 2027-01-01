@@ -1570,8 +1570,8 @@ namespace
 				{
 					regs[mmSPI_PS_IN_CONTROL_0] = job.psInControl0;
 					regs[mmSPI_PS_IN_CONTROL_1] = job.psInControl1;
-					for (uint32 i = 0; i < job.psNumInputs && i < 32; i++)
-						regs[mmSPI_PS_INPUT_CNTL_0 + i] = job.psInputCntl[i];
+					for (uint32 i = 0; i < 32; i++)
+						regs[mmSPI_PS_INPUT_CNTL_0 + i] = (i < job.psNumInputs) ? job.psInputCntl[i] : 0u;
 					regs[mmCB_SHADER_MASK] = job.cbShaderMask;
 					regs[mmCB_SHADER_CONTROL] = job.cbShaderControl;
 					regs[mmDB_SHADER_CONTROL] = job.dbShaderControl;

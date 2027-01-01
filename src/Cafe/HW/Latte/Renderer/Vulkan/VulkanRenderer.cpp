@@ -1858,12 +1858,8 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 
 	createInfo.pNext = deviceExtensionStructs;
 
-	if (!m_layerNames.empty())
-	{
-		createInfo.enabledLayerCount = m_layerNames.size();
-		createInfo.ppEnabledLayerNames = m_layerNames.data();
-	}
-
+	// Device layers are deprecated (VUID-VkDeviceCreateInfo-enabledLayerCount-12384);
+	// validation layers are enabled at instance creation time.
 	return createInfo;
 }
 
@@ -2399,6 +2395,28 @@ bool VulkanRenderer::ShouldUseDecoupledPresent() const
 	return Rollback::IsEnabled();
 }
 
+static std::array<VkSubpassDependency, 2> BuildDecoupledOffscreenSubpassDependencies()
+{
+	// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
+	VkSubpassDependency depIn{};
+	depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
+	depIn.dstSubpass = 0;
+	depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+	VkSubpassDependency depOut{};
+	depOut.srcSubpass = 0;
+	depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
+	depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+	return { depIn, depOut };
+}
+
 void VulkanRenderer::InitDecoupledPresent()
 {
 	if (!ShouldUseDecoupledPresent())
@@ -2428,24 +2446,7 @@ void VulkanRenderer::InitDecoupledPresent()
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorRef;
 
-	// Ensure any prior PresentThread copy/blit reading this slot completes before LatteThread overwrites it
-	VkSubpassDependency depIn{};
-	depIn.srcSubpass = VK_SUBPASS_EXTERNAL;
-	depIn.dstSubpass = 0;
-	depIn.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depIn.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depIn.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	depIn.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-	VkSubpassDependency depOut{};
-	depOut.srcSubpass = 0;
-	depOut.dstSubpass = VK_SUBPASS_EXTERNAL;
-	depOut.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depOut.dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	depOut.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	depOut.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-	VkSubpassDependency deps[2] = { depIn, depOut };
+	const auto deps = BuildDecoupledOffscreenSubpassDependencies();
 
 	VkRenderPassCreateInfo rpInfo{};
 	rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -2453,8 +2454,8 @@ void VulkanRenderer::InitDecoupledPresent()
 	rpInfo.pAttachments = &colorAttachment;
 	rpInfo.subpassCount = 1;
 	rpInfo.pSubpasses = &subpass;
-	rpInfo.dependencyCount = 2;
-	rpInfo.pDependencies = deps;
+	rpInfo.dependencyCount = static_cast<uint32_t>(deps.size());
+	rpInfo.pDependencies = deps.data();
 	if (vkCreateRenderPass(m_logicalDevice, &rpInfo, nullptr, &state->renderPass) != VK_SUCCESS)
 	{
 		cemuLog_log(LogType::Force, "[Vulkan] Failed to create offscreen present renderpass; falling back to direct present");
@@ -3151,12 +3152,20 @@ void VulkanRenderer::ImguiInit()
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorAttachmentRef;
 
+	const auto decoupledDeps = BuildDecoupledOffscreenSubpassDependencies();
 	VkRenderPassCreateInfo renderPassInfo = {};
 	renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
 	renderPassInfo.attachmentCount = 1;
 	renderPassInfo.pAttachments = &colorAttachment;
 	renderPassInfo.subpassCount = 1;
 	renderPassInfo.pSubpasses = &subpass;
+	// VUID-VkRenderPassBeginInfo-renderPass-00904: match InitDecoupledPresent offscreen
+	// subpass dependencies so m_imguiRenderPass is compatible with offscreen slot framebuffers.
+	if (m_mainDecoupledPresent)
+	{
+		renderPassInfo.dependencyCount = static_cast<uint32_t>(decoupledDeps.size());
+		renderPassInfo.pDependencies = decoupledDeps.data();
+	}
 	const auto result = vkCreateRenderPass(m_logicalDevice, &renderPassInfo, nullptr, &m_imguiRenderPass);
 	if (result != VK_SUCCESS)
 		throw VkException(result, "can't create imgui renderpass");
@@ -3455,6 +3464,11 @@ void VulkanRenderer::ImguiEnd()
 	m_state.prevPolygonFrontOffsetU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontScaleU32 = 0xFFFFFFFF;
 	m_state.prevPolygonFrontClampU32 = 0xFFFFFFFF;
+	// ImGui_ImplVulkan_SetupRenderState binds ImGui's vertex buffer (slot 0) and index buffer.
+	m_state.currentVertexBinding[0].offset = 0xFFFFFFFF;
+	m_state.activeIndexType = Renderer::INDEX_TYPE::NONE;
+	m_state.activeIndexBufferIndex = std::numeric_limits<uint32>::max();
+	m_state.activeIndexBufferOffset = std::numeric_limits<uint32>::max();
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
 	// restore viewport and scissor box
@@ -4893,8 +4907,9 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 
 	vkCmdEndRenderPass(m_state.currentCommandBuffer);
 
-	// restore viewport
+	// restore viewport and scissor box
 	vkCmdSetViewport(m_state.currentCommandBuffer, 0, 1, &m_state.currentViewport);
+	vkCmdSetScissor(m_state.currentCommandBuffer, 0, 1, &m_state.currentScissorRect);
 
 	// mark current target image as well defined
 	SetHasDefinedRenderTargetImage(mainWindow, true);

@@ -214,12 +214,14 @@ namespace LatteSpirv
 				if (shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_REMAPPED)
 				{
 					uint32_t cnt = static_cast<uint32_t>(shader->list_remappedUniformEntries.size());
-					uo.offset_remapped = addMember(UfMemberKind::Remapped, 16, 16 * cnt, ValType::I32, 4, cnt);
+					if (cnt > 0)
+						uo.offset_remapped = addMember(UfMemberKind::Remapped, 16, 16 * cnt, ValType::I32, 4, cnt);
 				}
 				else if (shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CFILE)
 				{
 					uint32_t cnt = ctx->analyzer.uniformRegisterAccessTracker.DetermineSize(ctx->shaderBaseHash, 256);
-					uo.offset_uniformRegister = addMember(UfMemberKind::UniformRegister, 16, 16 * cnt, ValType::I32, 4, cnt);
+					if (cnt > 0)
+						uo.offset_uniformRegister = addMember(UfMemberKind::UniformRegister, 16, 16 * cnt, ValType::I32, 4, cnt);
 					uo.count_uniformRegister = cnt;
 				}
 				else if (shader->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CBANK)
@@ -1199,7 +1201,7 @@ namespace LatteSpirv
 						SsaId b = ReadAluSource(inst, 1, ValType::F32, c1);
 						SsaId c = ReadAluSource(inst, 2, ValType::F32, c2);
 						if (a == kInvalidSsa || b == kInvalidSsa || c == kInvalidSsa) return Reject("bad_op3_src");
-						bool useStrict = strictMul && (inst.opcode != ALU_OP3_INST_MULADD_IEEE) && !c0 && !c1;
+						bool useStrict = strictMul && (inst.opcode != ALU_OP3_INST_MULADD_IEEE);
 						SsaId prod = ir.EmitFMulNonIEEE(a, b, useStrict);
 						SsaId sum = ir.EmitBinary(IrOp::FAdd, ValType::F32, prod, c);
 						if (inst.opcode == ALU_OP3_INST_MULADD_M2)
@@ -1302,7 +1304,7 @@ namespace LatteSpirv
 					SsaId a = ReadAluSource(inst, 0, ValType::F32, c0);
 					SsaId b = ReadAluSource(inst, 1, ValType::F32, c1);
 					if (a == kInvalidSsa || b == kInvalidSsa) return Reject("bad_mul_src");
-					bool useStrict = strictMul && !c0 && !c1;
+					bool useStrict = strictMul;
 					SsaId r = ir.EmitFMulNonIEEE(a, b, useStrict);
 					RecordAluOutput(inst, ApplyOmodAndClamp(inst, r));
 					return true;
