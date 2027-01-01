@@ -551,6 +551,7 @@ private:
 		}limits;
 
 		bool geometryShader{ false };
+		bool imageCubeArray{ false };
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
