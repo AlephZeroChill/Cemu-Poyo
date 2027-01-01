@@ -783,7 +783,8 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 
 	deviceFeatures.independentBlend = VK_TRUE;
 	deviceFeatures.samplerAnisotropy = VK_TRUE;
-	deviceFeatures.imageCubeArray = VK_TRUE;
+	deviceFeatures.imageCubeArray = deviceFeatures2.features.imageCubeArray;
+	m_featureControl.imageCubeArray = deviceFeatures.imageCubeArray == VK_TRUE;
 	//moltenVK supports logicOp via private api
 	deviceFeatures.logicOp = deviceFeatures2.features.logicOp;
 	if (!deviceFeatures.logicOp) {
@@ -3041,12 +3042,14 @@ void VulkanRenderer::CreateNullTexture(NullTexture& nullTex, VkImageType imageTy
 
 	VkClearColorValue clrColor{};
 	for (uint32 layer = 0; layer < arrayLayers; layer++)
-		ClearColorImageRaw(nullTex.image, 0, layer, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+		ClearColorImageRaw(nullTex.image, layer, 0, clrColor, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 	// texture view
 	VkImageViewCreateInfo viewInfo{};
 	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 	viewInfo.image = nullTex.image;
-	viewInfo.viewType = viewType;
+	viewInfo.viewType = (viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && !m_featureControl.imageCubeArray)
+		? VK_IMAGE_VIEW_TYPE_CUBE
+		: viewType;
 	viewInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
 	viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	viewInfo.subresourceRange.baseMipLevel = 0;
