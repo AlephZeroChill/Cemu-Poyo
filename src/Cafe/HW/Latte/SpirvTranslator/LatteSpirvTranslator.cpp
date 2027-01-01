@@ -18,6 +18,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 namespace LatteSpirv
 {
@@ -71,12 +72,14 @@ namespace LatteSpirv
 			bool isPS{ false };
 			bool strictMul{ true };
 			bool hasControlFlow{ false };
+			bool depth0AlwaysActive{ true };
 			bool writesDepth{ false };
 			bool usesVertexId{ false };
 			bool usesInstanceId{ false };
 			bool usesPointCoord{ false };
 			bool usesFrontFacing{ false };
 			bool activeMaskAlwaysTrueAtTop{ true };
+			int cfNestingDepth{ 0 };
 
 			// Uniform block layout
 			std::array<UfMemberLayout, static_cast<size_t>(UfMemberKind::Count)> ufMembers{};
@@ -92,12 +95,20 @@ namespace LatteSpirv
 
 			// Register state: pure SSA when !needsVar, cached LocalVar when needsVar
 			std::array<std::array<bool, 4>, 128> gprNeedsVar{};
+			std::array<std::array<bool, 4>, 128> gprWrittenInGuarded{};
 			std::array<std::array<uint32_t, 4>, 128> gprVarId{};
 			std::array<std::array<SsaId, 4>, 128> gprSsa{};
 
 			std::array<bool, 4> arNeedsVar{};
+			std::array<bool, 4> arWrittenInGuarded{};
 			std::array<uint32_t, 4> arVarId{};
 			std::array<SsaId, 4> arSsa{};
+
+			// Static uniform/cbank load CSE caches (top-level dominates all; local cleared per block)
+			std::unordered_map<uint64_t, SsaId> topUfCache;
+			std::unordered_map<uint64_t, SsaId> localUfCache;
+			std::unordered_map<uint64_t, SsaId> topCbankCache;
+			std::unordered_map<uint64_t, SsaId> localCbankCache;
 
 			// Active mask stack local vars (when modifiesPixelActiveState)
 			std::vector<uint32_t> activeStackVar;
@@ -319,30 +330,69 @@ namespace LatteSpirv
 				return true;
 			}
 
+			bool NeedsCfGuard(const LatteDecompilerCFInstruction& cf, bool alwaysTrueAtTop) const
+			{
+				if (!ctx->analyzer.modifiesPixelActiveState || alwaysTrueAtTop)
+					return false;
+				int cIdx = (cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE) ? cf.activeStackDepth : (cf.activeStackDepth + 1);
+				if (depth0AlwaysActive && cIdx == 1)
+					return false;
+				return true;
+			}
+
 			void AnalyzeControlFlowVars()
 			{
 				hasControlFlow = ctx->analyzer.modifiesPixelActiveState || ctx->analyzer.hasLoops;
+				depth0AlwaysActive = true;
 				for (auto& row : gprNeedsVar) row.fill(false);
+				for (auto& row : gprWrittenInGuarded) row.fill(false);
 				for (auto& row : gprVarId) row.fill(0xFFFFFFFFu);
 				for (auto& row : gprSsa) row.fill(kInvalidSsa);
 				arNeedsVar.fill(false);
+				arWrittenInGuarded.fill(false);
 				arVarId.fill(0xFFFFFFFFu);
 				arSsa.fill(kInvalidSsa);
 
 				if (!hasControlFlow)
 					return;
 
-				// Determine which (gpr, chan) and AR[chan] are written inside any conditional/loop region.
-				// Any register written while inside a branch or loop (or at depth > 0 or inside loopDepth > 0)
-				// gets a scalar Function LocalVar so values merge cleanly across blocks.
+				// Pass 1: Determine if activeStackVar[0]/activeStackCVar[1] can ever become false.
+				// In standard structured shaders, all PUSH_BEFORE/ELSE occur at activeStackDepth >= 1,
+				// so depth 0 (activeStackCVar[1]) is provably always true.
+				for (const auto& cf : ctx->cfInstructions)
+				{
+					if ((cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE || cf.type == GPU7_CF_INST_ELSE || cf.type == GPU7_CF_INST_ALU_ELSE_AFTER) &&
+						cf.activeStackDepth <= 0)
+					{
+						depth0AlwaysActive = false;
+						break;
+					}
+					if ((cf.type == GPU7_CF_INST_ALU_POP_AFTER && cf.activeStackDepth < 1) ||
+						(cf.type == GPU7_CF_INST_ALU_POP2_AFTER && cf.activeStackDepth < 2) ||
+						(cf.type == GPU7_CF_INST_POP && cf.activeStackDepth < static_cast<int>(cf.popCount)))
+					{
+						depth0AlwaysActive = false;
+						break;
+					}
+				}
+
+				// Pass 2: Exact liveness for Function LocalVar promotion.
+				// A register (r, c) only needs a LocalVar when:
+				//   (1) it is written inside a guarded CF clause or loop (gprWrittenInGuarded), AND
+				//   (2) it has at least one upward-exposed read across a CF clause boundary (hasExposedRead).
+				// Registers written only at unconditional top-level stay pure SSA (dominating all later uses).
+				// Registers written only as clause-local temps inside a branch stay pure SSA (cache cleared at block edges).
+				std::array<std::array<bool, 4>, 128> hasExposedRead{};
+				std::array<bool, 4> arExposedRead{};
 				int loopDepth = 0;
-				bool seenBranchOrLoop = false;
+				bool alwaysTrueAtTop = true;
+
 				for (const auto& cf : ctx->cfInstructions)
 				{
 					if (cf.type == GPU7_CF_INST_LOOP_START_DX10 || cf.type == GPU7_CF_INST_LOOP_START_NO_AL)
 					{
+						alwaysTrueAtTop = false;
 						loopDepth++;
-						seenBranchOrLoop = true;
 						continue;
 					}
 					if (cf.type == GPU7_CF_INST_LOOP_END)
@@ -350,48 +400,176 @@ namespace LatteSpirv
 						if (loopDepth > 0) loopDepth--;
 						continue;
 					}
-					if (cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE || cf.type == GPU7_CF_INST_ELSE || cf.type == GPU7_CF_INST_ALU_ELSE_AFTER)
-						seenBranchOrLoop = true;
-
-					bool guarded = seenBranchOrLoop || (loopDepth > 0) || (cf.activeStackDepth > 0);
-					if (!guarded)
+					if (cf.type == GPU7_CF_INST_ELSE)
+					{
+						alwaysTrueAtTop = false;
 						continue;
-
-					for (const auto& a : cf.instructionsALU)
-					{
-						if (a.writeMask != 0 && a.destGpr < 128 && a.destElem < 4)
-							gprNeedsVar[a.destGpr][a.destElem] = true;
-						if (!a.isOP3 && (a.opcode == ALU_OP2_INST_MOVA_FLOOR || a.opcode == ALU_OP2_INST_MOVA_INT) && a.destElem < 4)
-							arNeedsVar[a.destElem] = true;
 					}
-					for (const auto& t : cf.instructionsTEX)
+
+					if (cf.type == GPU7_CF_INST_ALU || cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE ||
+						cf.type == GPU7_CF_INST_ALU_POP_AFTER || cf.type == GPU7_CF_INST_ALU_POP2_AFTER ||
+						cf.type == GPU7_CF_INST_ALU_BREAK || cf.type == GPU7_CF_INST_ALU_ELSE_AFTER)
 					{
-						if (t.opcode == GPU7_TEX_INST_SET_CUBEMAP_INDEX)
-							continue;
-						if (t.dstGpr >= 0 && t.dstGpr < 128)
+						if (cf.type != GPU7_CF_INST_ALU)
+							alwaysTrueAtTop = false;
+
+						bool inGuardedOrLoop = (loopDepth > 0) || NeedsCfGuard(cf, alwaysTrueAtTop);
+						std::array<std::array<bool, 4>, 128> clauseWritten{};
+						std::array<bool, 4> clauseArWritten{};
+
+						size_t n = cf.instructionsALU.size();
+						size_t i = 0;
+						while (i < n)
 						{
-							for (int c = 0; c < 4; c++)
+							uint32_t grpIdx = cf.instructionsALU[i].instructionGroupIndex;
+							size_t grpEnd = i;
+							while (grpEnd < n && cf.instructionsALU[grpEnd].instructionGroupIndex == grpIdx)
+								grpEnd++;
+
+							// All reads in an ALU group execute before any writes in the same group
+							for (size_t j = i; j < grpEnd; j++)
 							{
-								if (t.dstSel[c] != 7)
-									gprNeedsVar[t.dstGpr][c] = true;
+								const auto& a = cf.instructionsALU[j];
+								if (!a.isOP3 && a.opcode == ALU_OP2_INST_NOP)
+									continue;
+								int nOps = a.isOP3 ? 3 : 2;
+								for (int k = 0; k < nOps; k++)
+								{
+									const auto& op = a.sourceOperand[k];
+									if (GPU7_ALU_SRC_IS_GPR(op.sel))
+									{
+										uint32_t r = GPU7_ALU_SRC_GET_GPR_INDEX(op.sel);
+										uint32_t c = op.chan & 3u;
+										if (r < 128 && !clauseWritten[r][c])
+											hasExposedRead[r][c] = true;
+									}
+									if (op.rel != 0 && a.indexMode <= GPU7_INDEX_AR_W)
+									{
+										if (!clauseArWritten[a.indexMode])
+											arExposedRead[a.indexMode] = true;
+									}
+								}
+							}
+
+							for (size_t j = i; j < grpEnd; j++)
+							{
+								const auto& a = cf.instructionsALU[j];
+								if (a.writeMask != 0 && a.destGpr < 128 && a.destElem < 4)
+								{
+									clauseWritten[a.destGpr][a.destElem] = true;
+									if (inGuardedOrLoop)
+										gprWrittenInGuarded[a.destGpr][a.destElem] = true;
+								}
+								if (!a.isOP3 && (a.opcode == ALU_OP2_INST_MOVA_FLOOR || a.opcode == ALU_OP2_INST_MOVA_INT) && a.destElem < 4)
+								{
+									clauseArWritten[a.destElem] = true;
+									if (inGuardedOrLoop)
+										arWrittenInGuarded[a.destElem] = true;
+								}
+							}
+
+							i = grpEnd;
+						}
+					}
+					else if (cf.type == GPU7_CF_INST_TEX)
+					{
+						bool inGuardedOrLoop = (loopDepth > 0) || NeedsCfGuard(cf, alwaysTrueAtTop);
+						std::array<std::array<bool, 4>, 128> clauseWritten{};
+
+						for (const auto& t : cf.instructionsTEX)
+						{
+							if (t.srcGpr >= 0 && t.srcGpr < 128)
+							{
+								uint32_t sr = static_cast<uint32_t>(t.srcGpr);
+								if (t.opcode == GPU7_TEX_INST_VFETCH || t.opcode == GPU7_TEX_INST_SET_CUBEMAP_INDEX)
+								{
+									uint32_t c = static_cast<uint32_t>(t.textureFetch.srcSel[0] & 3);
+									if (!clauseWritten[sr][c])
+										hasExposedRead[sr][c] = true;
+								}
+								else if (t.opcode == GPU7_TEX_INST_GET_TEXTURE_RESINFO)
+								{
+									sint8 sel = t.textureFetch.srcSel[3];
+									if (sel >= 0 && sel < 4 && !clauseWritten[sr][sel])
+										hasExposedRead[sr][sel] = true;
+								}
+								else
+								{
+									for (int k = 0; k < 4; k++)
+									{
+										sint8 sel = t.textureFetch.srcSel[k];
+										if (sel >= 0 && sel < 4 && !clauseWritten[sr][sel])
+											hasExposedRead[sr][sel] = true;
+									}
+								}
+							}
+
+							if (t.opcode != GPU7_TEX_INST_SET_CUBEMAP_INDEX && t.dstGpr >= 0 && t.dstGpr < 128)
+							{
+								uint32_t dr = static_cast<uint32_t>(t.dstGpr);
+								for (int c = 0; c < 4; c++)
+								{
+									bool writesChan = (t.opcode == GPU7_TEX_INST_VFETCH)
+										? (t.dstSel[c] >= 0 && t.dstSel[c] < 4)
+										: (t.dstSel[c] != 7);
+									if (writesChan)
+									{
+										clauseWritten[dr][c] = true;
+										if (inGuardedOrLoop)
+											gprWrittenInGuarded[dr][c] = true;
+									}
+								}
+							}
+						}
+					}
+					else if (cf.type == GPU7_CF_INST_EXPORT || cf.type == GPU7_CF_INST_EXPORT_DONE)
+					{
+						uint32_t burstCount = cf.exportBurstCount + 1;
+						for (uint32_t b = 0; b < burstCount; b++)
+						{
+							uint32_t r = cf.exportSourceGPR + b;
+							if (r >= 128) break;
+							for (uint32_t c = 0; c < 4; c++)
+							{
+								uint8_t sel = cf.exportComponentSel[c];
+								if (sel < 4)
+									hasExposedRead[r][sel] = true;
+							}
+						}
+					}
+					else if (cf.type == GPU7_CF_INST_MEM_STREAM0_WRITE || cf.type == GPU7_CF_INST_MEM_STREAM1_WRITE)
+					{
+						uint32_t r = cf.exportSourceGPR;
+						uint32_t arrSize = std::min<uint32_t>(cf.memWriteArraySize + 1, 4u);
+						if (r < 128)
+						{
+							for (uint32_t c = 0; c < arrSize; c++)
+							{
+								if ((cf.memWriteCompMask & (1u << c)) != 0)
+									hasExposedRead[r][c] = true;
 							}
 						}
 					}
 				}
 
-				// Allocate scalar LocalVars (ValType::F32 for GPRs, ValType::I32 for AR)
 				for (uint32_t r = 0; r < 128; r++)
 				{
 					for (uint32_t c = 0; c < 4; c++)
 					{
-						if (gprNeedsVar[r][c])
+						if (gprWrittenInGuarded[r][c] && hasExposedRead[r][c])
+						{
+							gprNeedsVar[r][c] = true;
 							gprVarId[r][c] = ir.AllocLocalVar(ValType::F32, 0u);
+						}
 					}
 				}
 				for (uint32_t c = 0; c < 4; c++)
 				{
-					if (arNeedsVar[c])
+					if (arWrittenInGuarded[c] && arExposedRead[c])
+					{
+						arNeedsVar[c] = true;
 						arVarId[c] = ir.AllocLocalVar(ValType::I32, 0u);
+					}
 				}
 
 				// Active mask stack local vars
@@ -413,15 +591,56 @@ namespace LatteSpirv
 				{
 					for (uint32_t c = 0; c < 4; c++)
 					{
-						if (gprNeedsVar[r][c])
+						if (gprNeedsVar[r][c] || gprWrittenInGuarded[r][c])
 							gprSsa[r][c] = kInvalidSsa;
 					}
 				}
 				for (uint32_t c = 0; c < 4; c++)
 				{
-					if (arNeedsVar[c])
+					if (arNeedsVar[c] || arWrittenInGuarded[c])
 						arSsa[c] = kInvalidSsa;
 				}
+				localUfCache.clear();
+				localCbankCache.clear();
+			}
+
+			void EmitIf(SsaId cond)
+			{
+				IrInst ifI{}; ifI.op = IrOp::If; ifI.numArgs = 1; ifI.args[0] = cond;
+				ir.EmitRaw(ifI);
+				cfNestingDepth++;
+				InvalidateBlockCache();
+			}
+
+			void EmitElse()
+			{
+				IrInst el{}; el.op = IrOp::Else;
+				ir.EmitRaw(el);
+				InvalidateBlockCache();
+			}
+
+			void EmitEndIf()
+			{
+				IrInst ei{}; ei.op = IrOp::EndIf;
+				ir.EmitRaw(ei);
+				cfNestingDepth--;
+				InvalidateBlockCache();
+			}
+
+			void EmitLoopBegin()
+			{
+				IrInst lb{}; lb.op = IrOp::LoopBegin;
+				ir.EmitRaw(lb);
+				cfNestingDepth++;
+				InvalidateBlockCache();
+			}
+
+			void EmitLoopEnd()
+			{
+				IrInst le{}; le.op = IrOp::LoopEnd;
+				ir.EmitRaw(le);
+				cfNestingDepth--;
+				InvalidateBlockCache();
 			}
 
 			SsaId ReadGpr(uint32_t r, uint32_t c)
@@ -478,6 +697,18 @@ namespace LatteSpirv
 
 			SsaId LoadUfScalar(UfMemberKind kind, uint32_t arrayIdxOrChan, uint32_t chan = 0, SsaId dynIdx = kInvalidSsa)
 			{
+				uint64_t cacheKey = 0;
+				if (dynIdx == kInvalidSsa)
+				{
+					cacheKey = (static_cast<uint64_t>(kind) << 40) | (static_cast<uint64_t>(arrayIdxOrChan) << 8) | static_cast<uint64_t>(chan);
+					if (auto it = topUfCache.find(cacheKey); it != topUfCache.end())
+						return it->second;
+					if (cfNestingDepth > 0)
+					{
+						if (auto it = localUfCache.find(cacheKey); it != localUfCache.end())
+							return it->second;
+					}
+				}
 				const auto& m = ufMembers[static_cast<size_t>(kind)];
 				IrInst inst{};
 				inst.op = IrOp::LoadUniformBlockScalar;
@@ -490,11 +721,31 @@ namespace LatteSpirv
 					inst.numArgs = 1;
 					inst.args[0] = dynIdx;
 				}
-				return ir.EmitRaw(inst);
+				SsaId res = ir.EmitRaw(inst);
+				if (dynIdx == kInvalidSsa)
+				{
+					if (cfNestingDepth == 0)
+						topUfCache.emplace(cacheKey, res);
+					else
+						localUfCache.emplace(cacheKey, res);
+				}
+				return res;
 			}
 
 			SsaId LoadCbankScalar(uint32_t bankIdx, uint32_t staticOff, uint32_t chan, SsaId dynIdx = kInvalidSsa)
 			{
+				uint64_t cacheKey = 0;
+				if (dynIdx == kInvalidSsa)
+				{
+					cacheKey = (static_cast<uint64_t>(bankIdx) << 40) | (static_cast<uint64_t>(staticOff) << 8) | static_cast<uint64_t>(chan);
+					if (auto it = topCbankCache.find(cacheKey); it != topCbankCache.end())
+						return it->second;
+					if (cfNestingDepth > 0)
+					{
+						if (auto it = localCbankCache.find(cacheKey); it != localCbankCache.end())
+							return it->second;
+					}
+				}
 				IrInst inst{};
 				inst.op = IrOp::LoadCbankScalar;
 				inst.type = ValType::F32;
@@ -506,7 +757,15 @@ namespace LatteSpirv
 					inst.numArgs = 1;
 					inst.args[0] = dynIdx;
 				}
-				return ir.EmitRaw(inst);
+				SsaId res = ir.EmitRaw(inst);
+				if (dynIdx == kInvalidSsa)
+				{
+					if (cfNestingDepth == 0)
+						topCbankCache.emplace(cacheKey, res);
+					else
+						localCbankCache.emplace(cacheKey, res);
+				}
+				return res;
 			}
 
 			// Stateless vertex attribute decode is emitted once in vectorized SPIR-V (single non-unrolled
@@ -1297,8 +1556,15 @@ namespace LatteSpirv
 					{
 						int d = cf.activeStackDepth;
 						ir.EmitVarStore(activeStackVar[d], pred);
-						SsaId parentC = ir.EmitVarLoad(activeStackCVar[d]);
-						ir.EmitVarStore(activeStackCVar[d + 1], ir.EmitBinary(IrOp::LogAnd, ValType::Bool, pred, parentC));
+						if (depth0AlwaysActive && d == 1)
+						{
+							ir.EmitVarStore(activeStackCVar[2], pred);
+						}
+						else
+						{
+							SsaId parentC = ir.EmitVarLoad(activeStackCVar[d]);
+							ir.EmitVarStore(activeStackCVar[d + 1], ir.EmitBinary(IrOp::LogAnd, ValType::Bool, pred, parentC));
+						}
 					}
 					else if (cf.type == GPU7_CF_INST_ALU_BREAK)
 					{
@@ -1782,9 +2048,7 @@ namespace LatteSpirv
 					return Reject("streamout_bad_base");
 
 				SsaId en = ir.EmitBinary(IrOp::INe, ValType::Bool, LoadUfScalar(UfMemberKind::StreamoutEnable, 0), ir.ConstU32(0));
-				IrInst ifI{}; ifI.op = IrOp::If; ifI.numArgs = 1; ifI.args[0] = en;
-				ir.EmitRaw(ifI);
-				InvalidateBlockCache();
+				EmitIf(en);
 
 				uint32_t arrSize = cf.memWriteArraySize + 1;
 				for (uint32_t i = 0; i < arrSize && i < 4; i++)
@@ -1797,9 +2061,7 @@ namespace LatteSpirv
 					ir.EmitRaw(sw);
 				}
 
-				IrInst endIf{}; endIf.op = IrOp::EndIf;
-				ir.EmitRaw(endIf);
-				InvalidateBlockCache();
+				EmitEndIf();
 				return true;
 			}
 
@@ -1817,21 +2079,27 @@ namespace LatteSpirv
 						if (cf.type != GPU7_CF_INST_ALU)
 							activeMaskAlwaysTrueAtTop = false;
 
-						bool emitGuard = modActive && !activeMaskAlwaysTrueAtTop;
+						bool emitGuard = NeedsCfGuard(cf, activeMaskAlwaysTrueAtTop);
 						if (emitGuard)
 						{
 							int cIdx = (cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE) ? cf.activeStackDepth : (cf.activeStackDepth + 1);
 							SsaId cond = ir.EmitVarLoad(activeStackCVar[cIdx]);
-							IrInst ifI{}; ifI.op = IrOp::If; ifI.numArgs = 1; ifI.args[0] = cond;
-							ir.EmitRaw(ifI);
-							InvalidateBlockCache();
+							EmitIf(cond);
 						}
 
 						if (cf.type == GPU7_CF_INST_ALU_PUSH_BEFORE)
 						{
 							int d = cf.activeStackDepth;
-							ir.EmitVarStore(activeStackVar[d], ir.EmitVarLoad(activeStackVar[d - 1]));
-							ir.EmitVarStore(activeStackCVar[d + 1], ir.EmitVarLoad(activeStackCVar[d]));
+							if (depth0AlwaysActive && d == 1)
+							{
+								ir.EmitVarStore(activeStackVar[1], ir.ConstBool(true));
+								ir.EmitVarStore(activeStackCVar[2], ir.ConstBool(true));
+							}
+							else
+							{
+								ir.EmitVarStore(activeStackVar[d], ir.EmitVarLoad(activeStackVar[d - 1]));
+								ir.EmitVarStore(activeStackCVar[d + 1], ir.EmitVarLoad(activeStackCVar[d]));
+							}
 						}
 
 						if (cf.type == GPU7_CF_INST_ALU_BREAK)
@@ -1854,35 +2122,39 @@ namespace LatteSpirv
 						{
 							if (emitGuard)
 							{
-								IrInst el{}; el.op = IrOp::Else;
-								ir.EmitRaw(el);
-								InvalidateBlockCache();
+								EmitElse();
 								int d = cf.activeStackDepth;
 								ir.EmitVarStore(activeStackVar[d], ir.ConstBool(false));
 								ir.EmitVarStore(activeStackCVar[d + 1], ir.ConstBool(false));
-								IrInst ei{}; ei.op = IrOp::EndIf;
-								ir.EmitRaw(ei);
-								InvalidateBlockCache();
+								EmitEndIf();
 							}
 						}
 						else if (emitGuard)
 						{
-							IrInst ei{}; ei.op = IrOp::EndIf;
-							ir.EmitRaw(ei);
-							InvalidateBlockCache();
+							EmitEndIf();
 						}
 
 						if (cf.type == GPU7_CF_INST_ALU_POP_AFTER)
 						{
 							int d = cf.activeStackDepth - 1;
-							SsaId v = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
-							ir.EmitVarStore(activeStackCVar[d + 1], v);
+							if (!(depth0AlwaysActive && d == 0))
+							{
+								SsaId v = (depth0AlwaysActive && d == 1)
+									? ir.EmitVarLoad(activeStackVar[1])
+									: ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
+								ir.EmitVarStore(activeStackCVar[d + 1], v);
+							}
 						}
 						else if (cf.type == GPU7_CF_INST_ALU_POP2_AFTER)
 						{
 							int d = cf.activeStackDepth - 2;
-							SsaId v = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
-							ir.EmitVarStore(activeStackCVar[d + 1], v);
+							if (!(depth0AlwaysActive && d == 0))
+							{
+								SsaId v = (depth0AlwaysActive && d == 1)
+									? ir.EmitVarLoad(activeStackVar[1])
+									: ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
+								ir.EmitVarStore(activeStackCVar[d + 1], v);
+							}
 						}
 						else if (cf.type == GPU7_CF_INST_ALU_ELSE_AFTER)
 						{
@@ -1891,27 +2163,25 @@ namespace LatteSpirv
 							int d = cf.activeStackDepth;
 							SsaId flipped = ir.EmitUnary(IrOp::LogNot, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]));
 							ir.EmitVarStore(activeStackVar[d], flipped);
-							SsaId c = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, flipped, ir.EmitVarLoad(activeStackCVar[d]));
+							SsaId c = (depth0AlwaysActive && d == 1)
+								? flipped
+								: ir.EmitBinary(IrOp::LogAnd, ValType::Bool, flipped, ir.EmitVarLoad(activeStackCVar[d]));
 							ir.EmitVarStore(activeStackCVar[d + 1], c);
 						}
 					}
 					else if (cf.type == GPU7_CF_INST_TEX)
 					{
-						bool emitGuard = modActive && !activeMaskAlwaysTrueAtTop;
+						bool emitGuard = NeedsCfGuard(cf, activeMaskAlwaysTrueAtTop);
 						if (emitGuard)
 						{
 							SsaId cond = ir.EmitVarLoad(activeStackCVar[cf.activeStackDepth + 1]);
-							IrInst ifI{}; ifI.op = IrOp::If; ifI.numArgs = 1; ifI.args[0] = cond;
-							ir.EmitRaw(ifI);
-							InvalidateBlockCache();
+							EmitIf(cond);
 						}
 						if (!EmitTexClause(cf))
 							return false;
 						if (emitGuard)
 						{
-							IrInst ei{}; ei.op = IrOp::EndIf;
-							ir.EmitRaw(ei);
-							InvalidateBlockCache();
+							EmitEndIf();
 						}
 					}
 					else if (cf.type == GPU7_CF_INST_EXPORT || cf.type == GPU7_CF_INST_EXPORT_DONE)
@@ -1925,14 +2195,21 @@ namespace LatteSpirv
 						int d = cf.activeStackDepth;
 						SsaId flipped = ir.EmitUnary(IrOp::LogNot, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]));
 						ir.EmitVarStore(activeStackVar[d], flipped);
-						SsaId c = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, flipped, ir.EmitVarLoad(activeStackCVar[d]));
+						SsaId c = (depth0AlwaysActive && d == 1)
+							? flipped
+							: ir.EmitBinary(IrOp::LogAnd, ValType::Bool, flipped, ir.EmitVarLoad(activeStackCVar[d]));
 						ir.EmitVarStore(activeStackCVar[d + 1], c);
 					}
 					else if (cf.type == GPU7_CF_INST_POP)
 					{
 						int d = cf.activeStackDepth - static_cast<int>(cf.popCount);
-						SsaId v = ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
-						ir.EmitVarStore(activeStackCVar[d + 1], v);
+						if (!(depth0AlwaysActive && d == 0))
+						{
+							SsaId v = (depth0AlwaysActive && d == 1)
+								? ir.EmitVarLoad(activeStackVar[1])
+								: ir.EmitBinary(IrOp::LogAnd, ValType::Bool, ir.EmitVarLoad(activeStackVar[d]), ir.EmitVarLoad(activeStackCVar[d]));
+							ir.EmitVarStore(activeStackCVar[d + 1], v);
+						}
 					}
 					else if (cf.type == GPU7_CF_INST_LOOP_START_DX10 || cf.type == GPU7_CF_INST_LOOP_START_NO_AL)
 					{
@@ -1945,9 +2222,7 @@ namespace LatteSpirv
 						ir.EmitVarStore(cntVar, ir.ConstI32(0));
 						loopCounterVars.push_back(cntVar);
 
-						IrInst lb{}; lb.op = IrOp::LoopBegin;
-						ir.EmitRaw(lb);
-						InvalidateBlockCache();
+						EmitLoopBegin();
 
 						SsaId active = ir.EmitVarLoad(activeStackCVar[cf.activeStackDepth + 1]);
 						SsaId cnt = ir.EmitVarLoad(cntVar);
@@ -1965,11 +2240,10 @@ namespace LatteSpirv
 						loopActiveVars.pop_back();
 						loopCounterVars.pop_back();
 
-						IrInst le{}; le.op = IrOp::LoopEnd;
-						ir.EmitRaw(le);
-						InvalidateBlockCache();
+						EmitLoopEnd();
 
-						ir.EmitVarStore(activeStackCVar[cf.activeStackDepth + 1], ir.EmitVarLoad(savedVar));
+						if (!(depth0AlwaysActive && cf.activeStackDepth == 0))
+							ir.EmitVarStore(activeStackCVar[cf.activeStackDepth + 1], ir.EmitVarLoad(savedVar));
 					}
 					else if (cf.type == GPU7_CF_INST_LOOP_BREAK)
 					{
