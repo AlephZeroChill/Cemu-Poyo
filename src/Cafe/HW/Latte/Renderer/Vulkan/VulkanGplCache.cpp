@@ -579,6 +579,7 @@ void VulkanGplCache::CompileStageInternal(StageLibrary* lib, bool isRenderThread
 	if (res == VK_SUCCESS && pipe != VK_NULL_HANDLE)
 	{
 		lib->pipeline = pipe;
+		m_renderer->m_pipeline_cache_semaphore.notify();
 		if (lib->isVertex)
 		{
 			m_vsCompiledCount.fetch_add(1, std::memory_order_relaxed);
@@ -948,7 +949,7 @@ VkPipeline VulkanGplCache::GetOrCreateViLibrary(const LatteContextRegister& lcr,
 	VkPipelineInputAssemblyStateCreateInfo iaState{};
 	iaState.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
 	iaState.topology = (topologyClass == 0) ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
-		: ((topologyClass == 1) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		: ((topologyClass == 1) ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
 	iaState.primitiveRestartEnable = VK_FALSE;
 
 	static const VkDynamicState s_viDyn[] = {
