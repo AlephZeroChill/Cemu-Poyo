@@ -1,4 +1,5 @@
 #include "TitleInfo.h"
+#include "AppXmlParsePolicy.h"
 #include "Cafe/Filesystem/fscDeviceHostFS.h"
 #include "Cafe/Filesystem/WUHB/WUHBReader.h"
 #include "Cafe/Filesystem/FST/FST.h"
@@ -431,6 +432,7 @@ bool TitleInfo::Mount(std::string_view virtualPath, std::string_view subfolder, 
 		{
 			cemuLog_log(LogType::Force, "Failed to mount {} to {}", virtualPath, subfolder);
 			delete m_wudVolume;
+			m_wudVolume = nullptr;
 			return false;
 		}
 	}
@@ -447,6 +449,7 @@ bool TitleInfo::Mount(std::string_view virtualPath, std::string_view subfolder, 
 		{
 			cemuLog_log(LogType::Force, "Failed to mount {} to {}", virtualPath, subfolder);
 			_ZArchivePool_ReleaseInstance(m_fullPath, m_zarchive);
+			m_zarchive = nullptr;
 			return false;
 		}
 	}
@@ -628,22 +631,49 @@ bool TitleInfo::ParseAppXml(std::vector<uint8>& appXmlData)
 	if (!root)
 		return false;
 
-	m_parsedAppXml = new ParsedAppXml();
+	auto parsed = std::make_unique<ParsedAppXml>();
+	bool hasTitleId = false;
 
 	for (const auto& child : root.children())
 	{
 		std::string_view name = child.name();
+		uint64_t val = 0;
 		if (name == "title_version")
-			m_parsedAppXml->title_version = (uint16)std::stoull(child.text().as_string(), nullptr, 16);
+		{
+			if (!TitleListPolicy::TryParseAppXmlUnsigned(child.text().as_string(), 16, val) || val > 0xFFFFull)
+				return false;
+			parsed->title_version = static_cast<uint16>(val);
+		}
 		else if (name == "title_id")
-			m_parsedAppXml->title_id = std::stoull(child.text().as_string(), nullptr, 16);
+		{
+			if (!TitleListPolicy::TryParseAppXmlUnsigned(child.text().as_string(), 16, val))
+				return false;
+			parsed->title_id = val;
+			hasTitleId = true;
+		}
 		else if (name == "app_type")
-			m_parsedAppXml->app_type = (uint32)std::stoull(child.text().as_string(), nullptr, 16);
+		{
+			if (!TitleListPolicy::TryParseAppXmlUnsigned(child.text().as_string(), 16, val) || val > 0xFFFFFFFFull)
+				return false;
+			parsed->app_type = static_cast<uint32>(val);
+		}
 		else if (name == "group_id")
-			m_parsedAppXml->group_id = (uint32)std::stoull(child.text().as_string(), nullptr, 16);
+		{
+			if (!TitleListPolicy::TryParseAppXmlUnsigned(child.text().as_string(), 16, val) || val > 0xFFFFFFFFull)
+				return false;
+			parsed->group_id = static_cast<uint32>(val);
+		}
 		else if (name == "sdk_version")
-			m_parsedAppXml->sdk_version = (uint32)std::stoull(child.text().as_string(), nullptr, 10);
+		{
+			if (!TitleListPolicy::TryParseAppXmlUnsigned(child.text().as_string(), 10, val) || val > 0xFFFFFFFFull)
+				return false;
+			parsed->sdk_version = static_cast<uint32>(val);
+		}
 	}
+	if (!hasTitleId)
+		return false;
+	delete m_parsedAppXml;
+	m_parsedAppXml = parsed.release();
 	return true;
 }
 
