@@ -24,9 +24,12 @@ constexpr uint32_t kOffPipeLimit = abi::ScratchOffset(abi::kSlotPipeLimit);
 constexpr uint32_t kFrame = 160;
 
 void Dispatch(Emitter& e, Label fetchExit) {
-    // w16 = w0 ^ 0x80000000: top 3 bits clear iff w0 is fetchable (guest_map.h IsFetchable), and then its window
+    // w16 = w0 ^ kFetchBase: top bits clear iff w0 is fetchable (guest_map.h IsFetchable), and then its window
     // offset (w0 is word aligned: jit_abi.h NPC).
-    e.EorImm(false, 16, kNpc, guest::kFetchBase);
+    if constexpr (guest::kFetchBase != 0)
+        e.EorImm(false, 16, kNpc, guest::kFetchBase);
+    else
+        e.Mov(false, 16, kNpc);
     e.TstImm(false, 16, ~uint32_t{guest::kFetchSize - 1});
     e.BCond(Cond::NE, fetchExit);
     e.LdStReg(LS::LDR_W, 16, kTbl, 16);
@@ -42,7 +45,7 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
         return false;
     }
     e.Clear();
-    const Label exitStub = e.NewLabel(), arenaStart = e.NewLabel(), fetchExit = e.NewLabel();
+    const Label exitStub = e.NewLabel(), arenaStart = e.NewLabel(), fetchExit = e.NewLabel(), hookGo = e.NewLabel();
     e.Bind(arenaStart);
 
     // ---- compile stub (offset 0): NPC = pc; continue at PoyoRtLookup(state, pc) with the stack as found.
@@ -104,8 +107,7 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
         e.Mov(false, 1, 19);
         e.MovImm64Fixed(16, reinterpret_cast<uint64_t>(symbols.hook));
         e.Blr(16);
-        const Label go = e.NewLabel();
-        e.Cbnz(false, 0, go);
+        e.Cbnz(false, 0, hookGo);
         e.LdSt(LS::LDR_W, kNpc, kCtx, kOffLr);
         e.AndImm(false, kNpc, kNpc, ~uint32_t{3});  // the hook may leave any LR; NPC is word aligned (jit_abi.h)
         e.LdStPair(LSP::LDP_X, 17, 30, SP, 0);
@@ -130,7 +132,7 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
             e.Blr(16);
             // Fall through directly into `go` with w0 = target offset (or exitStub).
         }
-        e.Bind(go);
+        e.Bind(hookGo);
         out.hookGo = e.Pos();
         e.LdSt(LS::LDR_X, 30, SP, 8);  // the frame's host return, from memory (x30 invariant)
         e.AddExt(true, 16, kCode, 0, Ext::UXTW);
@@ -165,8 +167,8 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
         e.LdStPair(LSP::STP_D, 14, 15, SP, 144);
         e.Mov(true, kCtx, 0);
         e.Mov(true, kMem, 1);
-        e.MovImm64(16, layout::kWindowSize);
-        e.SubReg(true, kTbl, kMem, 16);
+        e.MovImm64(16, static_cast<uint64_t>(layout::kDispatchOffset));
+        e.AddReg(true, kTbl, kMem, 16);
         e.Adr(kCode, arenaStart);
         e.MovImm64(16, static_cast<uint64_t>(layout::kPolicyOffset));
         e.AddReg(true, kPol, kMem, 16);
@@ -197,7 +199,10 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
             out.helpers[kStubStore1 + i] = e.Pos();
             const Label slowThis = e.NewLabel();
             if (symbols.gatherPipe != 0 || size > 1 || symbols.skipUnchangedCodeStores) {
-                e.AndImm(false, 12, 16, layout::kWindowMask);
+                if constexpr (layout::kWindowMask != 0xFFFFFFFFu)
+                    e.AndImm(false, 12, 16, layout::kWindowMask);
+                else
+                    e.Mov(false, 12, 16);
             }
             // 1. Computed-address write-gather pipe store: append big-endian bytes inline if buffer has room.
             if (symbols.gatherPipe != 0) {
@@ -359,6 +364,32 @@ bool EmitStubCode(const backend::RuntimeSymbols& symbols, Emitter& e, backend::S
         e.LdSt(LS::STR_X, 16, kCtx, kOffExitReason);
         e.Movz(false, 0, abi::kStatusHostExit);
         e.B(exitStub);
+
+        // Quantum exit: State::remainingCycles <= 0 at region entry or loop back-edge (w0 = next guest pc).
+        // When symbols.quantum is installed, try an in-place yield preserving the host return stack; 0 falls through
+        // to the regular ExitReason::Quantum host exit, nonzero resumes via hookGo at that code offset.
+        out.helpers[kStubQuantumExit] = e.Pos();
+        if (symbols.quantum) {
+            e.MovSp(16, SP);
+            e.LdSt(LS::STR_X, 16, kCtx, kOffFrameSp);
+            e.Mov(false, 1, kNpc);
+            e.Mov(true, 0, kCtx);
+            out.quantumCallBegin = e.Pos();
+            e.MovImm64Fixed(16, reinterpret_cast<uint64_t>(symbols.quantum));
+            e.Blr(16);
+            out.quantumCallEnd = e.Pos();
+            e.Cbnz(false, 0, hookGo);
+            e.MovImm32(16, static_cast<uint32_t>(ir::ExitReason::Quantum));
+            e.LdSt(LS::STR_X, 16, kCtx, kOffExitReason);
+            e.Movz(false, 0, abi::kStatusHostExit);
+            e.B(exitStub);
+        } else {
+            e.LdSt(LS::STR_W, kNpc, kCtx, kOffPc);
+            e.MovImm32(16, static_cast<uint32_t>(ir::ExitReason::Quantum));
+            e.LdSt(LS::STR_X, 16, kCtx, kOffExitReason);
+            e.Movz(false, 0, abi::kStatusHostExit);
+            e.B(exitStub);
+        }
 
         // Shared depth-guard reset tail: reset SP from kSlotResetSp, then fall through to kStubDispatch.
         out.helpers[kStubReset] = e.Pos();

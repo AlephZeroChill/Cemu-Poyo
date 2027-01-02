@@ -14,6 +14,7 @@
 #include "mem/layout.h"
 #include "runtime/jit_abi.h"
 
+#include <algorithm>
 #include <cstddef>
 
 namespace poyo::a64 {
@@ -26,9 +27,10 @@ constexpr uint32_t kThunkArea = abi::ScratchOffset(abi::kSlotThunkArgs);
 constexpr uint32_t kOffExitReason = abi::ScratchOffset(abi::kSlotExitReason);
 constexpr uint32_t kOffStackLimit = abi::ScratchOffset(abi::kSlotStackLimit);
 constexpr uint32_t kOffPc = static_cast<uint32_t>(offsetof(State, pc));
+constexpr uint32_t kOffRemainingCycles = static_cast<uint32_t>(offsetof(State, remainingCycles));
 constexpr uint64_t kCallerSavedInt = 0x3FFFFull;  // x0-x17
 constexpr uint32_t kCanonMask = layout::kWindowMask;
-constexpr uint32_t kDispatchMask = layout::kWindowMask & ~3u;
+constexpr uint32_t kDispatchMask = guest::kFetchMask;
 
 static_assert(kSpillBase % 16 == 0, "V128 spill slots need 16-byte alignment");
 static_assert(kThunkArea % 16 == 0);
@@ -97,7 +99,7 @@ private:
         uint32_t v = 0;
     };
     enum class ColdKind : uint8_t {
-        SlowStore, PageCross, CallReset, Stale, InterpExit, RetMismatch, FpSlow, GuardFail, SlowGStoreRun,
+        SlowStore, PageCross, CallReset, QuantumExit, Stale, InterpExit, RetMismatch, FpSlow, GuardFail, SlowGStoreRun,
         PsqStub,       // aux bit 0 W, bit 1 store; reg: a load's result register
         PsqSlowStore,  // aux = size; the value in x16
         PsqThunk,      // the whole psq op through its thunk
@@ -583,6 +585,11 @@ void Compiler::LoadTargetW0(ValueId v) {
 }
 
 void Compiler::EmitHostExit(uint32_t reason, uint32_t pc) {
+    if (reason == static_cast<uint32_t>(ir::ExitReason::Quantum)) {
+        e_.MovImm32(kNpc, pc);
+        JumpToStub(env_.stubs.helpers[kStubQuantumExit]);
+        return;
+    }
     e_.MovImm32(16, reason);
     e_.LdSt(LS::STR_X, 16, kCtx, kOffExitReason);
     e_.MovImm32(16, pc);
@@ -593,9 +600,12 @@ void Compiler::EmitHostExit(uint32_t reason, uint32_t pc) {
 
 void Compiler::DispatchW0(bool reloadX30) {
     if (reloadX30) e_.LdSt(LS::LDR_X, 30, SP, 8);
-    // w16 = w0 ^ 0x80000000: top 3 bits clear iff w0 is fetchable (guest_map.h IsFetchable), and then its window
+    // w16 = w0 ^ kFetchBase: top bits clear iff w0 is fetchable (guest_map.h IsFetchable), and then its window
     // offset (w0 is word aligned: jit_abi.h NPC).
-    e_.EorImm(false, 16, kNpc, guest::kFetchBase);
+    if constexpr (guest::kFetchBase != 0)
+        e_.EorImm(false, 16, kNpc, guest::kFetchBase);
+    else
+        e_.Mov(false, 16, kNpc);
     e_.TstImm(false, 16, ~uint32_t{guest::kFetchSize - 1});
     if (splitCold_)
         JCondStub(Cond::NE, env_.stubs.helpers[kStubFetchExit]);
@@ -1222,7 +1232,7 @@ bool Compiler::TryEmitFusedLoadFp(ValueId loadV, ValueId fpV) {
         } else {
             Pool r = q;
             Addr(canon, lin.a, r);
-            e_.AndImm(false, canon, canon, kCanonMask);
+            if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, canon, canon, kCanonMask);
         }
         e_.LdStReg(ls, d, kMem, canon);
     }
@@ -1273,7 +1283,7 @@ void Compiler::EmitLoad(ValueId v, const Inst& inst) {
         e_.MovImm32(d, caddr & kCanonMask);
     } else {
         Addr(d, inst.a, p);
-        e_.AndImm(false, d, d, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, d, d, kCanonMask);
     }
     switch (inst.op) {
         case Op::Load8: e_.LdStReg(LS::LDRB, d, kMem, d); break;
@@ -1354,7 +1364,7 @@ void Compiler::EmitLoadGuard(ValueId v, const Inst& inst) {
             e_.MovImm32(t, lo);
             e_.AddReg(false, d, rb, t);
         }
-        e_.AndImm(false, d, d, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, d, d, kCanonMask);
     }
     e_.AddReg(true, d, kMem, d);
     EndI(v, d);
@@ -1412,14 +1422,23 @@ void Compiler::EmitStore(ValueId v, const Inst& inst) {
         e_.Bind(done);
         return;
     }
+    const bool needSlow = !env_.directStores || (fusedV != kNoValue && f_.insts[fusedV].op == Op::PsqPackF64);
     const R b = fusedV == kNoValue ? UseIZ(inst.b, p) : ZR;
     const R canon = TakeInt(p);
-    const Label done = e_.NewLabel();
-    const Label slow = NewCold(ColdKind::SlowStore, v, done);
+    const Label done = needSlow ? e_.NewLabel() : Label{};
+    const Label slow = needSlow ? NewCold(ColdKind::SlowStore, v, done) : Label{};
     uint32_t caddr = 0;
     const bool isConst = ConstAddr(inst.a, &caddr);
     const R t = TakeInt(p);
-    if (isConst) {
+    if (env_.directStores) {
+        if (isConst) {
+            e_.MovImm32(canon, caddr & kCanonMask);
+        } else {
+            Pool q = p;
+            Addr(canon, inst.a, q);
+            if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, canon, canon, kCanonMask);
+        }
+    } else if (isConst) {
         const uint32_t c = caddr & kCanonMask;
         const bool aligned = size == 8 ? (c & 63u) <= 56u : (c & (size - 1)) == 0;
         if (!aligned) {
@@ -1436,7 +1455,7 @@ void Compiler::EmitStore(ValueId v, const Inst& inst) {
             Pool q = p;  // the address operands' scratch registers are free again once canon holds the address
             Addr(canon, inst.a, q);
         }
-        e_.AndImm(false, canon, canon, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, canon, canon, kCanonMask);
         if (size == 8) {
             // 4B-aligned Store64 stays inside one 64B dirty line whenever (canon & 63) <= 56.
             e_.AndImm(false, t, canon, 63);
@@ -1488,19 +1507,34 @@ void Compiler::EmitStore(ValueId v, const Inst& inst) {
             default: Fail("a64: unexpected store"); break;
         }
     }
-    const R one = TakeInt(p);
-    e_.Movz(false, one, 1);
-    e_.LsrImm(false, t, canon, layout::kDirtyShift);
-    e_.LdStReg(LS::STRB, one, kDirty, t);
-    e_.Bind(done);
+    if (!env_.directStores) {
+        const R one = TakeInt(p);
+        e_.Movz(false, one, 1);
+        e_.LsrImm(false, t, canon, layout::kDirtyShift);
+        e_.LdStReg(LS::STRB, one, kDirty, t);
+    }
+    if (needSlow) e_.Bind(done);
 }
 
 void Compiler::EmitDcbz(ValueId v, const Inst& inst) {
     Pool p;
     const R canon = TakeInt(p), t = TakeInt(p);
+    uint32_t caddr = 0;
+    if (env_.directStores) {
+        if (ConstAddr(inst.a, &caddr)) {
+            e_.MovImm32(canon, caddr & (layout::kWindowMask & ~31u));
+        } else {
+            Pool q = p;
+            Addr(canon, inst.a, q);
+            e_.AndImm(false, canon, canon, layout::kWindowMask & ~31u);
+        }
+        e_.AddReg(true, t, kMem, canon);
+        e_.LdStPair(LSP::STP_X, ZR, ZR, t, 0);
+        e_.LdStPair(LSP::STP_X, ZR, ZR, t, 16);
+        return;
+    }
     const Label done = e_.NewLabel();
     const Label slow = NewCold(ColdKind::PsqThunk, v, done);
-    uint32_t caddr = 0;
     if (ConstAddr(inst.a, &caddr)) {
         const uint32_t c = caddr & (layout::kWindowMask & ~31u);
         e_.MovImm32(canon, c);
@@ -1538,7 +1572,7 @@ void Compiler::EmitInvalidate(ValueId v, const Inst& inst) {
             Pool q = p;
             Addr(t, inst.a, q);
         }
-        e_.AndImm(false, t, t, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, t, t, kCanonMask);
         e_.LsrImm(false, t, t, layout::kPolicyShift);
     }
     e_.LdStReg(LS::LDRB, t, kPol, t);
@@ -1555,6 +1589,29 @@ void Compiler::EmitStoreGuard(ValueId v, const Inst& inst) {
     const uint32_t span = GuardSpan(inst);
     const uint32_t lo = static_cast<uint32_t>(GuardLo(inst));
     const R d = DefI(v, p);
+    if (env_.directStores) {
+        if (IsRemat(inst.a)) {
+            const uint32_t c = (static_cast<uint32_t>(ConstOf(inst.a)) + lo) & kCanonMask;
+            const R t = TakeInt(p);
+            e_.MovImm32(t, c);
+            e_.AddReg(true, d, kMem, t);
+            EndI(v, d);
+            return;
+        }
+        {
+            Pool q = p;
+            const R rb = UseI(inst.a, q);
+            if (!e_.TryAddImm(false, d, rb, static_cast<int32_t>(lo))) {
+                const R t = TakeInt(q);
+                e_.MovImm32(t, lo);
+                e_.AddReg(false, d, rb, t);
+            }
+            if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, d, d, kCanonMask);
+        }
+        e_.AddReg(true, d, kMem, d);
+        EndI(v, d);
+        return;
+    }
     const Label done = e_.NewLabel();
     const Label fail = NewCold(ColdKind::GuardFail, v, done, 0, d);
     const R first = TakeInt(p), last = TakeInt(p), t = TakeInt(p);
@@ -1615,10 +1672,12 @@ void Compiler::EmitStoreGuard(ValueId v, const Inst& inst) {
             e_.MovImm32(first, lo);
             e_.AddReg(false, first, rb, first);
         }
-        e_.AndImm(false, first, first, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, first, first, kCanonMask);
     }
-    e_.AddImm(false, last, first, span - 1);
-    JTbnz(last, 30, fail);  // past the window's end (first <= kCanonMask, span <= 512)
+    constexpr uint32_t kWindowWrapBit = layout::kWindowSize == (uint64_t{1} << 32) ? 32u : 30u;
+    static_assert(layout::kWindowSize == (uint64_t{1} << kWindowWrapBit));
+    e_.AddImm(true, last, first, span - 1);
+    JTbnz(last, kWindowWrapBit, fail);  // past the window's end (first <= kCanonMask, span <= 512)
     e_.LsrImm(false, t, first, layout::kPolicyShift);
     e_.LdStReg(LS::LDRB, t, kPol, t);
     {
@@ -1664,12 +1723,13 @@ void Compiler::EmitGStore(ValueId v, const Inst& inst) {
     const int64_t rel = static_cast<int64_t>(inst.imm);
     const ValueId fusedV = v < fusedStoreVal_.size() ? fusedStoreVal_[v] : kNoValue;
     const R tok = UseI(inst.a, p);
-    const Label done = e_.NewLabel();
-    const Label slow = NewCold(ColdKind::SlowStore, v, done);
-    JTbnz(tok, 63, slow);
+    const bool needSlow = !env_.directStores || (fusedV != kNoValue && f_.insts[fusedV].op == Op::PsqPackF64);
+    const Label done = needSlow ? e_.NewLabel() : Label{};
+    const Label slow = needSlow ? NewCold(ColdKind::SlowStore, v, done) : Label{};
+    if (!env_.directStores) JTbnz(tok, 63, slow);
     if (fusedV != kNoValue) {
         WriteFusedStore(fusedV, true, tok, rel, slow, p);
-        e_.Bind(done);
+        if (needSlow) e_.Bind(done);
         return;
     }
     const R b = UseIZ(inst.b, p);
@@ -1684,16 +1744,19 @@ void Compiler::EmitGStore(ValueId v, const Inst& inst) {
     }
     const LS op = size == 1 ? LS::STRB : size == 2 ? LS::STRH : size == 4 ? LS::STR_W : LS::STR_X;
     EmitLdStOffset(op, val, tok, rel, p);
-    e_.Bind(done);
+    if (needSlow) e_.Bind(done);
 }
 
 void Compiler::EmitGStoreRun(ValueId tokV, const ValueId* run, uint32_t len) {
     const R tok = Loc(tokV).reg;
-    const Label done = e_.NewLabel();
-    const uint32_t runIdx = static_cast<uint32_t>(coldRuns_.size());
-    coldRuns_.emplace_back(run, run + len);
-    const Label slow = NewCold(ColdKind::SlowGStoreRun, tokV, done, runIdx);
-    JTbnz(tok, 63, slow);
+    Label done;
+    if (!env_.directStores) {
+        done = e_.NewLabel();
+        const uint32_t runIdx = static_cast<uint32_t>(coldRuns_.size());
+        coldRuns_.emplace_back(run, run + len);
+        const Label slow = NewCold(ColdKind::SlowGStoreRun, tokV, done, runIdx);
+        JTbnz(tok, 63, slow);
+    }
     auto fusedOf = [&](ValueId sv) -> ValueId {
         return sv < fusedStoreVal_.size() ? fusedStoreVal_[sv] : kNoValue;
     };
@@ -1782,7 +1845,7 @@ void Compiler::EmitGStoreRun(ValueId tokV, const ValueId* run, uint32_t len) {
         const LS op = size == 1 ? LS::STRB : size == 2 ? LS::STRH : size == 4 ? LS::STR_W : LS::STR_X;
         EmitLdStOffset(op, val, tok, rel, p);
     }
-    e_.Bind(done);
+    if (!env_.directStores) e_.Bind(done);
 }
 
 // The store's general case: w16 = address, x17 = value in host order (sthbrx / stwbrx: swapped), bl the shared stub.
@@ -1795,10 +1858,23 @@ void Compiler::EmitSlowStoreCall(ValueId v) {
     if (addr != 16 || val != 17) Fail("a64: store helper registers");
     {
         Pool q = p;
-        if (IsGuardedStore(inst))  // the token's low half is the guest address of the guard's first byte
-            e_.AddImm(false, addr, UseI(inst.a, q), static_cast<uint32_t>(inst.imm));
-        else
+        if (IsGuardedStore(inst)) {
+            const R tok = UseI(inst.a, q);
+            if (env_.directStores) {
+                // Under directStores, StoreGuard always yields a host pointer (kMem + guest_first).
+                e_.SubReg(false, addr, tok, kMem);
+            } else {
+                // Guard-fail token has bit 63 set over guest_first; fast-path token (fused PsqPackF64 slow)
+                // holds kMem + guest_first.
+                const R hostOff = TakeInt(q);
+                e_.SubReg(false, hostOff, tok, kMem);
+                e_.CmpImm(true, tok, 0);
+                e_.Csel(false, addr, tok, hostOff, Cond::LT);
+            }
+            if (inst.imm != 0) e_.AddImm(false, addr, addr, static_cast<uint32_t>(inst.imm));
+        } else {
             Addr(addr, inst.a, q);
+        }
     }
     if (fusedV != kNoValue) {
         const Inst& fin = f_.insts[fusedV];
@@ -2596,7 +2672,7 @@ void Compiler::EmitPsqLoad(ValueId v, const Inst& inst) {
             Pool q = p;
             Addr(a, inst.a, q);
         }
-        e_.AndImm(false, a, a, kCanonMask);
+        if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, a, a, kCanonMask);
         if (type == 0) {
             EmitPsqLoadFloat(d, a, w, p);
             return EndV(v, d);
@@ -2675,7 +2751,7 @@ void Compiler::EmitPsqLoad(ValueId v, const Inst& inst) {
         Pool q = p;
         Addr(a, inst.a, q);
     }
-    e_.AndImm(false, a, a, kCanonMask);
+    if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, a, a, kCanonMask);
     const R g = TakeInt(p);
     {
         Pool q = p;
@@ -2707,19 +2783,21 @@ void Compiler::EmitPsqStoreTail(ValueId v, const Inst& inst, uint32_t size, Labe
         Addr(canon, inst.a, r);
     }
     const R t = TakeInt(q);
-    const Label slow = NewCold(ColdKind::PsqSlowStore, v, done, size);
-    e_.AndImm(false, canon, canon, kCanonMask);
-    if (size == 8) {
-        e_.AndImm(false, t, canon, 63);
-        e_.CmpImm(false, t, 56);
-        JCond(Cond::HI, slow);
-    } else if (size > 1) {
-        e_.TstImm(false, canon, size - 1);
-        JCond(Cond::NE, slow);
+    if constexpr (kCanonMask != 0xFFFFFFFFu) e_.AndImm(false, canon, canon, kCanonMask);
+    if (!env_.directStores) {
+        const Label slow = NewCold(ColdKind::PsqSlowStore, v, done, size);
+        if (size == 8) {
+            e_.AndImm(false, t, canon, 63);
+            e_.CmpImm(false, t, 56);
+            JCond(Cond::HI, slow);
+        } else if (size > 1) {
+            e_.TstImm(false, canon, size - 1);
+            JCond(Cond::NE, slow);
+        }
+        e_.LsrImm(false, t, canon, layout::kPolicyShift);
+        e_.LdStReg(LS::LDRB, t, kPol, t);
+        JCbnz(false, t, slow);
     }
-    e_.LsrImm(false, t, canon, layout::kPolicyShift);
-    e_.LdStReg(LS::LDRB, t, kPol, t);
-    JCbnz(false, t, slow);
     switch (size) {
         case 1: e_.LdStReg(LS::STRB, 16, kMem, canon); break;
         case 2:
@@ -2735,9 +2813,11 @@ void Compiler::EmitPsqStoreTail(ValueId v, const Inst& inst, uint32_t size, Labe
             e_.LdStReg(LS::STR_X, t, kMem, canon);
             break;
     }
-    e_.Movz(false, t, 1);
-    e_.LsrImm(false, canon, canon, layout::kDirtyShift);
-    e_.LdStReg(LS::STRB, t, kDirty, canon);
+    if (!env_.directStores) {
+        e_.Movz(false, t, 1);
+        e_.LsrImm(false, canon, canon, layout::kDirtyShift);
+        e_.LdStReg(LS::STRB, t, kDirty, canon);
+    }
     e_.Bind(done);
 }
 
@@ -3086,26 +3166,40 @@ void Compiler::EmitBranch(BlockId b, const Inst& inst, BlockId next) {
     const Label trueTarget = invert ? blockLabel_[fl] : et ? e_.NewLabel() : blockLabel_[t];
     Pool p;
     if ((inst.flags & kFlagFusedCmp) && f_.insts[inst.a].op == Op::RegionValid) {
-        const bool poll = (f_.insts[inst.a].imm & 1) != 0;
-        const R rv = TakeInt(p);
-        out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.validityData});
-        e_.Adrp(rv, 0);
-        e_.LdSt(LS::LDRB, rv, rv, 0);
-        if (!poll) {
-            if (invert) JCbz(false, rv, trueTarget);
-            else JCbnz(false, rv, trueTarget);
-        } else if (invert) {
-            JCbz(false, rv, trueTarget);
-            e_.MovImm32(rv, f_.entryPc & kDispatchMask);
-            e_.LdStReg(LS::LDR_W, rv, kTbl, rv);
-            JCbz(false, rv, trueTarget);
+        if (const uint32_t qCost = static_cast<uint32_t>(f_.insts[inst.a].imm >> 1); qCost != 0) {
+            const R rv = TakeInt(p);
+            e_.LdSt(LS::LDR_W, rv, kCtx, kOffRemainingCycles);
+            if (qCost < 0x1000u) {
+                e_.SubsImm(false, rv, rv, qCost);
+            } else {
+                const R q = TakeInt(p);
+                e_.MovImm32(q, qCost);
+                e_.SubsReg(false, rv, rv, q);
+            }
+            e_.LdSt(LS::STR_W, rv, kCtx, kOffRemainingCycles);
+            JCond(invert ? Cond::LE : Cond::GT, trueTarget);
         } else {
-            const Label skip = e_.NewLabel();
-            JCbz(false, rv, skip);
-            e_.MovImm32(rv, f_.entryPc & kDispatchMask);
-            e_.LdStReg(LS::LDR_W, rv, kTbl, rv);
-            JCbnz(false, rv, trueTarget);
-            e_.Bind(skip);
+            const bool poll = (f_.insts[inst.a].imm & 1) != 0;
+            const R rv = TakeInt(p);
+            out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.validityData});
+            e_.Adrp(rv, 0);
+            e_.LdSt(LS::LDRB, rv, rv, 0);
+            if (!poll) {
+                if (invert) JCbz(false, rv, trueTarget);
+                else JCbnz(false, rv, trueTarget);
+            } else if (invert) {
+                JCbz(false, rv, trueTarget);
+                e_.MovImm32(rv, f_.entryPc & kDispatchMask);
+                e_.LdStReg(LS::LDR_W, rv, kTbl, rv);
+                JCbz(false, rv, trueTarget);
+            } else {
+                const Label skip = e_.NewLabel();
+                JCbz(false, rv, skip);
+                e_.MovImm32(rv, f_.entryPc & kDispatchMask);
+                e_.LdStReg(LS::LDR_W, rv, kTbl, rv);
+                JCbnz(false, rv, trueTarget);
+                e_.Bind(skip);
+            }
         }
     } else if ((inst.flags & kFlagFusedCmp) && f_.insts[inst.a].op == Op::CrBit) {
         const Inst& bit = f_.insts[inst.a];
@@ -3283,9 +3377,24 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
         case Op::LoadGuard: return EmitLoadGuard(v, inst);
         case Op::Dcbz: return EmitDcbz(v, inst);
         case Op::Icbi: case Op::DcbFlush: return EmitInvalidate(v, inst);
-        case Op::RegionValid: {  // the validity byte (as a call's return checks it); a poll: and the region's entry
+        case Op::RegionValid: {  // validity byte / quantum check / stop poll
             Pool p;
             const R d = DefI(v, p);
+            if (const uint32_t qCost = static_cast<uint32_t>(inst.imm >> 1); qCost != 0) {
+                const R t = TakeInt(p);
+                e_.LdSt(LS::LDR_W, t, kCtx, kOffRemainingCycles);
+                if (qCost < 0x1000u) {
+                    e_.SubsImm(false, t, t, qCost);
+                } else {
+                    const R q = TakeInt(p);
+                    e_.MovImm32(q, qCost);
+                    e_.SubsReg(false, t, t, q);
+                }
+                e_.LdSt(LS::STR_W, t, kCtx, kOffRemainingCycles);
+                e_.Cset(false, d, Cond::GT);
+                EndI(v, d);
+                return;
+            }
             out_.patches.push_back(Patch{Patch::Adrp, e_.Pos(), env_.validityData});
             e_.Adrp(d, 0);
             e_.LdSt(LS::LDRB, d, d, 0);
@@ -3371,7 +3480,10 @@ void Compiler::EmitInst(BlockId b, ValueId v, BlockId next) {
                     JCond(Cond::LS, NewCold(ColdKind::CallReset, v, Label{}));
             }
             if (op == Op::CallIndirect) {
-                e_.EorImm(false, 16, kNpc, guest::kFetchBase);
+                if constexpr (guest::kFetchBase != 0)
+                    e_.EorImm(false, 16, kNpc, guest::kFetchBase);
+                else
+                    e_.Mov(false, 16, kNpc);
                 e_.TstImm(false, 16, ~uint32_t{guest::kFetchSize - 1});
                 if (splitCold_)
                     JCondStub(Cond::NE, env_.stubs.helpers[kStubFetchExit]);
@@ -3425,6 +3537,10 @@ void Compiler::EmitCold(const Cold& c) {
         case ColdKind::CallReset:
             if (c.aux != 0) e_.MovImm32(kNpc, f_.entryPc);
             JumpToStub(env_.stubs.helpers[kStubReset]);
+            return;
+        case ColdKind::QuantumExit:
+            e_.MovImm32(kNpc, c.aux);
+            JumpToStub(env_.stubs.helpers[kStubQuantumExit]);
             return;
         case ColdKind::Stale:
             e_.MovImm32(kNpc, c.aux);
@@ -3580,6 +3696,16 @@ bool Compiler::Run(std::string* error) {
             e_.CmpExt(true, SP, 16, Ext::UXTX);
             JCond(Cond::LS, NewCold(ColdKind::CallReset, 0, Label{}, 1));
         }
+    }
+    if (env_.enableQuantum && !env_.isOriginal && guest::IsFetchable(f_.entryPc)) {
+        uint32_t totalInsns = 0;
+        for (const auto& cr : f_.code) totalInsns += (cr.end - cr.start) >> 2;
+        const uint32_t nb = std::max<uint32_t>(1u, static_cast<uint32_t>(f_.blocks.size()));
+        const uint32_t entryCost = std::clamp<uint32_t>((totalInsns + nb - 1u) / nb, 1u, 64u);
+        e_.LdSt(LS::LDR_W, 16, kCtx, kOffRemainingCycles);
+        e_.SubsImm(false, 16, 16, entryCost);
+        e_.LdSt(LS::STR_W, 16, kCtx, kOffRemainingCycles);
+        JCond(Cond::LE, NewCold(ColdKind::QuantumExit, 0, Label{}, f_.entryPc));
     }
     for (size_t i = 0; i < a_.order.size(); ++i) {
         const BlockId b = a_.order[i];

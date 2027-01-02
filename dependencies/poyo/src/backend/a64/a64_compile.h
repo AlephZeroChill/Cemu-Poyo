@@ -30,6 +30,8 @@ enum HelperStub : uint32_t {
     kStubPsqStore1,
     // b / br, w0 = a pc outside the fetchable range (jit_abi.h "fetch exit"): leave as HostExit Invalid at it.
     kStubFetchExit,
+    // b / br, w0 = next guest pc after State::remainingCycles <= 0: in-place quantum yield or Quantum HostExit.
+    kStubQuantumExit,
     // b / br, w0 = NPC: reset SP from kSlotResetSp, reload x30, then dispatch w0 (shared depth-guard reset tail).
     kStubReset,
     // b / br, w0 = NPC: reload x30 from [sp, #8] and dispatch w0 (shared return-mismatch / stale-call tail).
