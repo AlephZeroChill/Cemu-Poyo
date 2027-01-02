@@ -1067,14 +1067,24 @@ namespace LatteSpirv
 				}
 				if (inst.destClamp != 0)
 				{
-					// Match clampFI32(v): 0x7FFFFFFF -> 1.0, 0xFFFFFFFF -> 0.0, else clamp(float, 0.0, 1.0)
+					// Match LatteDecompilerEmitGLSL: float results use plain clamp(v, 0.0, 1.0)
+					// so hardware quiet NaNs (notably 0x7FFFFFFF on NVIDIA) are never mistaken for
+					// INT_MAX and mapped to 1.0f. Only integer-typed outputs need the clampFI32
+					// sentinel mapping (0x7FFFFFFF -> 1.0, 0xFFFFFFFF -> 0.0).
 					SsaId fv = ir.AsF32(val);
-					SsaId iv = ir.AsI32(val);
 					SsaId clamped = ir.EmitTernary(IrOp::FClamp, ValType::F32, fv, ir.ConstF32(0.0f), ir.ConstF32(1.0f));
-					SsaId isAllOnes = ir.EmitBinary(IrOp::IEq, ValType::Bool, iv, ir.ConstI32(-1));
-					SsaId isMaxInt = ir.EmitBinary(IrOp::IEq, ValType::Bool, iv, ir.ConstI32(0x7FFFFFFF));
-					SsaId t = ir.EmitSelect(isAllOnes, ir.ConstF32(0.0f), clamped);
-					val = ir.EmitSelect(isMaxInt, ir.ConstF32(1.0f), t);
+					if (ir.TypeOf(val) != ValType::F32)
+					{
+						SsaId iv = ir.AsI32(val);
+						SsaId isAllOnes = ir.EmitBinary(IrOp::IEq, ValType::Bool, iv, ir.ConstI32(-1));
+						SsaId isMaxInt = ir.EmitBinary(IrOp::IEq, ValType::Bool, iv, ir.ConstI32(0x7FFFFFFF));
+						SsaId t = ir.EmitSelect(isAllOnes, ir.ConstF32(0.0f), clamped);
+						val = ir.EmitSelect(isMaxInt, ir.ConstF32(1.0f), t);
+					}
+					else
+					{
+						val = clamped;
+					}
 				}
 				return val;
 			}
