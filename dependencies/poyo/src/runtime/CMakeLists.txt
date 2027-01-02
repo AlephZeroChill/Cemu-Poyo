@@ -57,3 +57,10 @@ if(POYO_BUILD_TESTS)
     ${POYO_ROOT}/tests/runtime_test_util.cpp
   DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
 endif()
+
+if(POYO_BUILD_TESTS AND POYO_WIIU)
+  poyo_test(poyo_runtime_wiiu_tests SOURCES
+    ${POYO_ROOT}/tests/runtime_wiiu_tests.cpp
+    ${POYO_ROOT}/tests/runtime_test_util.cpp
+  DEPS poyo_runtime poyo_interp poyo_mem Threads::Threads)
+endif()

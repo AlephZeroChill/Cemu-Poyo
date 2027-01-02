@@ -273,8 +273,8 @@ public:
         static constexpr const char* kNames[kStubCount] = {
             "poyo_stub_store1",          "poyo_stub_store2",    "poyo_stub_store4",   "poyo_stub_store8",
             "poyo_stub_gqr_write",       "poyo_stub_psq_ld0",   "poyo_stub_psq_ld1",  "poyo_stub_psq_st0",
-            "poyo_stub_psq_st1",         "poyo_stub_fetch_exit", "poyo_stub_reset",   "poyo_stub_dispatch",
-            "poyo_stub_interp_exit",     "poyo_stub_single_nan", "poyo_stub_d2s",
+            "poyo_stub_psq_st1",         "poyo_stub_fetch_exit", "poyo_stub_quantum_exit", "poyo_stub_reset",
+            "poyo_stub_dispatch",        "poyo_stub_interp_exit", "poyo_stub_single_nan",   "poyo_stub_d2s",
         };
         return index < kStubCount ? kNames[index] : nullptr;
     }

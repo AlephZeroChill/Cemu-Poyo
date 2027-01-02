@@ -230,7 +230,10 @@ void EmitPsqStubs(Emitter& e, backend::StubOffsets& out) {
                 const uint32_t size = 1u << i;
                 const Label slow = e.NewLabel();
                 e.Bind(store[i]);
-                e.AndImm(false, 13, 16, layout::kWindowMask);
+                if constexpr (layout::kWindowMask != 0xFFFFFFFFu)
+                    e.AndImm(false, 13, 16, layout::kWindowMask);
+                else
+                    e.Mov(false, 13, 16);
                 if (size == 8) {
                     e.AndImm(false, 14, 13, 63);
                     e.CmpImm(false, 14, 56);
